@@ -77,6 +77,14 @@ through 1920×1080. The encoder accepts 1–14,400 frames and retains at most
 128 MiB of compressed payload for the native faststart MP4 muxer. It rejects
 truncated or surplus input and preserves existing output files.
 
+For held images use `wedeo-film rgb24-repeat WIDTH HEIGHT FRAME_COUNT NEW.mp4`.
+Write a four-byte **little-endian unsigned count** followed by one complete
+`WIDTH * HEIGHT * 3` RGB24 image per consecutive run. A count of 1 presents
+the image once. The counts must sum to FRAME_COUNT and stdin must end there.
+Zero, overrun, incomplete records and trailing data fail before publication.
+Each run converts its image to YUV once, then submits those pixels once per
+presentation frame. No H.264 access unit is duplicated.
+
 For an ordered PNG sequence, `python3 tools/wedeo-storyboard.py plan.json
 new-film.mp4 --encoder target/release/wedeo-film` uses Pillow for image loading,
 crop, aspect-preserving fit, padding, and text. The Rust producer encodes and

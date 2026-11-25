@@ -21,7 +21,7 @@ use wedeo_video_ops::{CpuSwsBackend, SwsBackend, SwsOpList, SwsOptions, VideoCon
 type FilmResult<T> = Result<T, Box<dyn Error>>;
 const TB: Rational = Rational::new(1, 24);
 const TRACK: TrackId = TrackId(1);
-const USAGE: &str = "Usage: wedeo-film rgb24|yuv420p WIDTH HEIGHT FRAME_COUNT OUTPUT.mp4\nRead exactly FRAME_COUNT packed RGB24 or planar Y/U/V frames on stdin. Produce one 24 fps H.264 video track. The output path must be new.";
+const USAGE: &str = "Usage: wedeo-film rgb24|yuv420p|rgb24-repeat WIDTH HEIGHT FRAME_COUNT OUTPUT.mp4\nRead exactly FRAME_COUNT packed RGB24 or planar Y/U/V frames on stdin. Produce one 24 fps H.264 video track. For rgb24-repeat, each record is a nonzero little-endian u32 frame count followed by one complete RGB24 picture. Close stdin after the declared total. The output path must be new.";
 
 fn packet(annexb: &[u8], index: usize) -> FilmResult<Packet> {
     let mut bytes = Vec::with_capacity(annexb.len());
@@ -56,7 +56,7 @@ fn write_film(
     count: usize,
     output: &Path,
 ) -> FilmResult<()> {
-    if !matches!(format, "rgb24" | "yuv420p")
+    if !matches!(format, "rgb24" | "yuv420p" | "rgb24-repeat")
         || !(16..=1920).contains(&width)
         || !(16..=1080).contains(&height)
         || !width.is_multiple_of(2)
@@ -64,7 +64,7 @@ fn write_film(
         || !(1..=14400).contains(&count)
     {
         return Err(
-            "expected rgb24 or yuv420p, even dimensions 16..1920 by 16..1080, and 1..14400 frames"
+            "expected rgb24, yuv420p, or rgb24-repeat, even dimensions 16..1920 by 16..1080, and 1..14400 frames"
                 .into(),
         );
     }
@@ -84,7 +84,7 @@ fn write_film(
     let mut yuv = YuvFrame::black(width, height);
     let mut input = io::stdin().lock();
     let pool = BufferPool::new();
-    let mut rgb = if format == "rgb24" {
+    let mut rgb = if format != "yuv420p" {
         let plane = BorderedPlane::new(&pool, width * 3, height, BorderPadding::NONE);
         let mut frame =
             VideoFrame::from_planes(width as u32, height as u32, PixelLayout::RGB24, vec![plane]);
@@ -104,7 +104,19 @@ fn write_film(
         None
     };
     let mut payload_bytes = 0;
-    for index in 0..count {
+    let mut index = 0;
+    while index < count {
+        let repeat = if format == "rgb24-repeat" {
+            let mut header = [0; 4];
+            input.read_exact(&mut header)?;
+            let n = u32::from_le_bytes(header) as usize;
+            if n == 0 || n > count - index {
+                return Err("repeat count must be positive and fit the remaining frames".into());
+            }
+            n
+        } else {
+            1
+        };
         if let Some((source, ops)) = &mut rgb {
             let plane = &mut source.planes_mut().ok_or("RGB storage unavailable")?[0];
             for y in 0..height {
@@ -123,27 +135,32 @@ fn write_film(
             input.read_exact(&mut yuv.u)?;
             input.read_exact(&mut yuv.v)?;
         }
-        let au = encoder.try_encode(&yuv)?;
-        if index == 0 {
-            let mut params =
-                VideoStreamParams::new(width as u32, height as u32, PixelLayout::YUV420P);
-            params.color = ColorDesc::BT709_LIMITED;
-            params.extradata = avcc_from_annexb(&au)?;
-            let mut header = ContainerHeader::new("mp4");
-            header.tracks.push(TrackDescriptor::new(
-                TRACK,
-                CodecId::H264,
-                TB,
-                StreamParams::Video(params),
-            ));
-            mux.write_header(&header)?;
+        // Reuse converted pixels. Each timestamp still advances the encoder's
+        // reference pictures, rate control and keyframe cadence normally.
+        for _ in 0..repeat {
+            let au = encoder.try_encode(&yuv)?;
+            if index == 0 {
+                let mut params =
+                    VideoStreamParams::new(width as u32, height as u32, PixelLayout::YUV420P);
+                params.color = ColorDesc::BT709_LIMITED;
+                params.extradata = avcc_from_annexb(&au)?;
+                let mut header = ContainerHeader::new("mp4");
+                header.tracks.push(TrackDescriptor::new(
+                    TRACK,
+                    CodecId::H264,
+                    TB,
+                    StreamParams::Video(params),
+                ));
+                mux.write_header(&header)?;
+            }
+            let p = packet(&au, index)?;
+            payload_bytes += p.data.len();
+            if payload_bytes > 128 * 1024 * 1024 {
+                return Err("encoded payload exceeds 128 MiB faststart limit".into());
+            }
+            mux.write_packet(&p)?;
+            index += 1;
         }
-        let p = packet(&au, index)?;
-        payload_bytes += p.data.len();
-        if payload_bytes > 128 * 1024 * 1024 {
-            return Err("encoded payload exceeds 128 MiB faststart limit".into());
-        }
-        mux.write_packet(&p)?;
     }
     if input.read(&mut [0])? != 0 {
         return Err("input exceeds declared frame count".into());
@@ -164,7 +181,7 @@ fn run() -> FilmResult<()> {
             Ok(())
         }
         [version] if version == "--version" => {
-            println!("wedeo-film {} (interface 1)", env!("CARGO_PKG_VERSION"));
+            println!("wedeo-film {} (interface 2)", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         [fmt, w, h, n, out] => write_film(
