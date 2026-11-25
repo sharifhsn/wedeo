@@ -528,6 +528,7 @@ fn inspect_verify_checks_the_flac_footer_before_counting_a_unit() {
                 String::from_utf8_lossy(&output.stderr)
             );
             let json = String::from_utf8(output.stdout).unwrap();
+            assert!(json.contains("\"verified_flac_frame_crcs\": 1"), "{json}");
             assert!(
                 json.contains("\"decoded_units\": 1") && json.contains("\"is_clean\": true"),
                 "{json}"

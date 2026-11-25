@@ -151,6 +151,7 @@ pub struct SymphoniaDecoderWrapper {
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
+    verified_frame_crcs: u64,
     ctx: CodecContext,
     health: StreamHealth,
 }
@@ -229,6 +230,7 @@ impl SymphoniaDecoderWrapper {
             inner,
             pending_packets: VecDeque::new(),
             drained: false,
+            verified_frame_crcs: 0,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
@@ -255,20 +257,21 @@ impl Decoder for SymphoniaDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
-            if self.inner.codec_params().codec == CODEC_TYPE_FLAC
-                && let Err(err) = verify_flac_frame(&pkt)
-            {
-                if self.ctx.error_policy == ErrorPolicy::Strict {
-                    return Err(err);
+            if self.inner.codec_params().codec == CODEC_TYPE_FLAC {
+                if let Err(err) = verify_flac_frame(&pkt) {
+                    if self.ctx.error_policy == ErrorPolicy::Strict {
+                        return Err(err);
+                    }
+                    self.health.record(HealthEvent {
+                        track: pkt.track_id,
+                        pts: pkt.pts,
+                        byte_offset: pkt.pos,
+                        kind: HealthIssue::CorruptSyntax,
+                        detail: "invalid FLAC frame CRC-16",
+                    });
+                    continue;
                 }
-                self.health.record(HealthEvent {
-                    track: pkt.track_id,
-                    pts: pkt.pts,
-                    byte_offset: pkt.pos,
-                    kind: HealthIssue::CorruptSyntax,
-                    detail: "invalid FLAC frame CRC-16",
-                });
-                continue;
+                self.verified_frame_crcs += 1;
             }
             let raw_ts = pkt.pts.get().unwrap_or(0).max(0) as u64;
             let raw_dur = pkt.duration.max(0) as u64;
@@ -346,6 +349,10 @@ impl Decoder for SymphoniaDecoderWrapper {
         self.inner.reset();
         self.pending_packets.clear();
         self.drained = false;
+    }
+
+    fn verified_frame_crcs(&self) -> u64 {
+        self.verified_frame_crcs
     }
 
     fn health(&self) -> &StreamHealth {

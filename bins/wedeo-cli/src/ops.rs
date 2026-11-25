@@ -828,6 +828,7 @@ pub struct InspectReport {
     pub level: InspectLevel,
     pub verified: bool,
     pub decoded_units: u64,
+    pub verified_flac_frame_crcs: u64,
     pub duration_sec: Option<f64>,
     pub time_base: String,
     pub metadata: Vec<(String, String)>,
@@ -1114,6 +1115,10 @@ impl InspectReport {
             ("level", self.level.as_str().into()),
             ("verified", self.verified.into()),
             ("decoded_units", self.decoded_units.into()),
+            (
+                "verified_flac_frame_crcs",
+                self.verified_flac_frame_crcs.into(),
+            ),
             ("duration_sec", self.duration_sec.into()),
             ("time_base", self.time_base.clone().into()),
             ("metadata", JsonValue::Arr(meta)),
@@ -1189,6 +1194,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
     let mut packets = Vec::new();
     let mut gops = Vec::new();
     let mut decoded_units = 0u64;
+    let mut verified_flac_frame_crcs = 0u64;
     let mut agg_health = StreamHealth::new();
 
     if need_packet_loop {
@@ -1342,9 +1348,15 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         }
 
         if req.verify {
-            for dec in decoders.values_mut() {
+            for (id, dec) in &mut decoders {
                 let _ = dec.send_packet(None)?;
                 decoded_units += drain_decoder_count(dec.as_mut())?;
+                if hdr
+                    .track(TrackId(*id))
+                    .is_some_and(|track| track.codec_id == CodecId::Flac)
+                {
+                    verified_flac_frame_crcs += dec.verified_frame_crcs();
+                }
                 agg_health.merge(dec.health());
             }
         }
@@ -1358,6 +1370,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         level: req.level,
         verified: req.verify,
         decoded_units,
+        verified_flac_frame_crcs,
         duration_sec,
         time_base: hdr.time_base.to_string(),
         metadata: hdr

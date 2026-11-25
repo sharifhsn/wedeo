@@ -79,3 +79,8 @@ and calculated CRCs. Strict decoding also rejects the frame. Resilient
 decoding records a corrupt packet in stream health and skips the affected
 audio block. A decoded-sample comparison and a frame CRC check test different
 properties; both are useful for a lossless presentation.
+On success the inspect JSON field `verified_flac_frame_crcs` counts only
+successful encoded-frame CRC checks, summed over the FLAC tracks. It is zero
+without verification or when there are no FLAC frames. `--max-packets` limits
+the packet listing, not the number of checks. A strict CRC failure exits
+nonzero and does not emit a success report.
