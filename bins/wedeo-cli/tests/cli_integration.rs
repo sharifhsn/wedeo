@@ -541,3 +541,70 @@ fn inspect_verify_checks_the_flac_footer_before_counting_a_unit() {
         }
     }
 }
+
+#[test]
+fn decoded_proof_accounts_for_unrendered_subtitle_track() {
+    use wedeo::core::{SubtitleFormat, SubtitleStreamParams};
+    let reg = default_registry();
+    let path = temp_path("subtitle-proof.mkv");
+    let mut mux = reg
+        .find_muxer_by_name("matroska")
+        .unwrap()
+        .create(Box::new(FileSink::create(&path).unwrap()))
+        .unwrap();
+    let tb = Rational::new(1, 1000);
+    let id = TrackId(1);
+    let mut hdr = ContainerHeader::new("mkv");
+    hdr.tracks.push(TrackDescriptor::new(
+        id,
+        CodecId::SubText,
+        tb,
+        StreamParams::Subtitle(SubtitleStreamParams {
+            format: SubtitleFormat::PlainText,
+            canvas_width: 0,
+            canvas_height: 0,
+            header_script: Vec::new(),
+        }),
+    ));
+    // A known codec without a decoder and a decodable track with no packets
+    // must remain distinct from the unsupported subtitle and from decoded audio.
+    for (id, codec) in [(2, CodecId::Ac3), (3, CodecId::PcmS16le)] {
+        hdr.tracks.push(TrackDescriptor::new(
+            TrackId(id),
+            codec,
+            tb,
+            StreamParams::Audio(AudioStreamParams::new(
+                48000,
+                SampleFormat::S16,
+                ChannelLayout::mono(),
+            )),
+        ));
+    }
+    mux.write_header(&hdr).unwrap();
+    let mut packet = Packet::new(Buffer::from_slice(b"cue"), id, tb);
+    packet.pts = Timestamp::new(0);
+    packet.dts = packet.pts;
+    packet.duration = 2000;
+    packet.flags = PacketFlags::KEY;
+    mux.write_packet(&packet).unwrap();
+    mux.finalize().unwrap();
+    let out = Command::new(wedeo_bin())
+        .args(["inspect", "--decoded-proof"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(json.contains("\"media_type\": \"subtitle\""));
+    for status in ["unsupported_media_type", "no_decoder", "no_output"] {
+        assert!(
+            json.contains(&format!("\"status\": \"{status}\"")),
+            "{json}"
+        );
+    }
+}

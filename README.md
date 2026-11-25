@@ -84,3 +84,30 @@ successful encoded-frame CRC checks, summed over the FLAC tracks. It is zero
 without verification or when there are no FLAC frames. `--max-packets` limits
 the packet listing, not the number of checks. A strict CRC failure exits
 nonzero and does not emit a success report.
+
+### Single-pass decoded-track proof
+
+`wedeo inspect --decoded-proof INPUT.mp4` enables strict decoding and JSON
+output. It adds a `decoded_tracks` array, one row per declared track, keyed
+by numeric `id`. Inspect without this flag omits the array and performs no
+PCM hashing. A strict decode or FLAC footer error exits nonzero.
+
+For a row with `status: "decoded"`, `video_pictures` counts actual emitted
+pictures. On audio rows, `audio_sample_frames` counts samples per channel;
+`sample_format`, `sample_rate`, and `channels` come from emitted audio
+blocks. `pcm_sha256` hashes the complete stream of active integer samples in
+frame order, channel-interleaved, little-endian, with no header, padding,
+resampling or precision conversion. `canonical_format` is `u8`, `s16le`,
+`s32le` or `s64le`. The FLAC decoder emits s32; all 32 bits are hashed.
+A shape/rate/format change within one track fails the proof. Each FLAC row
+reports its own `verified_flac_frame_crcs`; the existing top-level field
+remains the total.
+
+Check the exit status, verified flag, clean health, complete expected track
+set and every expected row's status. An unopened decoder, missing decoder,
+unsupported track kind, empty output or floating-point output has an explicit
+status (`decoder_open_failed`, `no_decoder`, `unsupported_media_type`,
+`no_output`, `unsupported_sample_format`). Such rows have no usable integer
+PCM digest. Counts include decoder output at end of stream. `--max-packets`
+limits listed packets only. The proof holds incremental counters and hash
+state per track and does not retain decoded samples or pictures.

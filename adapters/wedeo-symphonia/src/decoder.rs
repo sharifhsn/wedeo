@@ -304,6 +304,24 @@ impl Decoder for SymphoniaDecoderWrapper {
             };
 
             let spec = decoded.spec();
+            // Strict verification must not retag the decoder's sample rate or
+            // duplicate/drop channels to reconcile contradictory track metadata.
+            if self.ctx.error_policy == ErrorPolicy::Strict
+                && ((self.sample_rate != 0 && self.sample_rate != spec.rate)
+                    || (self.channel_layout.nb_channels != 0
+                        && self.channel_layout.nb_channels as usize != spec.channels.count()))
+            {
+                return Err(Error::invalid_data(
+                    COMPONENT,
+                    format!(
+                        "decoded {} Hz / {} channels conflicts with track {} Hz / {} channels",
+                        spec.rate,
+                        spec.channels.count(),
+                        self.sample_rate,
+                        self.channel_layout.nb_channels
+                    ),
+                ));
+            }
             if self.channel_layout.nb_channels == 0 && spec.channels.count() > 0 {
                 self.channel_layout =
                     crate::channel_layout::channels_to_layout(spec.channels, spec.channels.count());

@@ -35,6 +35,7 @@ use wedeo::{
     TrackDescriptor, TrackId, VideoStreamParams,
 };
 
+use crate::decoded_proof::TrackProof;
 use crate::json::JsonValue;
 
 // ============================================================================
@@ -497,6 +498,7 @@ pub struct InspectReq {
     pub input: String,
     pub level: InspectLevel,
     pub verify: bool,
+    pub decoded_proof: bool,
     pub max_packets: Option<usize>,
 }
 
@@ -506,6 +508,7 @@ impl InspectReq {
             input: input.into(),
             level: InspectLevel::Container,
             verify: false,
+            decoded_proof: false,
             max_packets: None,
         }
     }
@@ -532,6 +535,10 @@ impl InspectReq {
             input,
             level,
             verify,
+            decoded_proof: v
+                .get("decoded_proof")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
             max_packets,
         })
     }
@@ -829,6 +836,7 @@ pub struct InspectReport {
     pub verified: bool,
     pub decoded_units: u64,
     pub verified_flac_frame_crcs: u64,
+    pub decoded_tracks: Option<BTreeMap<u32, TrackProof>>,
     pub duration_sec: Option<f64>,
     pub time_base: String,
     pub metadata: Vec<(String, String)>,
@@ -1109,7 +1117,7 @@ impl InspectReport {
             })
             .collect();
 
-        JsonValue::obj(vec![
+        let mut fields = vec![
             ("input", self.input.clone().into()),
             ("format_name", self.format_name.clone().into()),
             ("level", self.level.as_str().into()),
@@ -1129,8 +1137,14 @@ impl InspectReport {
             ("gops", JsonValue::Arr(gops)),
             ("packets", JsonValue::Arr(packets)),
             ("health", self.health.to_json_value()),
-        ])
-        .to_pretty()
+        ];
+        if let Some(tracks) = &self.decoded_tracks {
+            fields.push((
+                "decoded_tracks",
+                JsonValue::Arr(tracks.values().map(TrackProof::json).collect()),
+            ));
+        }
+        JsonValue::obj(fields).to_pretty()
     }
 }
 
@@ -1152,7 +1166,12 @@ fn fmt_container_node(node: &ContainerNode, indent_level: usize, out: &mut Strin
 }
 
 pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
-    let mut demuxer = open_demuxer_path(reg, &req.input, ErrorPolicy::Resilient)?;
+    let policy = if req.decoded_proof {
+        ErrorPolicy::Strict
+    } else {
+        ErrorPolicy::Resilient
+    };
+    let mut demuxer = open_demuxer_path(reg, &req.input, policy)?;
     let hdr = demuxer.header().clone();
 
     let duration_sec = hdr.duration.and_then(|d| {
@@ -1190,7 +1209,17 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
 
     let container_ast = inspect_container_ast(&req.input, hdr.format_name)?;
 
-    let need_packet_loop = req.verify || req.level != InspectLevel::Container;
+    let verify = req.verify || req.decoded_proof;
+    let mut proofs = req.decoded_proof.then(|| {
+        hdr.tracks
+            .iter()
+            .map(|t| (t.id.0, TrackProof::new(t)))
+            .collect::<BTreeMap<_, _>>()
+    });
+    if proofs.as_ref().is_some_and(|m| m.len() != hdr.tracks.len()) {
+        return Err(Error::invalid_data("decoded proof", "duplicate track ID"));
+    }
+    let need_packet_loop = verify || req.level != InspectLevel::Container;
     let mut packets = Vec::new();
     let mut gops = Vec::new();
     let mut decoded_units = 0u64;
@@ -1199,23 +1228,42 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
 
     if need_packet_loop {
         let mut decoders: BTreeMap<u32, Box<dyn Decoder>> = BTreeMap::new();
-        if req.verify {
+        if verify {
             let pool = BufferPool::new();
             for t in &hdr.tracks {
-                let factory = reg.find_decoder(t.codec_id);
-                let mut ctx = CodecContext::new(Arc::clone(&pool));
-                // A FLAC verification pass must check every encoded frame,
-                // including its mandatory footer. Fail closed on setup errors.
-                if t.codec_id == CodecId::Flac {
-                    ctx.error_policy = ErrorPolicy::Strict;
-                    let factory = factory.ok_or_else(|| {
-                        Error::unsupported("inspect", "FLAC verification requires a decoder")
-                    })?;
-                    decoders.insert(t.id.0, factory.open(t, ctx)?);
-                } else if let Some(factory) = factory
-                    && let Ok(dec) = factory.open(t, ctx)
+                let mut proof = proofs.as_mut().and_then(|m| m.get_mut(&t.id.0));
+                if let Some(p) = proof.as_deref_mut()
+                    && !matches!(t.params.media_type(), MediaType::Audio | MediaType::Video)
                 {
-                    decoders.insert(t.id.0, dec);
+                    p.status = "unsupported_media_type";
+                    continue;
+                }
+                let Some(factory) = reg.find_decoder(t.codec_id) else {
+                    if t.codec_id == CodecId::Flac && proof.is_none() {
+                        return Err(Error::unsupported(
+                            "inspect",
+                            "FLAC verification requires a decoder",
+                        ));
+                    }
+                    continue;
+                };
+                let mut ctx = CodecContext::new(Arc::clone(&pool));
+                if t.codec_id == CodecId::Flac || proof.is_some() {
+                    ctx.error_policy = ErrorPolicy::Strict;
+                }
+                match factory.open(t, ctx) {
+                    Ok(dec) => {
+                        if let Some(p) = proof {
+                            p.status = "no_output";
+                        }
+                        decoders.insert(t.id.0, dec);
+                    }
+                    Err(e) if t.codec_id == CodecId::Flac => return Err(e),
+                    Err(_) => {
+                        if let Some(p) = proof {
+                            p.status = "decoder_open_failed";
+                        }
+                    }
                 }
             }
         }
@@ -1239,6 +1287,12 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             match demuxer.read_packet()? {
                 RecvStatus::Ready(pkt) => {
                     let track_desc = hdr.track(pkt.track_id);
+                    if req.decoded_proof && track_desc.is_none() {
+                        return Err(Error::invalid_data(
+                            "decoded proof",
+                            "packet references an undeclared track",
+                        ));
+                    }
 
                     // Collect packet / NAL summaries
                     if matches!(req.level, InspectLevel::Packets | InspectLevel::Nal)
@@ -1318,14 +1372,9 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
                     }
 
                     // Decode if --verify
-                    if req.verify
-                        && let Some(dec) = decoders.get_mut(&pkt.track_id.0)
-                    {
-                        if dec.send_packet(Some(&pkt))? == SendStatus::Full {
-                            decoded_units += drain_decoder_count(dec.as_mut())?;
-                            let _ = dec.send_packet(Some(&pkt))?;
-                        }
-                        decoded_units += drain_decoder_count(dec.as_mut())?;
+                    if verify && let Some(dec) = decoders.get_mut(&pkt.track_id.0) {
+                        let p = proofs.as_mut().and_then(|m| m.get_mut(&pkt.track_id.0));
+                        decoded_units += submit_inspect(dec.as_mut(), Some(&pkt), p)?;
                     }
 
                     pkt_idx += 1;
@@ -1347,15 +1396,19 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             });
         }
 
-        if req.verify {
+        if verify {
             for (id, dec) in &mut decoders {
-                let _ = dec.send_packet(None)?;
-                decoded_units += drain_decoder_count(dec.as_mut())?;
+                let mut proof = proofs.as_mut().and_then(|m| m.get_mut(id));
+                decoded_units += submit_inspect(dec.as_mut(), None, proof.as_deref_mut())?;
                 if hdr
                     .track(TrackId(*id))
                     .is_some_and(|track| track.codec_id == CodecId::Flac)
                 {
-                    verified_flac_frame_crcs += dec.verified_frame_crcs();
+                    let n = dec.verified_frame_crcs();
+                    verified_flac_frame_crcs += n;
+                    if let Some(p) = proof {
+                        p.flac_crcs = n;
+                    }
                 }
                 agg_health.merge(dec.health());
             }
@@ -1368,7 +1421,8 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         input: req.input.clone(),
         format_name: hdr.format_name.to_string(),
         level: req.level,
-        verified: req.verify,
+        verified: verify,
+        decoded_tracks: proofs,
         decoded_units,
         verified_flac_frame_crcs,
         duration_sec,
@@ -1388,12 +1442,49 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
     })
 }
 
-fn drain_decoder_count(dec: &mut dyn Decoder) -> Result<u64> {
-    let mut count = 0u64;
-    while let RecvStatus::Ready(_) = dec.receive()? {
-        count += 1;
+fn submit_inspect(
+    dec: &mut dyn Decoder,
+    pkt: Option<&Packet>,
+    mut proof: Option<&mut TrackProof>,
+) -> Result<u64> {
+    let mut count = 0;
+    loop {
+        let accepted = dec.send_packet(pkt)? == SendStatus::Accepted;
+        let before = count;
+        loop {
+            match dec.receive()? {
+                RecvStatus::Ready(unit) => {
+                    if let Some(p) = proof.as_deref_mut() {
+                        p.observe(&unit)?;
+                    }
+                    count += 1;
+                }
+                RecvStatus::NeedMore if accepted && pkt.is_none() && proof.is_some() => {
+                    return Err(Error::invalid_data(
+                        "decoded proof",
+                        "decoder requested input after EOS",
+                    ));
+                }
+                RecvStatus::NeedMore => break,
+                RecvStatus::Eof if proof.is_some() && (!accepted || pkt.is_some()) => {
+                    return Err(Error::invalid_data(
+                        "decoded proof",
+                        "decoder ended before EOS",
+                    ));
+                }
+                RecvStatus::Eof => break,
+            }
+        }
+        if accepted {
+            return Ok(count);
+        }
+        if count == before {
+            return Err(Error::internal(
+                "inspect",
+                "decoder is full without producing output",
+            ));
+        }
     }
-    Ok(count)
 }
 
 fn inspect_packet_nals(track: Option<&TrackDescriptor>, pkt: &Packet) -> Vec<NalUnitSummary> {

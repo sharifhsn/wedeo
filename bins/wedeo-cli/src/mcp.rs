@@ -165,6 +165,13 @@ fn tool_definitions() -> JsonValue {
                     schema_prop("boolean", "Decode full stream and verify StreamHealth"),
                 ),
                 (
+                    "decoded_proof",
+                    schema_prop(
+                        "boolean",
+                        "Collect actual decoder output counts and integer PCM SHA-256; implies verification",
+                    ),
+                ),
+                (
                     "max_packets",
                     schema_prop("integer", "Optional cap on listed packets"),
                 ),
