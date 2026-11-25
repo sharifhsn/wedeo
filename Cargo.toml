@@ -18,6 +18,7 @@ members = [
     "adapters/wedeo-rav1e",
     "adapters/wedeo-symphonia",
     "bins/wedeo-cli",
+    "bins/wedeo-presentation",
     "tests/wedeo-oracle",
 ]
 exclude = ["bins/wedeo-wasm"]

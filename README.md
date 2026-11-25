@@ -54,3 +54,20 @@ Open [the local studio](http://127.0.0.1:8000/). It starts with a two-second H.2
 - [The test harness](tests/wedeo-oracle) compares selected decoder output with a pinned FFmpeg revision. [Known differences](DIVERGENCES.md) describe where behavior varies.
 
 [Roadmap](ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Historical development notes](docs/history) · [LGPL-2.1-or-later license](LICENSE)
+
+## File-fed Firefox presentation
+
+Build `cargo build --release --locked -p wedeo-presentation`. The local CLI
+`wedeo-presentation video-only.mp4 program.wav new.mp4` copies the H.264
+access units with Wedeo's native MP4 reader/writer and encodes the WAV as
+lossless FLAC in-process. The WAV provides the complete program timeline,
+including intentional silence. One FLAC sample tick is one PCM sample frame.
+The first audio sample is at zero, with zero encoder priming and no end padding.
+
+Input is one H.264 track with contiguous 24 fps timestamps starting at zero,
+equal PTS/DTS, and no edit list. The WAV must be s16le, mono or stereo, 8–48 kHz,
+and match the video duration exactly. Limits are 120 seconds, 128 MiB for
+video input and 24 MiB for WAV input. The native faststart mux buffers packet
+payloads in memory. Output must be a new file. Firefox 153 on Linux recognized
+both tracks in the 16 kHz test and its offline audio decoder reproduced the
+entire WAV. Other player and platform support for FLAC-in-MP4 varies.

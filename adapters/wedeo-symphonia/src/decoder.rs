@@ -157,7 +157,13 @@ impl SymphoniaDecoderWrapper {
         }
 
         if !audio.extradata.is_empty() {
-            sp.with_extra_data(audio.extradata.clone().into_boxed_slice());
+            // Symphonia expects only STREAMINFO, whereas MP4 demuxing
+            // preserves the full dfLa metadata block list for stream copy.
+            let extra = match (track.codec_id, audio.extradata.as_slice()) {
+                (CodecId::Flac, [0 | 0x80, 0, 0, 34, rest @ ..]) if rest.len() >= 34 => &rest[..34],
+                (_, data) => data,
+            };
+            sp.with_extra_data(extra.into());
         }
 
         let bits = if audio.bits_per_coded_sample > 0 {

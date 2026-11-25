@@ -783,7 +783,14 @@ fn write_opus_entry(track: &TrackState) -> Vec<u8> {
 
 fn write_flac_entry(track: &TrackState) -> Vec<u8> {
     let mut c = write_audio_header(track, track.bits_per_sample.max(16));
-    if !track.extradata.is_empty() {
+    if track.extradata.len() == 34 {
+        // Elementary FLAC supplies bare STREAMINFO. A dfLa box carries
+        // metadata blocks, including their type, last-block bit and length.
+        let mut block = vec![0x80, 0, 0, 34];
+        block.extend_from_slice(&track.extradata);
+        c.extend_from_slice(&full_box(b"dfLa", 0, 0, &block));
+    } else if !track.extradata.is_empty() {
+        // Preserve complete metadata block lists when copying from MP4.
         c.extend_from_slice(&full_box(b"dfLa", 0, 0, &track.extradata));
     }
     mp4_box(b"fLaC", &c)

@@ -1,0 +1,17 @@
+[package]
+name = "wedeo-presentation"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+flacenc = { version = "=0.5.1", default-features = false }
+tempfile = "3"
+wedeo-core.workspace = true
+wedeo-format-mp4.workspace = true
+wedeo-format-wav.workspace = true
