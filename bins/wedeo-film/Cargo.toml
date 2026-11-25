@@ -1,0 +1,19 @@
+[package]
+name = "wedeo-film"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+rusty_h264-encoder = "=0.17.4"
+rusty_h264-common = "=0.17.4"
+tempfile = "3"
+wedeo-core.workspace = true
+wedeo-format-mp4.workspace = true
+wedeo-syntax = { workspace = true, features = ["h264"] }
+wedeo-video-ops.workspace = true

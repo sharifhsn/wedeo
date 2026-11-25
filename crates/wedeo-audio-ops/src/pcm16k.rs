@@ -34,8 +34,10 @@ pub fn convert(input: &[u8], rate: u32, channels: u16) -> Result<Vec<u8>> {
     }
     let sums = input.chunks_exact(stride).map(|frame| {
         frame
-            .chunks_exact(2)
-            .map(|s| i32::from(i16::from_le_bytes([s[0], s[1]])))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| i32::from(i16::from_le_bytes(*s)))
             .sum::<i32>()
     });
     if rate == OUTPUT_RATE {

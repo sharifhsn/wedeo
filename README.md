@@ -65,3 +65,31 @@ Open [the local studio](http://127.0.0.1:8000/). It starts with a two-second H.2
 - [The test harness](tests/wedeo-oracle) compares selected decoder output with a pinned FFmpeg revision. [Known differences](DIVERGENCES.md) describe where behavior varies.
 
 [Roadmap](ROADMAP.md) · [Architecture](docs/ARCHITECTURE.md) · [Contributing](CONTRIBUTING.md) · [Historical development notes](docs/history) · [LGPL-2.1-or-later license](LICENSE)
+
+## Render a local film
+
+Build `cargo build --release --locked -p wedeo-film`. Pipe tightly packed RGB24
+or 8-bit planar YUV420P into the executable, then close stdin. For example,
+`wedeo-film rgb24 1280 720 802 new-film.mp4 < frames.rgb` produces one 24 fps
+H.264 Constrained Baseline track. RGB input carries nonlinear BT.709 component
+values, YUV input uses BT.709 limited range. Use even dimensions from 16×16
+through 1920×1080. The encoder accepts 1–14,400 frames and retains at most
+128 MiB of compressed payload for the native faststart MP4 muxer. It rejects
+truncated or surplus input and preserves existing output files.
+
+For an ordered PNG sequence, `python3 tools/wedeo-storyboard.py plan.json
+new-film.mp4 --encoder target/release/wedeo-film` uses Pillow for image loading,
+crop, aspect-preserving fit, padding, and text. The Rust producer encodes and
+muxes the resulting frames. Each clip selects a half-open range of its listed
+files and repeats each selected picture for `hold` frames. Clips run in list order.
+PNG paths are relative to the plan. A relative font path is resolved against the
+PNG's directory. A private X11 reader can supply packed RGB bytes directly.
+
+```json
+{"width":1280,"height":720,"clips":[
+  {"files":["title.png"],"hold":48},
+  {"files":["a.png","b.png","c.png"],"start":1,"end":3,"hold":12,
+   "crop":[10,10,200,120],"pad":"black",
+   "text":{"value":"Station 72","font":"/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf","size":32,"xy":[24,24]}}
+]}
+```
