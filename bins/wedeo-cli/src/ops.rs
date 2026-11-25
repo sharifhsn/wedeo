@@ -1196,11 +1196,20 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         if req.verify {
             let pool = BufferPool::new();
             for t in &hdr.tracks {
-                if let Some(factory) = reg.find_decoder(t.codec_id) {
-                    let ctx = CodecContext::new(Arc::clone(&pool));
-                    if let Ok(dec) = factory.open(t, ctx) {
-                        decoders.insert(t.id.0, dec);
-                    }
+                let factory = reg.find_decoder(t.codec_id);
+                let mut ctx = CodecContext::new(Arc::clone(&pool));
+                // A FLAC verification pass must check every encoded frame,
+                // including its mandatory footer. Fail closed on setup errors.
+                if t.codec_id == CodecId::Flac {
+                    ctx.error_policy = ErrorPolicy::Strict;
+                    let factory = factory.ok_or_else(|| {
+                        Error::unsupported("inspect", "FLAC verification requires a decoder")
+                    })?;
+                    decoders.insert(t.id.0, factory.open(t, ctx)?);
+                } else if let Some(factory) = factory
+                    && let Ok(dec) = factory.open(t, ctx)
+                {
+                    decoders.insert(t.id.0, dec);
                 }
             }
         }

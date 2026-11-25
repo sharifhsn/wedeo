@@ -1,8 +1,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
-use symphonia::core::codecs::DecoderOptions as SymphoniaDecoderOptions;
+use symphonia::core::checksum::Crc16Ansi;
+use symphonia::core::codecs::{CODEC_TYPE_FLAC, DecoderOptions as SymphoniaDecoderOptions};
 use symphonia::core::formats::Packet as SymphoniaPacket;
+use symphonia::core::io::Monitor;
 
 use wedeo_core::{
     AudioBlock, ChannelLayout, CodecContext, CodecId, Decoder, DecoderDescriptor, DecoderFactory,
@@ -111,6 +113,33 @@ pub(crate) fn trim_audio_block(block: &mut AudioBlock, trim_start: usize, trim_e
 
     block.nb_samples = new_nb_samples as u32;
     block.duration = new_nb_samples as i64;
+}
+
+/// A demuxed FLAC packet carries one frame. Its big-endian footer covers the
+/// encoded bytes from the sync code through the last byte before the footer.
+fn verify_flac_frame(pkt: &Packet) -> Result<()> {
+    let Some((body, footer)) = pkt.data.data().split_last_chunk::<2>() else {
+        return Err(Error::corrupt(
+            COMPONENT,
+            "missing FLAC frame CRC-16 footer",
+        ));
+    };
+    let stored = u16::from_be_bytes(*footer);
+    let mut crc = Crc16Ansi::new(0);
+    crc.process_buf_bytes(body);
+    if crc.crc() != stored {
+        return Err(Error::corrupt(
+            COMPONENT,
+            format!(
+                "FLAC frame CRC-16 mismatch on track {} (PTS {:?}, byte offset {:?}): stored {stored:04x}, calculated {:04x}",
+                pkt.track_id.0,
+                pkt.pts.get(),
+                pkt.pos,
+                crc.crc()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Symphonia decoder wrapper implementing `wedeo_core::Decoder`.
@@ -226,6 +255,21 @@ impl Decoder for SymphoniaDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
+            if self.inner.codec_params().codec == CODEC_TYPE_FLAC
+                && let Err(err) = verify_flac_frame(&pkt)
+            {
+                if self.ctx.error_policy == ErrorPolicy::Strict {
+                    return Err(err);
+                }
+                self.health.record(HealthEvent {
+                    track: pkt.track_id,
+                    pts: pkt.pts,
+                    byte_offset: pkt.pos,
+                    kind: HealthIssue::CorruptSyntax,
+                    detail: "invalid FLAC frame CRC-16",
+                });
+                continue;
+            }
             let raw_ts = pkt.pts.get().unwrap_or(0).max(0) as u64;
             let raw_dur = pkt.duration.max(0) as u64;
             let data = pkt.data.data().to_vec();

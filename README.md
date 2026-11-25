@@ -71,3 +71,11 @@ video input and 24 MiB for WAV input. The native faststart mux buffers packet
 payloads in memory. Output must be a new file. Firefox 153 on Linux recognized
 both tracks in the 16 kHz test and its offline audio decoder reproduced the
 entire WAV. Other player and platform support for FLAC-in-MP4 varies.
+
+For packetized FLAC audio, `wedeo inspect --verify FILE.mp4` checks each
+encoded frame's CRC-16 before counting the decoded block. A footer mismatch
+exits nonzero with its track, timestamp, file position when known, and stored
+and calculated CRCs. Strict decoding also rejects the frame. Resilient
+decoding records a corrupt packet in stream health and skips the affected
+audio block. A decoded-sample comparison and a frame CRC check test different
+properties; both are useful for a lossless presentation.

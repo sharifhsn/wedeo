@@ -476,3 +476,67 @@ fn remux_report_counts_written_packets_across_tracks() {
     }
     std::fs::remove_file(output).unwrap();
 }
+
+#[test]
+fn inspect_verify_checks_the_flac_footer_before_counting_a_unit() {
+    // One FLAC frame containing sixteen constant mono samples of 1234 at
+    // 16 kHz. CRC-8 of the frame header is 0x96, CRC-16 of the body is 0x346a.
+    let frame = [
+        0xff, 0xf8, 0x60, 0x08, 0x00, 0x0f, 0x96, 0x00, 0x04, 0xd2, 0x34, 0x6a,
+    ];
+    let tb = Rational::new(1, 16000);
+    let mut params = AudioStreamParams::new(16000, SampleFormat::S32, ChannelLayout::mono());
+    params.bits_per_coded_sample = 16;
+    params.extradata = vec![0; 34];
+    params.extradata[..4].copy_from_slice(&[0, 16, 0, 16]);
+    params.extradata[10..18].copy_from_slice(&((16000_u64 << 44) | (15 << 36) | 16).to_be_bytes());
+    let id = TrackId(0);
+    let mut hdr = ContainerHeader::new("mp4");
+    hdr.tracks.push(TrackDescriptor::new(
+        id,
+        CodecId::Flac,
+        tb,
+        StreamParams::Audio(params),
+    ));
+    let registry = default_registry();
+    let factory = registry.find_muxer_by_name("mp4").unwrap();
+    for (name, mask) in [("valid", 0), ("bad-footer", 1)] {
+        let path = temp_path(&format!("{name}.mp4"));
+        let mut data = frame;
+        data[11] ^= mask;
+        let mut packet = Packet::new(Buffer::from_slice(&data), id, tb);
+        packet.pts = Timestamp::new(0);
+        packet.dts = packet.pts;
+        packet.duration = 16;
+        packet.flags = PacketFlags::KEY;
+        let mut mux = factory
+            .create(Box::new(FileSink::create(&path).unwrap()))
+            .unwrap();
+        mux.write_header(&hdr).unwrap();
+        mux.write_packet(&packet).unwrap();
+        mux.finalize().unwrap();
+        let output = Command::new(wedeo_bin())
+            .args(["inspect", "--verify", "--json"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        if mask == 0 {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let json = String::from_utf8(output.stdout).unwrap();
+            assert!(
+                json.contains("\"decoded_units\": 1") && json.contains("\"is_clean\": true"),
+                "{json}"
+            );
+        } else {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("stored 346b, calculated 346a")
+            );
+        }
+    }
+}
