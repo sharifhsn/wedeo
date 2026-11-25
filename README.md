@@ -34,6 +34,17 @@ In a two-second test clip with one H.264 video track and two distinct AAC audio 
 
 To reproduce from this checkout with FFmpeg, FFprobe, Python 3, and uv installed, run `python3 scripts/check_multitrack_remux.py`. [User report](https://ffmpeg.org/pipermail/ffmpeg-user/2012-May/006470.html) · [FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Automatic-stream-selection)
 
+## Short raw PCM clips
+
+Build the audio-only executable with `cargo build --release -p wedeo-audio-ops --bin wedeo-pcm`.
+`wedeo-pcm RATE CHANNELS [FILE|-]` reads a complete headerless signed 16-bit
+little-endian clip from a file or stdin and writes headerless mono 16 kHz s16le
+to stdout. Input accepts one or two interleaved channels, integer rates from
+8,000 to 96,000 Hz, and one frame through 12 seconds. Close stdin to signal
+end of input. Invalid or oversized input exits nonzero before any output.
+A valid clip shorter than the resampling filter startup window can yield zero
+samples. The Rust entry point is `wedeo_audio_ops::pcm16k::convert`.
+
 ## Run the studio locally
 
 With Rust installed through rustup, run these commands from the repository root. The build uses the toolchain pinned in `rust-toolchain.toml`. Python 3 serves the demo locally.

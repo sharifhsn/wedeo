@@ -9,6 +9,7 @@ pub mod chain;
 pub mod dither;
 pub mod ops;
 pub mod optimizer;
+pub mod pcm16k;
 pub mod rematrix;
 pub mod resample;
 
