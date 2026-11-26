@@ -66,6 +66,19 @@ def check_fractional_rates(wedeo, oracle, directory, rng):
     print("30 rate/layout/precision combinations matched native and scalar FFmpeg waveforms")
 
 
+def check_low_bit_rates(wedeo, oracle, directory, rng):
+    dst = directory / "filtered-8bit.wav"
+    for input_fmt, width in [("u8", 1), ("s16le", 2)]:
+        src = directory / f"low-{input_fmt}.wav"
+        raw = b"".join(rng.getrandbits(width * 8).to_bytes(width, "little") for _ in range(16006))
+        run("ffmpeg", "-v", "error", "-f", input_fmt, "-ar", "48000", "-ac", "2",
+            "-i", "pipe:0", "-c:a", "pcm_" + input_fmt, src, data=raw)
+        for rate, channels in [(48000, 1), (44100, 2), (16000, 1), (32771, 2), (96000, 6)]:
+            for fmt in ("u8", "s16le"):
+                compare_resample(wedeo, oracle, src, dst, rate, channels, fmt)
+    print("20 low-bit-depth conversions matched native and scalar FFmpeg waveforms")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", required=True)
@@ -105,6 +118,7 @@ def main():
                 assert compare(args.wedeo, args.oracle, source, output, 1, target) == 8193
         check_short_streams(args.wedeo, args.oracle, directory)
         check_fractional_rates(args.wedeo, args.oracle, directory, rng)
+        check_low_bit_rates(args.wedeo, args.oracle, directory, rng)
         print(f"36 PCM format conversions, 36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
 
 

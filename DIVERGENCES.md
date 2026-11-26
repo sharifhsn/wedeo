@@ -60,7 +60,10 @@ use the portable filter.
 
 The command above compares all PCM bytes on 84 short inputs (including
 empty output at EOS) and 30 longer rate, layout and precision combinations,
-using both references on the Ryzen 5600X. Coverage includes fractional-phase
+plus 20 U8/S16 conversions, using both references on the Ryzen 5600X.
+The low-bit-depth path quantizes the filter taps to signed Q15, applies
+integer phase interpolation and writes the signed high byte for U8.
+Coverage includes fractional-phase
 interpolation at 48,001 and 32,771 Hz. Other CPU backends need native testing.
 
 ### MP3 gapless trimming

@@ -156,7 +156,25 @@ fn build_filter_bank_f64(
 }
 
 /// Internal sample buffer precision for polyphase convolution.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FilterPrecision {
+    Q15,
+    F32,
+    F64,
+}
+
+fn quantized_bank(values: Vec<f64>) -> Vec<i16> {
+    values
+        .into_iter()
+        .map(|v| ((v * 32768.0) as f32).round_ties_even() as i16)
+        .collect()
+}
+
 enum ResampleStorage {
+    Q15 {
+        filter_bank: Vec<i16>,
+        in_planes: Vec<Vec<i16>>,
+    },
     F32 {
         filter_bank: Vec<f32>,
         in_planes: Vec<Vec<f32>>,
@@ -165,6 +183,17 @@ enum ResampleStorage {
         filter_bank: Vec<f64>,
         in_planes: Vec<Vec<f64>>,
     },
+}
+
+// History movement and reflection operate on the stored samples without conversion.
+macro_rules! each_plane {
+    ($storage:expr, |$p:ident| $body:block) => {
+        match $storage {
+            ResampleStorage::Q15 { in_planes, .. } => for $p in in_planes $body,
+            ResampleStorage::F32 { in_planes, .. } => for $p in in_planes $body,
+            ResampleStorage::F64 { in_planes, .. } => for $p in in_planes $body,
+        }
+    };
 }
 
 /// Stateful Kaiser-windowed sinc polyphase resampler matching FFmpeg `n9.1` `libswresample`.
@@ -211,6 +240,22 @@ impl PolyphaseResampler {
 
     /// Construct a `PolyphaseResampler` using `f32` or `f64` internal precision.
     pub fn new(config: SwrPolyphaseConfig, channels: usize, use_f64: bool) -> Result<Self> {
+        Self::with_precision(
+            config,
+            channels,
+            if use_f64 {
+                FilterPrecision::F64
+            } else {
+                FilterPrecision::F32
+            },
+        )
+    }
+
+    pub(crate) fn with_precision(
+        config: SwrPolyphaseConfig,
+        channels: usize,
+        precision: FilterPrecision,
+    ) -> Result<Self> {
         config.validate()?;
         if channels == 0 {
             return Err(Error::invalid_argument(
@@ -277,16 +322,19 @@ impl PolyphaseResampler {
         let plane_cap = (filter_length * 3 + 4096).max(4096);
         let in_offset = filter_length;
 
-        let storage = if use_f64 {
-            ResampleStorage::F64 {
-                filter_bank: bank_f64,
-                in_planes: (0..channels).map(|_| vec![0.0_f64; plane_cap]).collect(),
-            }
-        } else {
-            ResampleStorage::F32 {
+        let storage = match precision {
+            FilterPrecision::Q15 => ResampleStorage::Q15 {
+                filter_bank: quantized_bank(bank_f64),
+                in_planes: (0..channels).map(|_| vec![0; plane_cap]).collect(),
+            },
+            FilterPrecision::F32 => ResampleStorage::F32 {
                 filter_bank: bank_f64.into_iter().map(|v| v as f32).collect(),
-                in_planes: (0..channels).map(|_| vec![0.0_f32; plane_cap]).collect(),
-            }
+                in_planes: (0..channels).map(|_| vec![0.0; plane_cap]).collect(),
+            },
+            FilterPrecision::F64 => ResampleStorage::F64 {
+                filter_bank: bank_f64,
+                in_planes: (0..channels).map(|_| vec![0.0; plane_cap]).collect(),
+            },
         };
 
         Ok(Self {
@@ -408,12 +456,11 @@ impl PolyphaseResampler {
         self.phase_count = target_phases;
 
         match &mut self.storage {
+            ResampleStorage::Q15 { filter_bank, .. } => *filter_bank = quantized_bank(bank_f64),
             ResampleStorage::F32 { filter_bank, .. } => {
-                *filter_bank = bank_f64.into_iter().map(|v| v as f32).collect();
+                *filter_bank = bank_f64.into_iter().map(|v| v as f32).collect()
             }
-            ResampleStorage::F64 { filter_bank, .. } => {
-                *filter_bank = bank_f64;
-            }
+            ResampleStorage::F64 { filter_bank, .. } => *filter_bank = bank_f64,
         }
         Ok(())
     }
@@ -500,183 +547,107 @@ impl PolyphaseResampler {
             return;
         }
         let min_offset = if self.started { 0 } else { self.filter_length };
-        if min_offset + self.in_len + add <= self.plane_cap {
-            match &mut self.storage {
-                ResampleStorage::F32 { in_planes, .. } => {
-                    for p in in_planes {
-                        p.copy_within(self.in_offset..self.in_offset + self.in_len, min_offset);
-                    }
-                }
-                ResampleStorage::F64 { in_planes, .. } => {
-                    for p in in_planes {
-                        p.copy_within(self.in_offset..self.in_offset + self.in_len, min_offset);
-                    }
-                }
-            }
-            self.in_offset = min_offset;
+        let required = min_offset + self.in_len + add;
+        let cap = if required > self.plane_cap {
+            required.next_power_of_two().max(self.plane_cap * 2)
         } else {
-            let new_cap = (min_offset + self.in_len + add)
-                .next_power_of_two()
-                .max(self.plane_cap * 2);
-            match &mut self.storage {
-                ResampleStorage::F32 { in_planes, .. } => {
-                    for p in in_planes {
-                        p.copy_within(self.in_offset..self.in_offset + self.in_len, min_offset);
-                        p.resize(new_cap, 0.0);
-                    }
-                }
-                ResampleStorage::F64 { in_planes, .. } => {
-                    for p in in_planes {
-                        p.copy_within(self.in_offset..self.in_offset + self.in_len, min_offset);
-                        p.resize(new_cap, 0.0);
-                    }
-                }
-            }
-            self.in_offset = min_offset;
-            self.plane_cap = new_cap;
-        }
+            self.plane_cap
+        };
+        each_plane!(&mut self.storage, |p| {
+            p.copy_within(self.in_offset..self.in_offset + self.in_len, min_offset);
+            p.resize(cap, Default::default());
+        });
+        self.in_offset = min_offset;
+        self.plane_cap = cap;
     }
 
-    /// Push `nb_samples` of planar `f32` audio into the resampler's history buffer.
+    fn push_from<'a, S: Copy + Into<f64> + 'a>(
+        &mut self,
+        nb_samples: usize,
+        plane: impl Fn(usize) -> &'a [S],
+    ) -> Result<()> {
+        if nb_samples == 0 {
+            return Ok(());
+        }
+        self.ensure_append_capacity(nb_samples);
+        let pos = self.in_offset + self.in_len;
+        // Each source is either f32 or f64. Conversion to f64 is exact for both.
+        fn copy<'a, S: Copy + 'a, T>(
+            dst: &mut [Vec<T>],
+            pos: usize,
+            n: usize,
+            src: impl Fn(usize) -> &'a [S],
+            cast: impl Fn(S) -> T,
+        ) {
+            for (ch, plane) in dst.iter_mut().enumerate() {
+                for (v, &input) in plane[pos..pos + n].iter_mut().zip(src(ch)) {
+                    *v = cast(input);
+                }
+            }
+        }
+        match &mut self.storage {
+            ResampleStorage::Q15 { in_planes, .. } => {
+                copy(in_planes, pos, nb_samples, plane, |s| {
+                    (s.into() * 32768.0) as i16
+                })
+            }
+            ResampleStorage::F32 { in_planes, .. } => {
+                copy(in_planes, pos, nb_samples, plane, |s| s.into() as f32)
+            }
+            ResampleStorage::F64 { in_planes, .. } => {
+                copy(in_planes, pos, nb_samples, plane, Into::into)
+            }
+        }
+        self.flushed = false;
+        self.in_len += nb_samples;
+        self.try_invert_initial();
+        Ok(())
+    }
+
+    fn push_planes<S: Copy + Into<f64>>(&mut self, planes: &[&[S]], count: usize) -> Result<()> {
+        if planes.len() != self.channels || planes.iter().any(|p| p.len() < count) {
+            return Err(Error::invalid_argument(
+                "resample",
+                "input plane count/length mismatch",
+            ));
+        }
+        self.push_from(count, |ch| planes[ch])
+    }
+    fn push_slab<S: Copy + Into<f64>>(
+        &mut self,
+        slab: &[S],
+        stride: usize,
+        count: usize,
+    ) -> Result<()> {
+        if count > stride
+            || self
+                .channels
+                .checked_mul(stride)
+                .is_none_or(|n| n > slab.len())
+        {
+            return Err(Error::invalid_argument(
+                "resample",
+                "slab dimensions too small",
+            ));
+        }
+        self.push_from(count, |ch| &slab[ch * stride..ch * stride + count])
+    }
+
+    /// Append planar F32 input to the sample history.
     pub fn push_f32(&mut self, planes: &[&[f32]], nb_samples: usize) -> Result<()> {
-        if planes.len() != self.channels {
-            return Err(Error::invalid_argument(
-                "resample",
-                format!("expected {} channels, got {}", self.channels, planes.len()),
-            ));
-        }
-        if nb_samples == 0 {
-            return Ok(());
-        }
-        self.flushed = false;
-        self.ensure_append_capacity(nb_samples);
-        let write_pos = self.in_offset + self.in_len;
-        match &mut self.storage {
-            ResampleStorage::F32 { in_planes, .. } => {
-                for (dst, src) in in_planes.iter_mut().zip(planes.iter()) {
-                    dst[write_pos..write_pos + nb_samples].copy_from_slice(&src[..nb_samples]);
-                }
-            }
-            ResampleStorage::F64 { in_planes, .. } => {
-                for (dst, src) in in_planes.iter_mut().zip(planes.iter()) {
-                    for (d, &s) in dst[write_pos..write_pos + nb_samples]
-                        .iter_mut()
-                        .zip(&src[..nb_samples])
-                    {
-                        *d = s as f64;
-                    }
-                }
-            }
-        }
-        self.in_len += nb_samples;
-        self.try_invert_initial();
-        Ok(())
+        self.push_planes(planes, nb_samples)
     }
-
-    /// Push `nb_samples` of planar `f64` audio into the resampler's history buffer.
+    /// Append planar F64 input to the sample history.
     pub fn push_f64(&mut self, planes: &[&[f64]], nb_samples: usize) -> Result<()> {
-        if planes.len() != self.channels {
-            return Err(Error::invalid_argument(
-                "resample",
-                format!("expected {} channels, got {}", self.channels, planes.len()),
-            ));
-        }
-        if nb_samples == 0 {
-            return Ok(());
-        }
-        self.flushed = false;
-        self.ensure_append_capacity(nb_samples);
-        let write_pos = self.in_offset + self.in_len;
-        match &mut self.storage {
-            ResampleStorage::F32 { in_planes, .. } => {
-                for (dst, src) in in_planes.iter_mut().zip(planes.iter()) {
-                    for (d, &s) in dst[write_pos..write_pos + nb_samples]
-                        .iter_mut()
-                        .zip(&src[..nb_samples])
-                    {
-                        *d = s as f32;
-                    }
-                }
-            }
-            ResampleStorage::F64 { in_planes, .. } => {
-                for (dst, src) in in_planes.iter_mut().zip(planes.iter()) {
-                    dst[write_pos..write_pos + nb_samples].copy_from_slice(&src[..nb_samples]);
-                }
-            }
-        }
-        self.in_len += nb_samples;
-        self.try_invert_initial();
-        Ok(())
+        self.push_planes(planes, nb_samples)
     }
-
-    /// Push `nb_samples` from a flat planar slab (`ch * stride .. ch * stride + nb_samples`).
+    /// Append F32 input from a flat planar slab.
     pub fn push_f32_slab(&mut self, slab: &[f32], stride: usize, nb_samples: usize) -> Result<()> {
-        if slab.len() < self.channels * stride || nb_samples > stride {
-            return Err(Error::invalid_argument(
-                "resample",
-                "slab dimensions too small",
-            ));
-        }
-        if nb_samples == 0 {
-            return Ok(());
-        }
-        self.flushed = false;
-        self.ensure_append_capacity(nb_samples);
-        let write_pos = self.in_offset + self.in_len;
-        match &mut self.storage {
-            ResampleStorage::F32 { in_planes, .. } => {
-                for (ch, dst) in in_planes.iter_mut().enumerate() {
-                    let src = &slab[ch * stride..ch * stride + nb_samples];
-                    dst[write_pos..write_pos + nb_samples].copy_from_slice(src);
-                }
-            }
-            ResampleStorage::F64 { in_planes, .. } => {
-                for (ch, dst) in in_planes.iter_mut().enumerate() {
-                    let src = &slab[ch * stride..ch * stride + nb_samples];
-                    for (d, &s) in dst[write_pos..write_pos + nb_samples].iter_mut().zip(src) {
-                        *d = s as f64;
-                    }
-                }
-            }
-        }
-        self.in_len += nb_samples;
-        self.try_invert_initial();
-        Ok(())
+        self.push_slab(slab, stride, nb_samples)
     }
-
-    /// Push `nb_samples` from a flat planar `f64` slab (`ch * stride .. ch * stride + nb_samples`).
+    /// Append F64 input from a flat planar slab.
     pub fn push_f64_slab(&mut self, slab: &[f64], stride: usize, nb_samples: usize) -> Result<()> {
-        if slab.len() < self.channels * stride || nb_samples > stride {
-            return Err(Error::invalid_argument(
-                "resample",
-                "slab dimensions too small",
-            ));
-        }
-        if nb_samples == 0 {
-            return Ok(());
-        }
-        self.flushed = false;
-        self.ensure_append_capacity(nb_samples);
-        let write_pos = self.in_offset + self.in_len;
-        match &mut self.storage {
-            ResampleStorage::F32 { in_planes, .. } => {
-                for (ch, dst) in in_planes.iter_mut().enumerate() {
-                    let src = &slab[ch * stride..ch * stride + nb_samples];
-                    for (d, &s) in dst[write_pos..write_pos + nb_samples].iter_mut().zip(src) {
-                        *d = s as f32;
-                    }
-                }
-            }
-            ResampleStorage::F64 { in_planes, .. } => {
-                for (ch, dst) in in_planes.iter_mut().enumerate() {
-                    let src = &slab[ch * stride..ch * stride + nb_samples];
-                    dst[write_pos..write_pos + nb_samples].copy_from_slice(src);
-                }
-            }
-        }
-        self.in_len += nb_samples;
-        self.try_invert_initial();
-        Ok(())
+        self.push_slab(slab, stride, nb_samples)
     }
 
     /// Symmetric boundary reflection for the initial `filter_length` taps (`resample.c`: `invert_initial_buffer`).
@@ -691,23 +662,11 @@ impl PolyphaseResampler {
         let origin = self.in_offset;
         let fl = self.filter_length;
 
-        match &mut self.storage {
-            ResampleStorage::F32 { in_planes, .. } => {
-                for p in in_planes {
-                    for n in 1..=fl {
-                        p[origin - n] = p[origin + n];
-                    }
-                }
+        each_plane!(&mut self.storage, |p| {
+            for n in 1..=fl {
+                p[origin - n] = p[origin + n];
             }
-            ResampleStorage::F64 { in_planes, .. } => {
-                for p in in_planes {
-                    for n in 1..=fl {
-                        p[origin - n] = p[origin + n];
-                    }
-                }
-            }
-        }
-
+        });
         let mut left_pad = 0usize;
         while self.index < 0 {
             left_pad += 1;
@@ -732,24 +691,11 @@ impl PolyphaseResampler {
             let reflection = self.in_len.min(self.filter_length).div_ceil(2);
             self.ensure_append_capacity(reflection);
             let end = self.in_offset + self.in_len;
-            match &mut self.storage {
-                ResampleStorage::F32 { in_planes, .. } => {
-                    for p in in_planes {
-                        for j in 0..reflection {
-                            let idx = end - 1 - j.min(self.in_len - 1);
-                            p[end + j] = p[idx];
-                        }
-                    }
+            each_plane!(&mut self.storage, |p| {
+                for j in 0..reflection {
+                    p[end + j] = p[end - 1 - j];
                 }
-                ResampleStorage::F64 { in_planes, .. } => {
-                    for p in in_planes {
-                        for j in 0..reflection {
-                            let idx = end - 1 - j.min(self.in_len - 1);
-                            p[end + j] = p[idx];
-                        }
-                    }
-                }
-            }
+            });
             self.in_len += reflection;
         }
         self.try_invert_initial();
@@ -908,6 +854,10 @@ impl PolyphaseResampler {
                 continue;
             }
             advanced = Some(match &self.storage {
+                ResampleStorage::Q15 {
+                    filter_bank,
+                    in_planes,
+                } => resample_q15(&in_planes[ch][input.clone()], dst, filter_bank, step),
                 ResampleStorage::F32 {
                     filter_bank,
                     in_planes,
@@ -964,12 +914,12 @@ impl FilterStep {
     }
 
     #[inline(always)]
-    fn run<F, T>(
+    fn run<F, C, T>(
         self,
         src: &[F],
         dst: &mut [T],
-        bank: &[F],
-        mut filter: impl FnMut(&[F], &[F], Option<&[F]>, i64) -> T,
+        bank: &[C],
+        mut filter: impl FnMut(&[F], &[C], Option<&[C]>, i64) -> T,
     ) -> (usize, i64, i64) {
         let mut index = self.index % self.phase_count;
         let mut sample = (self.index / self.phase_count) as usize;
@@ -1026,6 +976,47 @@ impl FilterOutput for f64 {
     fn from_f64(x: f64) -> Self {
         x
     }
+}
+
+// libswresample's S16 kernel uses a half-unit rounding bias on the Q30
+// dot product, and signed integer division for fractional phase interpolation.
+fn resample_q15<T: FilterOutput>(
+    src: &[i16],
+    dst: &mut [T],
+    bank: &[i16],
+    step: FilterStep,
+) -> (usize, i64, i64) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(simd) = step.avx2 {
+        return x86::q15_channel(simd, src, dst, bank, step);
+    }
+    let taps = step.filter_length;
+    step.run(src, dst, bank, |samples, row, next, frac| {
+        let mut even = 16384i32;
+        let mut odd = 0i32;
+        let mut second = 16384i32;
+        for (i, (&v, &weight)) in samples.iter().zip(row).take(taps).enumerate() {
+            let sample = i32::from(v);
+            let product = sample * i32::from(weight);
+            if i % 2 == 0 {
+                even = even.wrapping_add(product);
+            } else {
+                odd = odd.wrapping_add(product);
+            }
+            if let Some(next) = next {
+                second = second.wrapping_add(sample * i32::from(next[i]));
+            }
+        }
+        let a = even.wrapping_add(odd);
+        let value = if next.is_some() {
+            let delta = i64::from(second.wrapping_sub(a)) * frac / step.src_incr;
+            i64::from(a.wrapping_add(delta as i32))
+        } else {
+            i64::from(even) + i64::from(odd)
+        };
+        let quantized = (value >> 15).clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+        T::from_f32(quantized as f32 * (1.0 / 32768.0))
+    })
 }
 
 macro_rules! scalar_filter {
@@ -1094,7 +1085,78 @@ fn resample_channel_f64<T: FilterOutput>(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
     use super::{FilterOutput, FilterStep};
-    use fearless_simd::{f32x8, f64x4, prelude::*, x86::Avx2};
+    use fearless_simd::{f32x8, f64x4, i16x8, i32x4, prelude::*, x86::Avx2};
+
+    pub(super) fn q15_channel<T: FilterOutput>(
+        simd: Avx2,
+        src: &[i16],
+        dst: &mut [T],
+        bank: &[i16],
+        step: FilterStep,
+    ) -> (usize, i64, i64) {
+        #[inline(always)]
+        fn run<T: FilterOutput, const N: usize>(
+            simd: Avx2,
+            src: &[i16],
+            dst: &mut [T],
+            bank: &[i16],
+            step: FilterStep,
+        ) -> (usize, i64, i64) {
+            let used = step.filter_length.next_multiple_of(8);
+            step.run(src, dst, bank, |samples, row, next, frac| {
+                let (data, tail) = samples[..used.min(samples.len())].as_chunks::<8>();
+                let weights = row[..used].as_chunks::<8>().0;
+                let mut a = i32x4::splat(simd, 0);
+                let mut b = a;
+                if N != 0
+                    && let Some(data) = data.first_chunk::<N>()
+                {
+                    let weights = weights.first_chunk::<N>().unwrap();
+                    for i in 0..N {
+                        a += i16x8::from_slice(simd, &data[i])
+                            .pairwise_dot_product(i16x8::from_slice(simd, &weights[i]));
+                    }
+                } else {
+                    for (i, (s, f)) in data.iter().zip(weights).enumerate() {
+                        let v = i16x8::from_slice(simd, s);
+                        a += v.pairwise_dot_product(i16x8::from_slice(simd, f));
+                        if let Some(n) = next {
+                            b += v.pairwise_dot_product(i16x8::from_slice(
+                                simd,
+                                &n[8 * i..8 * i + 8],
+                            ));
+                        }
+                    }
+                }
+                if !tail.is_empty() {
+                    let mut padded = [0; 8];
+                    padded[..tail.len()].copy_from_slice(tail);
+                    let v = i16x8::from_slice(simd, &padded);
+                    let i = data.len();
+                    a += v.pairwise_dot_product(i16x8::from_slice(simd, &weights[i]));
+                    if let Some(n) = next {
+                        b += v.pairwise_dot_product(i16x8::from_slice(simd, &n[8 * i..8 * i + 8]));
+                    }
+                }
+                let a = a.reduce_sum().wrapping_add(16384);
+                let value = if N == 0 && next.is_some() {
+                    let delta = b.reduce_sum().wrapping_add(16384).wrapping_sub(a);
+                    a.wrapping_add((i64::from(delta) * frac / step.src_incr) as i32)
+                } else {
+                    a
+                };
+                T::from_f32(
+                    (value >> 15).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as f32
+                        * (1.0 / 32768.0),
+                )
+            })
+        }
+        simd.vectorize(|| match (step.use_linear, step.filter_length.div_ceil(8)) {
+            (false, 4) => run::<T, 4>(simd, src, dst, bank, step),
+            (false, 5) => run::<T, 5>(simd, src, dst, bank, step),
+            _ => run::<T, 0>(simd, src, dst, bank, step),
+        })
+    }
 
     // Match libswresample/x86/resample.asm: fused lane accumulators,
     // add high and low halves, interpolate, then reduce the remaining lanes.

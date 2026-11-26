@@ -21,7 +21,7 @@ use crate::dither::{
 use crate::integer::IntegerCast;
 use crate::ops::{AudioContract, AudioDither, AudioOp, AudioOpList, ChannelMatrix};
 use crate::optimizer;
-use crate::resample::PolyphaseResampler;
+use crate::resample::{FilterPrecision, PolyphaseResampler};
 
 /// L1-cache-resident planar processing slab length in samples per channel.
 pub const AUDIO_SLAB_SAMPLES: usize = 1024;
@@ -417,31 +417,25 @@ impl SlabStorage {
 /// The integer remix stage in libswresample uses Q15 coefficients and
 /// rounds the dot product once. S16 samples unpacked into the existing
 /// planar slabs are exactly representable.
-enum InputMix {
+enum CompiledMix {
     None,
     Float(ChannelMatrix),
     S16(Vec<Vec<(usize, i32)>>),
 }
 
-impl InputMix {
+impl CompiledMix {
     fn compile(
         matrix: Option<ChannelMatrix>,
         src: &AudioContract,
         dst: &AudioContract,
-        resampling: bool,
-        dither: AudioDither,
+        integer: bool,
     ) -> Result<Self> {
         let Some(matrix) = matrix else {
             return Ok(Self::None);
         };
-        if resampling
-            || dither != AudioDither::None
-            || src.format.packed() != SampleFormat::S16
-            || dst.format.packed() != SampleFormat::S16
-        {
+        if !integer {
             return Ok(Self::Float(matrix));
         }
-
         if matrix.in_channels != src.channel_layout.nb_channels as usize
             || matrix.out_channels != dst.channel_layout.nb_channels as usize
             || matrix.in_channels.checked_mul(matrix.out_channels) != Some(matrix.coeffs.len())
@@ -517,6 +511,18 @@ impl InputMix {
                     unreachable!("S16 contracts use f32 slabs");
                 };
                 for (out, row) in rows.iter().enumerate() {
+                    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                    if let Some(simd) = fearless_simd::Level::new().as_avx2()
+                        && row
+                            .iter()
+                            .map(|&(_, w)| u64::from(w.unsigned_abs()))
+                            .sum::<u64>()
+                            <= 65535
+                    {
+                        let start = out * AUDIO_SLAB_SAMPLES;
+                        mix_row_s16(simd, row, slab_a, &mut slab_b[start..start + count]);
+                        continue;
+                    }
                     let mut sums = [16384i64; AUDIO_SLAB_SAMPLES];
                     for &(input, weight) in row {
                         let start = input * AUDIO_SLAB_SAMPLES;
@@ -533,6 +539,35 @@ impl InputMix {
         }
         true
     }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+fn mix_row_s16(
+    simd: fearless_simd::x86::Avx2,
+    row: &[(usize, i32)],
+    inputs: &[f32],
+    output: &mut [f32],
+) {
+    use fearless_simd::{f32x8, i32x8, prelude::*};
+    simd.vectorize(|| {
+        let (blocks, tail) = output.as_chunks_mut::<8>();
+        for (i, target) in blocks.iter_mut().enumerate() {
+            let mut sum = i32x8::splat(simd, 16384);
+            for &(ch, weight) in row {
+                let base = ch * AUDIO_SLAB_SAMPLES + i * 8;
+                let samples = f32x8::from_slice(simd, &inputs[base..base + 8]);
+                sum += i32x8::truncate_from(samples * 32768.0) * weight;
+            }
+            (f32x8::float_from(sum >> 15) * (1.0 / 32768.0)).store_slice(target);
+        }
+        for (i, target) in tail.iter_mut().enumerate() {
+            let off = blocks.len() * 8 + i;
+            let sum = row.iter().fold(16384i32, |acc, &(ch, w)| {
+                acc + (inputs[ch * AUDIO_SLAB_SAMPLES + off] * 32768.0) as i32 * w
+            });
+            *target = (sum >> 15) as f32 * (1.0 / 32768.0);
+        }
+    })
 }
 
 /// Apply the same Q15 rows directly to interleaved S16 frames. Packed input
@@ -578,9 +613,10 @@ pub struct CompiledAudioOps {
     remaining_skip_start: u64,
     initial_skip_start: u32,
     trim_tail: Option<TrimTailState>,
-    pre_rematrix: InputMix,
+    pre_rematrix: CompiledMix,
     resampler: Option<PolyphaseResampler>,
-    post_rematrix: Option<ChannelMatrix>,
+    post_rematrix: CompiledMix,
+    narrow_u8: bool,
     dither: DitherState,
     reframe_size: Option<usize>,
     reframe_ring: Option<RingSampleBuffer>,
@@ -657,9 +693,21 @@ impl CompiledAudioOps {
                 && pre_rematrix.is_none()
                 && post_rematrix.is_none()
                 && high_precision(op_list.dst.format));
+        let widths = op_list.src.format.bytes_per_sample() + op_list.dst.format.bytes_per_sample();
+        let integer = dither_mode == AudioDither::None
+            && op_list.src.format.bytes_per_sample() <= 2
+            && op_list.dst.format.bytes_per_sample() <= 2
+            && (resample_cfg.is_none() || widths <= 3);
         let resampler = if let Some(cfg) = resample_cfg {
             let resample_ch = pre_rematrix.as_ref().map_or(src_ch, |m| m.out_channels);
-            let mut resampler = PolyphaseResampler::new(cfg, resample_ch, use_f64)?;
+            let precision = if integer {
+                FilterPrecision::Q15
+            } else if use_f64 {
+                FilterPrecision::F64
+            } else {
+                FilterPrecision::F32
+            };
+            let mut resampler = PolyphaseResampler::with_precision(cfg, resample_ch, precision)?;
             if pre_rematrix.is_some() || post_rematrix.is_some() {
                 resampler.skip_channels(|ch| {
                     pre_rematrix
@@ -723,15 +771,15 @@ impl CompiledAudioOps {
             remaining_skip_start: trim.skip_start as u64,
             initial_skip_start: trim.skip_start,
             trim_tail,
-            pre_rematrix: InputMix::compile(
-                pre_rematrix,
+            pre_rematrix: CompiledMix::compile(pre_rematrix, &op_list.src, &op_list.dst, integer)?,
+            post_rematrix: CompiledMix::compile(
+                post_rematrix,
                 &op_list.src,
                 &op_list.dst,
-                resampler.is_some(),
-                dither_mode,
+                integer,
             )?,
             resampler,
-            post_rematrix,
+            narrow_u8: integer && op_list.dst.format.packed() == SampleFormat::U8,
             dither: DitherState::new(dither_mode, dst_ch),
             reframe_size,
             reframe_ring,
@@ -1082,7 +1130,6 @@ impl CompiledAudioOps {
         // Fast non-resampling, non-reframing path: still executes in L1 1024-sample slabs,
         // writing directly into a single pooled output AudioBlock.
         if self.resampler.is_none() && self.reframe_ring.is_none() {
-            let dst_ch = self.dst.channel_layout.nb_channels as usize;
             let dst_fmt = self.dst.format;
             let mut dst_bufs = self.allocate_output(count, pool);
 
@@ -1090,7 +1137,7 @@ impl CompiledAudioOps {
             let src_fmt = self.src.format;
             if src_fmt == SampleFormat::S16
                 && dst_fmt == SampleFormat::S16
-                && let InputMix::S16(rows) = &self.pre_rematrix
+                && let CompiledMix::S16(rows) = &self.pre_rematrix
             {
                 let dst = dst_bufs[0].try_data_mut().ok_or_else(|| {
                     Error::internal("audio_chain", "pooled output is not writable")
@@ -1110,16 +1157,7 @@ impl CompiledAudioOps {
                         &mut self.slabs,
                     )?;
                     let out_in_b = self.pre_rematrix.apply(&mut self.slabs, chunk);
-                    let clipped = pack_slab_into_buffers(
-                        &self.slabs,
-                        out_in_b,
-                        dst_ch,
-                        chunk,
-                        dst_fmt,
-                        &mut self.dither,
-                        &mut dst_bufs,
-                        offset,
-                    );
+                    let clipped = self.pack_buffers(out_in_b, chunk, &mut dst_bufs, offset);
                     record_clipping(&mut self.health, self.last_pts, clipped);
                     offset += chunk;
                 }
@@ -1256,19 +1294,7 @@ impl CompiledAudioOps {
                 self.emit_post_resample_slab(drained, side_data, pool, out)?;
             }
         } else {
-            // If pre_rematrix left result in slab_b, move/handle post_rematrix cleanly.
-            let final_in_b = if let Some(post) = &self.post_rematrix {
-                if out_in_b {
-                    apply_rematrix_b_to_a(post, &mut self.slabs, chunk);
-                    false
-                } else {
-                    apply_rematrix_a_to_b(post, &mut self.slabs, chunk);
-                    true
-                }
-            } else {
-                out_in_b
-            };
-            self.write_slab_to_output_or_ring(final_in_b, chunk, side_data, pool, out);
+            self.write_slab_to_output_or_ring(out_in_b, chunk, side_data, pool, out);
         }
 
         Ok(())
@@ -1282,8 +1308,7 @@ impl CompiledAudioOps {
         out: &mut Vec<AudioBlock>,
     ) -> Result<()> {
         // Resampler drains into slab_a (`in_b == false`).
-        let final_in_b =
-            apply_rematrix_on_slabs(self.post_rematrix.as_ref(), &mut self.slabs, count);
+        let final_in_b = self.post_rematrix.apply(&mut self.slabs, count);
         self.write_slab_to_output_or_ring(final_in_b, count, side_data, pool, out);
         Ok(())
     }
@@ -1296,34 +1321,14 @@ impl CompiledAudioOps {
         pool: &Arc<BufferPool>,
         out: &mut Vec<AudioBlock>,
     ) {
-        let dst_ch = self.dst.channel_layout.nb_channels as usize;
-        let dst_fmt = self.dst.format;
-
         if let Some(fs) = self.reframe_size {
-            let clipped = pack_slab_into_vecs(
-                &self.slabs,
-                use_slab_b,
-                dst_ch,
-                count,
-                dst_fmt,
-                &mut self.dither,
-                &mut self.pack_scratch_vecs,
-            );
+            let clipped = self.pack_vecs(use_slab_b, count);
             record_clipping(&mut self.health, self.last_pts, clipped);
 
             self.queue_scratch(count, fs, side_data, pool, out);
         } else {
             let mut dst_bufs = self.allocate_output(count, pool);
-            let clipped = pack_slab_into_buffers(
-                &self.slabs,
-                use_slab_b,
-                dst_ch,
-                count,
-                dst_fmt,
-                &mut self.dither,
-                &mut dst_bufs,
-                0,
-            );
+            let clipped = self.pack_buffers(use_slab_b, count, &mut dst_bufs, 0);
             record_clipping(&mut self.health, self.last_pts, clipped);
 
             self.emit_output(dst_bufs, count, side_data, out);
@@ -1472,29 +1477,10 @@ fn unpack_bytes_f64(src: &[u8], fmt: SampleFormat, dst: &mut [f64]) {
     }
 }
 
-fn apply_rematrix_on_slabs(
-    matrix: Option<&ChannelMatrix>,
-    slabs: &mut SlabStorage,
-    count: usize,
-) -> bool {
-    let Some(m) = matrix else {
-        return false;
-    };
-    apply_rematrix_a_to_b(m, slabs, count);
-    true
-}
-
 fn apply_rematrix_a_to_b(m: &ChannelMatrix, slabs: &mut SlabStorage, count: usize) {
     match slabs {
         SlabStorage::F32 { slab_a, slab_b } => rematrix_slab_f32(m, slab_a, slab_b, count),
         SlabStorage::F64 { slab_a, slab_b } => rematrix_slab_f64(m, slab_a, slab_b, count),
-    }
-}
-
-fn apply_rematrix_b_to_a(m: &ChannelMatrix, slabs: &mut SlabStorage, count: usize) {
-    match slabs {
-        SlabStorage::F32 { slab_a, slab_b } => rematrix_slab_f32(m, slab_b, slab_a, count),
-        SlabStorage::F64 { slab_a, slab_b } => rematrix_slab_f64(m, slab_b, slab_a, count),
     }
 }
 
@@ -1577,80 +1563,124 @@ fn drain_resampler_into_slab(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn pack_slab_into_buffers(
-    slabs: &SlabStorage,
-    use_slab_b: bool,
-    channels: usize,
+// Every input here is a normalized integer. Biasing by 128 before truncation
+// is the signed S16 high byte translated to unsigned PCM.
+fn pack_high_bytes<'a>(
+    slab: &[f32],
+    output: impl Iterator<Item = Option<&'a mut [u8]>>,
+    lanes: usize,
     count: usize,
-    fmt: SampleFormat,
-    dither: &mut DitherState,
-    dst_buffers: &mut [Buffer],
-    dst_sample_offset: usize,
+    offset: usize,
 ) -> u64 {
-    match slabs {
-        SlabStorage::F32 { slab_a, slab_b } => {
-            let src = if use_slab_b { slab_b } else { slab_a };
-            pack_slab_f32_to_buffers(
-                src,
-                AUDIO_SLAB_SAMPLES,
-                channels,
-                count,
-                fmt,
-                dither,
-                dst_buffers,
-                dst_sample_offset,
-            )
-        }
-        SlabStorage::F64 { slab_a, slab_b } => {
-            let src = if use_slab_b { slab_b } else { slab_a };
-            pack_slab_f64_to_buffers(
-                src,
-                AUDIO_SLAB_SAMPLES,
-                channels,
-                count,
-                fmt,
-                dither,
-                dst_buffers,
-                dst_sample_offset,
-            )
+    let mut clipped = 0;
+    for (plane, dst) in output.enumerate() {
+        let Some(dst) = dst else {
+            continue;
+        };
+        let frames = &mut dst[offset * lanes..(offset + count) * lanes];
+        for lane in 0..lanes {
+            let base = (plane * lanes + lane) * AUDIO_SLAB_SAMPLES;
+            for (&v, frame) in slab[base..base + count]
+                .iter()
+                .zip(frames.chunks_exact_mut(lanes))
+            {
+                clipped += u64::from(!(-1.0..1.0).contains(&v));
+                frame[lane] = (v * 128.0 + 128.0) as u8;
+            }
         }
     }
+    clipped
 }
 
-fn pack_slab_into_vecs(
-    slabs: &SlabStorage,
-    use_slab_b: bool,
-    channels: usize,
-    count: usize,
-    fmt: SampleFormat,
-    dither: &mut DitherState,
-    dst_vecs: &mut [Vec<u8>],
-) -> u64 {
-    match slabs {
-        SlabStorage::F32 { slab_a, slab_b } => {
-            let src = if use_slab_b { slab_b } else { slab_a };
-            pack_slab_f32_to_vecs(
-                src,
-                AUDIO_SLAB_SAMPLES,
-                channels,
-                count,
-                fmt,
-                dither,
-                dst_vecs,
-            )
+impl CompiledAudioOps {
+    fn pack_buffers(
+        &mut self,
+        use_slab_b: bool,
+        count: usize,
+        dst_buffers: &mut [Buffer],
+        dst_sample_offset: usize,
+    ) -> u64 {
+        let fmt = self.dst.format;
+        let channels = self.dst.channel_layout.nb_channels as usize;
+        let dither = &mut self.dither;
+        match &self.slabs {
+            SlabStorage::F32 { slab_a, slab_b } => {
+                let src = if use_slab_b { slab_b } else { slab_a };
+                if self.narrow_u8 {
+                    return pack_high_bytes(
+                        src,
+                        dst_buffers.iter_mut().map(Buffer::try_data_mut),
+                        if fmt.is_planar() { 1 } else { channels },
+                        count,
+                        dst_sample_offset,
+                    );
+                }
+                pack_slab_f32_to_buffers(
+                    src,
+                    AUDIO_SLAB_SAMPLES,
+                    channels,
+                    count,
+                    fmt,
+                    dither,
+                    dst_buffers,
+                    dst_sample_offset,
+                )
+            }
+            SlabStorage::F64 { slab_a, slab_b } => {
+                let src = if use_slab_b { slab_b } else { slab_a };
+                pack_slab_f64_to_buffers(
+                    src,
+                    AUDIO_SLAB_SAMPLES,
+                    channels,
+                    count,
+                    fmt,
+                    dither,
+                    dst_buffers,
+                    dst_sample_offset,
+                )
+            }
         }
-        SlabStorage::F64 { slab_a, slab_b } => {
-            let src = if use_slab_b { slab_b } else { slab_a };
-            pack_slab_f64_to_vecs(
-                src,
-                AUDIO_SLAB_SAMPLES,
-                channels,
-                count,
-                fmt,
-                dither,
-                dst_vecs,
-            )
+    }
+
+    fn pack_vecs(&mut self, use_slab_b: bool, count: usize) -> u64 {
+        let fmt = self.dst.format;
+        let channels = self.dst.channel_layout.nb_channels as usize;
+        let dither = &mut self.dither;
+        let dst_vecs = &mut self.pack_scratch_vecs;
+        match &self.slabs {
+            SlabStorage::F32 { slab_a, slab_b } => {
+                let src = if use_slab_b { slab_b } else { slab_a };
+                if self.narrow_u8 {
+                    return pack_high_bytes(
+                        src,
+                        dst_vecs.iter_mut().map(|v| Some(v.as_mut_slice())),
+                        if fmt.is_planar() { 1 } else { channels },
+                        count,
+                        0,
+                    );
+                }
+                pack_slab_f32_to_vecs(
+                    src,
+                    AUDIO_SLAB_SAMPLES,
+                    channels,
+                    count,
+                    fmt,
+                    dither,
+                    dst_vecs,
+                )
+            }
+            SlabStorage::F64 { slab_a, slab_b } => {
+                let src = if use_slab_b { slab_b } else { slab_a };
+                pack_slab_f64_to_vecs(
+                    src,
+                    AUDIO_SLAB_SAMPLES,
+                    channels,
+                    count,
+                    fmt,
+                    dither,
+                    dst_vecs,
+                )
+            }
         }
     }
 }
