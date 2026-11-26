@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use opus1::multistream::{ChannelMappingTable, MultistreamDecoder};
+
 use wedeo_core::{
     AudioBlock, ChannelLayout, CodecContext, CodecId, Decoder, DecoderDescriptor, DecoderFactory,
     Error, ErrorPolicy, HealthEvent, HealthIssue, MediaType, MediaUnit, OptionSchema, Packet,
@@ -29,7 +31,7 @@ const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
 /// Opus always decodes at 8/12/16/24/48 kHz internally. We decode to
 /// `SampleFormat::F32` at the nearest valid Opus output rate (48 kHz by default).
 pub struct OpusDecoderWrapper {
-    inner: opus1::OpusDecoder,
+    inner: OpusStreams,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -42,6 +44,24 @@ pub struct OpusDecoderWrapper {
     decode_buf: Vec<f32>,
 }
 
+enum OpusStreams {
+    Single(opus1::OpusDecoder),
+    Mapped(Box<MultistreamDecoder>),
+}
+
+// Indices into the Opus family-1 (Vorbis order) map for each native PCM
+// channel, in FFmpeg's ff_vorbis_channel_layout_offsets order.
+const VORBIS_ORDER: [&[usize]; 8] = [
+    &[0],
+    &[0, 1],
+    &[0, 2, 1],
+    &[0, 1, 2, 3],
+    &[0, 2, 1, 3, 4],
+    &[0, 2, 1, 5, 3, 4],
+    &[0, 2, 1, 6, 5, 3, 4],
+    &[0, 2, 1, 7, 5, 6, 3, 4],
+];
+
 impl OpusDecoderWrapper {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Result<Self> {
         let Some(audio) = track.params.audio() else {
@@ -51,31 +71,17 @@ impl OpusDecoderWrapper {
             ));
         };
 
-        // Determine channel count. Priority:
-        // 1. Explicit channel layout from container
-        // 2. Opus ID header in extradata (byte 9 = channel count, per RFC 7845)
-        // 3. Default to stereo (most common for Opus)
-        let channels = if audio.channel_layout.nb_channels > 0 {
-            audio.channel_layout.nb_channels as usize
-        } else if audio.extradata.len() >= 10 && &audio.extradata[..8] == b"OpusHead" {
-            audio.extradata[9] as usize
-        } else {
-            2
-        };
-
-        if channels > 2 {
-            return Err(Error::unsupported(
-                COMPONENT,
-                format!("opus1: only mono/stereo supported, got {channels} channels"),
-            ));
+        let head = audio.extradata.strip_prefix(b"OpusHead");
+        if head.is_some_and(|h| h.len() < 11 || h[0] > 15 || h[1] == 0) {
+            return Err(Error::invalid_data(COMPONENT, "invalid OpusHead"));
         }
-        let channels = channels.max(1);
-        let opus_channels = if channels == 1 {
-            opus1::Channels::Mono
-        } else {
-            opus1::Channels::Stereo
-        };
-
+        let channels = head.map_or_else(
+            || match audio.channel_layout.nb_channels {
+                0 => 2,
+                n => n as usize,
+            },
+            |h| usize::from(h[1]),
+        );
         let (opus_rate, sample_rate) = match audio.sample_rate {
             8_000 => (opus1::SampleRate::Hz8000, 8_000),
             12_000 => (opus1::SampleRate::Hz12000, 12_000),
@@ -84,16 +90,50 @@ impl OpusDecoderWrapper {
             _ => (opus1::SampleRate::Hz48000, 48_000),
         };
 
-        let inner = opus1::OpusDecoder::new(opus_rate, opus_channels)
-            .map_err(|e| Error::invalid_argument(COMPONENT, format!("opus1 init: {e}")))?;
-
-        let max_frame = MAX_OPUS_FRAME_SAMPLES * channels;
-
-        let channel_layout = if audio.channel_layout.nb_channels > 0 {
-            audio.channel_layout.clone()
-        } else {
-            ChannelLayout::default_for_count(channels as u32)
+        let gain = head.map_or(0, |h| i16::from_le_bytes([h[8], h[9]]));
+        let family = head.map_or(0, |h| h[10]);
+        let init_error = |e| Error::invalid_data(COMPONENT, format!("Opus decoder: {e}"));
+        let (inner, channel_layout) = match (family, head) {
+            (0, _) if channels <= 2 => {
+                let count = if channels == 1 {
+                    opus1::Channels::Mono
+                } else {
+                    opus1::Channels::Stereo
+                };
+                let mut dec = opus1::OpusDecoder::new(opus_rate, count).map_err(init_error)?;
+                dec.set_gain(gain);
+                (
+                    OpusStreams::Single(dec),
+                    ChannelLayout::default_for_count(channels as u32),
+                )
+            }
+            (1, Some(header)) if channels <= 8 => {
+                let mut table = ChannelMappingTable::parse(1, channels as u8, &header[11..])
+                    .ok_or_else(|| {
+                        Error::invalid_data(COMPONENT, "truncated Opus channel mapping table")
+                    })?;
+                table.mapping = VORBIS_ORDER[channels - 1]
+                    .iter()
+                    .map(|&i| table.mapping[i])
+                    .collect();
+                let mut dec = MultistreamDecoder::from_mapping_table(opus_rate, &table)
+                    .map_err(init_error)?;
+                dec.set_gain(gain);
+                // RFC 7845 family 1 has a fixed speaker assignment for each count.
+                let mask = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f][channels - 1];
+                (
+                    OpusStreams::Mapped(Box::new(dec)),
+                    ChannelLayout::from_wav_channel_mask(mask),
+                )
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    COMPONENT,
+                    format!("Opus mapping family {family} with {channels} channels"),
+                ));
+            }
         };
+        let max_frame = MAX_OPUS_FRAME_SAMPLES * channels;
 
         let track_time_base = if track.time_base.is_valid() {
             track.time_base
@@ -134,26 +174,30 @@ impl Decoder for OpusDecoderWrapper {
         while let Some(pkt) = self.pending_packets.pop_front() {
             let data = pkt.data.data();
 
-            let samples_per_channel =
-                match self
-                    .inner
-                    .decode(data, MAX_OPUS_FRAME_SAMPLES, &mut self.decode_buf)
-                {
-                    Ok(n) => n,
-                    Err(e) => {
-                        if self.ctx.error_policy == ErrorPolicy::Strict {
-                            return Err(Error::corrupt(COMPONENT, format!("opus decode: {e}")));
-                        }
-                        self.health.record(HealthEvent {
-                            track: pkt.track_id,
-                            pts: pkt.pts,
-                            byte_offset: pkt.pos,
-                            kind: HealthIssue::CorruptSyntax,
-                            detail: "opus audio decode error",
-                        });
-                        continue;
+            let result = match &mut self.inner {
+                OpusStreams::Single(dec) => {
+                    dec.decode(data, MAX_OPUS_FRAME_SAMPLES, &mut self.decode_buf)
+                }
+                OpusStreams::Mapped(dec) => {
+                    dec.decode(data, MAX_OPUS_FRAME_SAMPLES, &mut self.decode_buf)
+                }
+            };
+            let samples_per_channel = match result {
+                Ok(n) => n,
+                Err(e) => {
+                    if self.ctx.error_policy == ErrorPolicy::Strict {
+                        return Err(Error::corrupt(COMPONENT, format!("opus decode: {e}")));
                     }
-                };
+                    self.health.record(HealthEvent {
+                        track: pkt.track_id,
+                        pts: pkt.pts,
+                        byte_offset: pkt.pos,
+                        kind: HealthIssue::CorruptSyntax,
+                        detail: "opus audio decode error",
+                    });
+                    continue;
+                }
+            };
 
             let total_samples = samples_per_channel * self.channels;
             let mut pcm_bytes = Vec::with_capacity(total_samples * 4);
@@ -208,7 +252,10 @@ impl Decoder for OpusDecoderWrapper {
     }
 
     fn flush(&mut self) {
-        self.inner.reset_state();
+        match &mut self.inner {
+            OpusStreams::Single(dec) => dec.reset_state(),
+            OpusStreams::Mapped(dec) => dec.reset_state(),
+        }
         self.pending_packets.clear();
         self.drained = false;
     }

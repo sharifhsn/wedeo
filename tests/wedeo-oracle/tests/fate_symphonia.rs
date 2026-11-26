@@ -356,6 +356,53 @@ fn opus_eos_granule_and_preskip_survive_full_decode_and_seek() {
 }
 
 #[test]
+fn opus_surround_preserves_speaker_order_and_header_gain() {
+    let scratch = tempfile::tempdir().unwrap();
+    let path = scratch.path().join("speakers.ogg");
+    for (layout, channels, gain) in [("mono", 1, -1536), ("5.1", 6, 768), ("7.1", 8, 0)] {
+        let tones = (0..channels)
+            .map(|ch| format!("0.08*sin(2*PI*{}*t)", 71 + 83 * ch))
+            .collect::<Vec<_>>()
+            .join("|");
+        let signal = format!("aevalsrc={tones}:s=48000:d=0.42:c={layout}");
+        let output = Command::new(system_ffmpeg_bin())
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &signal,
+                "-c:a",
+                "libopus",
+                "-application",
+                "lowdelay",
+                "-mapping_family",
+                "1",
+                "-bsf:a",
+                &format!("opus_metadata=gain={gain}"),
+            ])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let expected = decode_ffmpeg_oracle_f32(&path);
+        let actual = decode_wedeo_to_f32(&path);
+        assert_eq!(actual.len(), 20160 * channels);
+        let (snr, peak) = compute_snr_f32(&expected, &actual);
+        assert!(
+            snr > 110.0 && peak < 1e-6,
+            "Opus {layout}: {snr} dB, peak {peak}"
+        );
+    }
+}
+
+#[test]
 fn symphonia_mp3_decode_snr_vs_ffmpeg_oracle() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();
