@@ -642,10 +642,12 @@ impl MkvDemuxer {
                 let mut channel_layout = ChannelLayout::default_for_count(channels.max(1));
                 let mut final_rate = eff_rate;
 
+                let mut frame_size = 0;
                 // If AAC CodecPrivate is present, refine from AudioSpecificConfig
                 if codec_id == CodecId::Aac
                     && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&codec_private)
                 {
+                    frame_size = asc.frame_length;
                     if asc.sample_rate > 0 {
                         final_rate = asc.sample_rate;
                     }
@@ -656,6 +658,7 @@ impl MkvDemuxer {
 
                 let sample_fmt = infer_audio_sample_format(codec_id, bit_depth);
                 let mut a = AudioStreamParams::new(final_rate, sample_fmt, channel_layout);
+                a.frame_size = frame_size;
                 a.bits_per_coded_sample = bit_depth;
                 if codec_delay_ns > 0 {
                     a.initial_padding =

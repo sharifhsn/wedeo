@@ -1381,6 +1381,18 @@ fn inspect_packet_nals(track: Option<&TrackDescriptor>, pkt: &Packet) -> Vec<Nal
     let raw = pkt.data.data();
     let converted: Vec<u8>;
     let payload: &[u8] = match track.codec_id {
+        CodecId::Aac
+            if let Some(ap) = track.params.audio()
+                && let Ok(asc) = wedeo::syntax::aac::parse_audio_specific_config(&ap.extradata) =>
+        {
+            return vec![NalUnitSummary {
+                offset: 0,
+                size: raw.len(),
+                type_code: asc.object_type,
+                type_name: "aac_access_unit".into(),
+                is_key: true,
+            }];
+        }
         CodecId::H264 => {
             if let StreamParams::Video(vp) = &track.params
                 && vp.extradata.len() >= 5

@@ -6,8 +6,8 @@
 
 use wedeo_core::{
     ByteSink, Chapter, CodecId, ColorDesc, ContainerHeader, EditSegment, Error, MediaType, Muxer,
-    MuxerDescriptor, MuxerFactory, Packet, PacketFlags, Rational, Result, StreamParams, TrackId,
-    rescale_q,
+    MuxerDescriptor, MuxerFactory, Packet, PacketFlags, Rational, Result, Rounding, StreamParams,
+    TrackId, rescale_q, rescale_q_rnd,
 };
 
 use crate::atoms;
@@ -33,6 +33,8 @@ pub struct TrackState {
     pub channels: u16,
     pub bits_per_sample: u16,
     pub bit_rate: i64,
+    aac_frame_samples: u32,
+    last_aac_dts: Option<i64>,
 
     pub extradata: Vec<u8>,
 
@@ -298,6 +300,12 @@ impl Muxer for Mp4Muxer {
                 bits_per_sample,
                 bit_rate,
                 extradata,
+                aac_frame_samples: desc
+                    .params
+                    .audio()
+                    .filter(|a| desc.codec_id == CodecId::Aac && a.sample_rate == timescale)
+                    .map_or(0, |a| a.frame_size),
+                last_aac_dts: None,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
                 sample_durations: Vec::new(),
@@ -357,20 +365,63 @@ impl Muxer for Mp4Muxer {
             }
         };
 
-        let dts = match pkt.dts.get() {
+        let mut dts = match pkt.dts.get() {
             Some(d) => rescale_ts(d),
             None => match pkt.pts.get() {
                 Some(p) => rescale_ts(p),
                 None => self.tracks[track_idx].next_dts,
             },
         };
-        let pts = pkt.pts.get().map(rescale_ts).unwrap_or(dts);
+        let cts_offset = pkt
+            .pts
+            .get()
+            .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
+        let track = &mut self.tracks[track_idx];
+        let samples = i64::from(track.aac_frame_samples);
+        let input_dts = pkt.dts.get().or(pkt.pts.get());
+        if samples > 0
+            && let (Some(ts), Some(last)) = (input_dts, track.last_aac_dts)
+        {
+            dts = aac_sample_clock(
+                ts,
+                pkt.time_base,
+                track_tb,
+                dts,
+                last.saturating_add(samples),
+            );
+        }
         let duration = if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
+        } else if samples > 0 && pkt.time_base.is_valid() {
+            // Matroska SimpleBlocks often omit duration. FFmpeg's demuxer
+            // expresses the inferred duration in whole input ticks first.
+            let ticks = rescale_q_rnd(samples, track_tb, pkt.time_base, Rounding::Down, false);
+            if ticks > 0 {
+                rescale_ts(ticks) as u32
+            } else {
+                samples as u32
+            }
         } else {
             1
         };
-        let cts_offset = (pts - dts) as i32;
+        if track.codec_id == CodecId::Aac {
+            if let Some(previous) = track.last_aac_dts {
+                let delta = u32::try_from(dts.saturating_sub(previous))
+                    .ok()
+                    .filter(|&d| d > 0);
+                if let Some(delta) = delta {
+                    if self.fragmented {
+                        if let Some(prev) = self.frag_tracks[track_idx].samples.last_mut() {
+                            prev.duration = delta;
+                        }
+                    } else if let Some(prev) = track.sample_durations.last_mut() {
+                        track.duration_ts = track.duration_ts - u64::from(*prev) + u64::from(delta);
+                        *prev = delta;
+                    }
+                }
+            }
+            track.last_aac_dts = Some(dts);
+        }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
         let data = pkt.data.as_slice().ok_or_else(|| {
             Error::invalid_argument("mp4/muxer", "packet data must be CPU-accessible")
@@ -517,7 +568,45 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
     )
 }
 
+// av_rescale_delta in libavutil/mathematics.c retains the expected next audio
+// sample when it lies inside the quantization interval of a coarse timestamp.
+fn aac_sample_clock(
+    ts: i64,
+    input: Rational,
+    output: Rational,
+    rounded: i64,
+    expected: i64,
+) -> i64 {
+    if !input.is_valid() || i64::from(input.num) * i64::from(output.den) <= i64::from(input.den) {
+        return rounded;
+    }
+    let twice = ts.saturating_mul(2);
+    let lo = rescale_q_rnd(
+        twice.saturating_sub(1),
+        input,
+        output,
+        Rounding::Down,
+        false,
+    ) >> 1;
+    let hi = rescale_q_rnd(twice.saturating_add(1), input, output, Rounding::Up, false)
+        .saturating_add(1)
+        >> 1;
+    let width = hi.saturating_sub(lo);
+    if expected < lo.saturating_sub(width) || expected > hi.saturating_add(width) {
+        rounded
+    } else {
+        expected.clamp(lo, hi)
+    }
+}
+
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
+    if desc.codec_id == CodecId::Aac
+        && desc.edit_list.is_empty()
+        && let Some(audio) = desc.params.audio()
+        && audio.sample_rate > 0
+    {
+        return audio.sample_rate;
+    }
     if desc.time_base.is_valid() && desc.time_base.num == 1 && desc.time_base.den > 0 {
         return desc.time_base.den as u32;
     }

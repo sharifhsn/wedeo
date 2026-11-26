@@ -393,6 +393,17 @@ impl ElementaryFramer for AacAdtsFramer {
             }
         }
 
+        // The graph pairs AudioSpecificConfig with raw access units (as does
+        // FFmpeg's aac_adtstoasc). The transport header is not AAC spectral data.
+        if hdr.num_raw_data_blocks != 1 || hdr.channel_config == 0 {
+            return Err(Error::unsupported(
+                "aac/adts",
+                "multiple raw blocks or in-band channel configuration",
+            ));
+        }
+        if frame_len == hdr.header_size() {
+            return Err(Error::invalid_data("aac/adts", "empty AAC access unit"));
+        }
         let key = (hdr.object_type, hdr.sample_rate, hdr.channel_config);
         let stream_params = if self.last_config != Some(key) {
             self.last_config = Some(key);
@@ -402,7 +413,7 @@ impl ElementaryFramer for AacAdtsFramer {
         };
 
         Ok(FrameStep::Emit {
-            range: 0..frame_len,
+            range: hdr.header_size()..frame_len,
             consume: frame_len,
             is_key: true,
             params: Some(FrameParams {
@@ -701,9 +712,9 @@ mod tests {
             pkts.push(p);
         }
         assert_eq!(pkts.len(), 3);
-        assert_eq!(pkts[0].data.as_slice().unwrap(), f0.as_slice());
-        assert_eq!(pkts[1].data.as_slice().unwrap(), f1.as_slice());
-        assert_eq!(pkts[2].data.as_slice().unwrap(), f2.as_slice());
+        assert_eq!(pkts[0].data.as_slice().unwrap(), &f0[ADTS_HEADER_SIZE..]);
+        assert_eq!(pkts[1].data.as_slice().unwrap(), &f1[ADTS_HEADER_SIZE..]);
+        assert_eq!(pkts[2].data.as_slice().unwrap(), &f2[ADTS_HEADER_SIZE..]);
         for p in &pkts {
             assert!(p.flags.contains(PacketFlags::KEY));
             assert_eq!(p.pts, Timestamp::NONE);

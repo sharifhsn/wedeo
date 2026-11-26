@@ -13,10 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use wedeo::core::{
-    CodecContext, CodecId, ErrorPolicy, FileSource, Packet, Rational, RecvStatus, SampleFormat,
-    SeekTarget, SendStatus, Timestamp,
-};
+use wedeo::core::{CodecId, Rational, SampleFormat, SeekTarget, Timestamp};
 use wedeo::default_registry;
 use wedeo_oracle::{ffmpeg_oracle_bin, find_oracle_bin, system_ffmpeg_bin, temp_test_dir};
 
@@ -347,62 +344,7 @@ fn symphonia_aac_m4a_and_adts_decode_vs_ffmpeg_oracle() {
 
     let adts = dir.join("test.aac");
     transcode_fixture(&wav, &adts, &["-c:a", "aac", "-b:a", "192k", "-f", "adts"]);
-    let reg = default_registry();
-    let adts_bytes = std::fs::read(&adts).unwrap();
-    let head = &adts_bytes[..adts_bytes.len().min(8192)];
-    let demux_factory = reg.probe_demuxer(head, Some("aac")).unwrap();
-    assert_eq!(demux_factory.descriptor().name, "aac");
-    let mut demuxer = demux_factory
-        .open(
-            Box::new(FileSource::open(&adts).unwrap()),
-            ErrorPolicy::Strict,
-        )
-        .unwrap();
-    let track = demuxer.header().tracks[0].clone();
-    assert_eq!(track.codec_id, CodecId::Aac);
-    let mut decoder = reg
-        .find_decoder(CodecId::Aac)
-        .unwrap()
-        .open(&track, CodecContext::default())
-        .unwrap();
-
-    let mut wd_adts = Vec::new();
-    let push_block = |b: wedeo::core::AudioBlock, out: &mut Vec<f32>| {
-        assert_eq!(b.format, SampleFormat::F32);
-        for &c in b.planes[0].data().as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(c));
-        }
-    };
-    loop {
-        match demuxer.read_packet().unwrap() {
-            RecvStatus::Ready(pkt) => {
-                // `AacAdtsFramer` emits ADTS-framed packets; strip ADTS header for raw AAC AU decoder.
-                let hdr = wedeo::syntax::aac::parse_adts_header(pkt.data.data()).unwrap();
-                let mut raw_pkt = Packet::new(
-                    pkt.data.subslice(hdr.header_size()..pkt.len()).unwrap(),
-                    pkt.track_id,
-                    pkt.time_base,
-                );
-                raw_pkt.pts = pkt.pts;
-                raw_pkt.dts = pkt.dts;
-                raw_pkt.duration = pkt.duration;
-                assert_eq!(
-                    decoder.send_packet(Some(&raw_pkt)).unwrap(),
-                    SendStatus::Accepted
-                );
-                while let RecvStatus::Ready(u) = decoder.receive().unwrap() {
-                    push_block(u.into_audio().unwrap(), &mut wd_adts);
-                }
-            }
-            RecvStatus::NeedMore => continue,
-            RecvStatus::Eof => break,
-        }
-    }
-    assert_eq!(decoder.send_packet(None).unwrap(), SendStatus::Accepted);
-    while let RecvStatus::Ready(u) = decoder.receive().unwrap() {
-        push_block(u.into_audio().unwrap(), &mut wd_adts);
-    }
-
+    let wd_adts = decode_wedeo_to_f32(&adts);
     let ff_adts = decode_ffmpeg_oracle_f32(&adts);
     assert_eq!(
         wd_adts.len(),
