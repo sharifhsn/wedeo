@@ -48,6 +48,7 @@ struct MuxTrackState {
     codec_id: CodecId,
     media_type: MediaType,
     sample_rate: u32,
+    codec_delay_ticks: i64,
     nal_length_size: Option<u8>,
 }
 
@@ -482,6 +483,7 @@ impl Muxer for MkvMuxer {
                 codec_id: track.codec_id,
                 media_type,
                 sample_rate,
+                codec_delay_ticks: crate::codec_delay_ticks(track, SEGMENT_TIME_BASE),
                 nal_length_size: match &track.params {
                     StreamParams::Video(v) if v.extradata.first() == Some(&1) => {
                         match track.codec_id {
@@ -622,7 +624,8 @@ impl Muxer for MkvMuxer {
         let pts_ticks = raw_ts
             .rescale(pkt_tb, SEGMENT_TIME_BASE, Rounding::NearInf)
             .get()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .saturating_add(self.tracks[track_idx].codec_delay_ticks);
         let dur_ticks = if pkt.duration > 0 {
             rescale_q(pkt.duration, pkt_tb, SEGMENT_TIME_BASE)
         } else {

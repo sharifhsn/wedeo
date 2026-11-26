@@ -15,6 +15,20 @@ pub use demuxer::{CueEntry, MkvDemuxer, MkvDemuxerFactory};
 pub use ebml::{EbmlElement, EbmlHeader, inspect_ebml_bytes, parse_ebml_tree};
 pub use muxer::{MkvMuxer, MkvMuxerFactory, WebmMuxerFactory};
 
+fn codec_delay_ticks(track: &wedeo_core::TrackDescriptor, tb: wedeo_core::Rational) -> i64 {
+    track
+        .params
+        .audio()
+        .filter(|a| a.initial_padding > 0 && a.sample_rate > 0)
+        .map_or(0, |a| {
+            wedeo_core::rescale_q(
+                i64::from(a.initial_padding),
+                wedeo_core::Rational::new(1, a.sample_rate as i32),
+                tb,
+            )
+        })
+}
+
 /// Register Matroska and WebM demuxer and muxer factories into `registry`.
 pub fn register_mkv(registry: &mut Registry) {
     registry.register_demuxer(Arc::new(MkvDemuxerFactory));

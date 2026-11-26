@@ -6,11 +6,13 @@ use opus1::multistream::{ChannelMappingTable, MultistreamDecoder};
 use wedeo_core::{
     AudioBlock, ChannelLayout, CodecContext, CodecId, Decoder, DecoderDescriptor, DecoderFactory,
     Error, ErrorPolicy, HealthEvent, HealthIssue, MediaType, MediaUnit, OptionSchema, Packet,
-    Rational, RecvStatus, Registry, Result, SampleFormat, SendStatus, StreamHealth,
-    TrackDescriptor,
+    Rational, RecvStatus, Registry, Result, SampleFormat, SendStatus, StreamHealth, Timestamp,
+    TrackDescriptor, rescale_q,
 };
 
-use crate::decoder::{extract_sample_trim, propagate_non_trim_side_data, trim_audio_block};
+use crate::decoder::{
+    extract_sample_trim, propagate_non_trim_side_data, single_edit_start, trim_audio_block,
+};
 
 const COMPONENT: &str = "symphonia/opus";
 
@@ -38,6 +40,10 @@ pub struct OpusDecoderWrapper {
     channels: usize,
     channel_layout: ChannelLayout,
     track_time_base: Rational,
+    edit_start: i64,
+    header_skip: usize,
+    skip_left: Option<usize>,
+    first_packet: Option<(Option<u64>, Timestamp)>,
     ctx: CodecContext,
     health: StreamHealth,
     /// Reusable decode buffer (`f32`, interleaved, max 120 ms frame).
@@ -149,6 +155,16 @@ impl OpusDecoderWrapper {
             channels,
             channel_layout,
             track_time_base,
+            edit_start: single_edit_start(track, track_time_base).unwrap_or(0),
+            header_skip: head.map_or(0, |h| {
+                rescale_q(
+                    i64::from(u16::from_le_bytes([h[2], h[3]])),
+                    Rational::new(1, 48000),
+                    Rational::new(1, sample_rate as i32),
+                ) as usize
+            }),
+            skip_left: None,
+            first_packet: None,
             ctx,
             health: StreamHealth::new(),
             decode_buf: vec![0.0f32; max_frame],
@@ -200,12 +216,18 @@ impl Decoder for OpusDecoderWrapper {
             };
 
             let total_samples = samples_per_channel * self.channels;
-            let mut pcm_bytes = Vec::with_capacity(total_samples * 4);
-            for &sample in &self.decode_buf[..total_samples] {
-                pcm_bytes.extend_from_slice(&sample.to_ne_bytes());
+            let mut plane = self.ctx.pool.acquire_reused(total_samples * 4);
+            let bytes = plane
+                .try_data_mut()
+                .ok_or_else(|| Error::internal(COMPONENT, "pooled Opus buffer is not writable"))?;
+            for (dst, sample) in bytes
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&self.decode_buf[..total_samples])
+            {
+                dst.copy_from_slice(&sample.to_ne_bytes());
             }
-
-            let plane = self.ctx.pool.acquire_from_slice(&pcm_bytes);
             let mut block = AudioBlock::new(
                 vec![plane],
                 samples_per_channel as u32,
@@ -213,31 +235,57 @@ impl Decoder for OpusDecoderWrapper {
                 self.sample_rate,
                 self.channel_layout.clone(),
             );
-            block.pts = pkt.pts;
-            block.duration = if pkt.duration > 0 {
-                pkt.duration
-            } else {
-                samples_per_channel as i64
-            };
             block.time_base = if pkt.time_base.is_valid() {
                 pkt.time_base
             } else {
                 self.track_time_base
             };
+            let sample_tb = Rational::new(1, self.sample_rate as i32);
+            let edit_start = rescale_q(self.edit_start, self.track_time_base, block.time_base);
+            block.pts = pkt.pts.get().map_or(Timestamp::NONE, |p| {
+                Timestamp::new(p.saturating_sub(edit_start))
+            });
+            block.duration = if pkt.duration > 0 {
+                pkt.duration
+            } else {
+                rescale_q(samples_per_channel as i64, sample_tb, block.time_base)
+            };
 
-            let (trim_start, trim_end) = extract_sample_trim(&pkt);
+            let key = (pkt.pos, pkt.pts);
+            let first = *self.first_packet.get_or_insert(key) == key;
+            let (packet_skip, trim_end) = extract_sample_trim(&pkt);
+            let mut skip = self
+                .skip_left
+                .unwrap_or(if first { self.header_skip } else { 0 });
+            // FFmpeg's discard_samples replaces outstanding decoder delay with
+            // explicit packet skip side data. The same priming is applied once.
+            if packet_skip > 0 {
+                skip = packet_skip;
+            }
+            if edit_start > 0
+                && let Some(pts) = block.pts.get()
+                && pts < 0
+            {
+                skip =
+                    skip.max(rescale_q(pts.saturating_neg(), block.time_base, sample_tb) as usize);
+            }
+            let trim_start = skip.min(samples_per_channel);
+            self.skip_left = Some(skip - trim_start);
             if trim_start > 0 || trim_end > 0 {
+                let advance = rescale_q(trim_start as i64, sample_tb, block.time_base);
+                let original_duration = block.duration;
                 trim_audio_block(&mut block, trim_start, trim_end);
                 if block.nb_samples == 0 {
                     continue;
                 }
-                let sample_tb = Rational::new(1, self.sample_rate as i32);
-                let advance = wedeo_core::rescale_q(trim_start as i64, sample_tb, block.time_base);
-                if let Some(pts) = pkt.pts.get() {
-                    block.pts = wedeo_core::Timestamp::new(pts.saturating_add(advance));
+                if let Some(pts) = block.pts.get() {
+                    block.pts = Timestamp::new(pts.saturating_add(advance));
                 }
-                block.duration =
-                    wedeo_core::rescale_q(i64::from(block.nb_samples), sample_tb, block.time_base);
+                block.duration = if trim_end > 0 {
+                    rescale_q(i64::from(block.nb_samples), sample_tb, block.time_base)
+                } else {
+                    original_duration.saturating_sub(advance).max(0)
+                };
             }
             propagate_non_trim_side_data(&pkt, &mut block);
 
@@ -256,6 +304,7 @@ impl Decoder for OpusDecoderWrapper {
             OpusStreams::Single(dec) => dec.reset_state(),
             OpusStreams::Mapped(dec) => dec.reset_state(),
         }
+        self.skip_left = None;
         self.pending_packets.clear();
         self.drained = false;
     }

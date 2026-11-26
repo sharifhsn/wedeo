@@ -399,6 +399,22 @@ fn opus_surround_preserves_speaker_order_and_header_gain() {
             snr > 110.0 && peak < 1e-6,
             "Opus {layout}: {snr} dB, peak {peak}"
         );
+        if channels == 6 {
+            for ext in ["mka", "mp4"] {
+                let remux = scratch.path().join(format!("speakers.{ext}"));
+                transcode_fixture(&path, &remux, &["-c:a", "copy"]);
+                let reference = decode_ffmpeg_oracle_f32(&remux);
+                let decoded = decode_wedeo_to_f32(&remux);
+                // Container edits can leave coded padding audible in MP4.
+                // The original Ogg presentation must survive sample for sample.
+                assert_eq!(&decoded[..actual.len()], actual);
+                let (snr, peak) = compute_snr_f32(&reference, &decoded);
+                assert!(
+                    snr > 80.0 && peak < 2e-4,
+                    "Opus {ext}: {snr} dB, peak {peak}"
+                );
+            }
+        }
     }
 }
 

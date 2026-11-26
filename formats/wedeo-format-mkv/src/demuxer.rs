@@ -44,6 +44,7 @@ struct MkvTrackState {
     track_uid: u64,
     track_id: TrackId,
     default_duration_ticks: i64,
+    codec_delay_ticks: i64,
     time_base: Rational,
     last_max_pts: Option<i64>,
     saw_reordering: bool,
@@ -295,7 +296,8 @@ impl MkvDemuxer {
                 track_desc.duration = dur_ticks.round() as i64;
             }
         }
-        for ts in &mut self.tracks {
+        for (ts, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
+            ts.codec_delay_ticks = crate::codec_delay_ticks(desc, self.segment_time_base);
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
@@ -706,6 +708,7 @@ impl MkvDemuxer {
             track_uid,
             track_id,
             default_duration_ticks: default_duration_ns as i64,
+            codec_delay_ticks: 0,
             time_base: self.segment_time_base,
             last_max_pts: None,
             saw_reordering: false,
@@ -1297,7 +1300,8 @@ impl MkvDemuxer {
         };
 
         for (i, range) in ranges.into_iter().enumerate() {
-            let pts_ticks = base_pts + (i as i64) * per_frame_dur;
+            let pts_ticks =
+                (base_pts + (i as i64) * per_frame_dur).saturating_sub(track.codec_delay_ticks);
             let pts = Timestamp::new(pts_ticks);
 
             // VFR + B-frame rule (ARCHITECTURE.md §6.1):

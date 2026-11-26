@@ -48,6 +48,18 @@ fn is_pcm_or_adpcm(id: CodecId) -> bool {
     )
 }
 
+/// Coded media tick at the start of a single normal-rate presentation edit.
+pub(crate) fn single_edit_start(track: &TrackDescriptor, time_base: Rational) -> Option<i64> {
+    match track.edit_list.as_slice() {
+        [edit] if edit.rate == Rational::new(1, 1) => edit
+            .media_time
+            .get()
+            .filter(|&t| t > 0)
+            .map(|t| rescale_q(t, edit.time_base, time_base)),
+        _ => None,
+    }
+}
+
 /// Extract cumulative `(skip_start, skip_end)` sample counts from `Packet::side_data`.
 pub(crate) fn extract_sample_trim(pkt: &Packet) -> (usize, usize) {
     let mut skip_start = 0usize;
@@ -208,14 +220,10 @@ impl SymphoniaDecoderWrapper {
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
             track_time_base,
-            aac_media_start: match track.edit_list.as_slice() {
-                [edit] if track.codec_id == CodecId::Aac && edit.rate == Rational::new(1, 1) => {
-                    edit.media_time
-                        .get()
-                        .filter(|&t| t > 0)
-                        .map(|t| rescale_q(t, edit.time_base, track_time_base))
-                }
-                _ => None,
+            aac_media_start: if track.codec_id == CodecId::Aac {
+                single_edit_start(track, track_time_base)
+            } else {
+                None
             },
             ctx,
             health: StreamHealth::new(),
