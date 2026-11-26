@@ -4,8 +4,8 @@
 //! ZERO tests silently skip:
 //! - FLAC (16-bit & 24-bit): bit-exact decode vs FFmpeg `n9.1` oracle
 //! - Vorbis (stereo & mono): exact sample count & >100 dB SNR vs FFmpeg `n9.1`
-//! - MP3 (`libmp3lame`): aligned >100 dB SNR & bounded priming delta vs FFmpeg `n9.1`
-//! - AAC (M4A & raw ADTS): aligned SNR & bounded priming delta vs FFmpeg `n9.1`
+//! - MP3 (`libmp3lame`): complete unshifted samples and >100 dB SNR vs FFmpeg `n9.1`
+//! - AAC (M4A & raw ADTS): complete unshifted samples and >100 dB SNR vs FFmpeg `n9.1`
 //! - AIFF (PCM): bit-exact decode vs FFmpeg `n9.1`
 //! - Seeking on WAV, FLAC, and MP3 via `AudioReader::seek`
 //! - Priority invariants: native WAV/PCM/MP4/MKV always win over Symphonia
@@ -138,7 +138,9 @@ fn decode_ffmpeg_oracle_f32(path: &Path) -> Vec<f32> {
 }
 
 fn compute_snr_f32(reference: &[f32], actual: &[f32]) -> (f64, f32) {
-    let n = reference.len().min(actual.len());
+    assert_eq!(actual.len(), reference.len());
+    assert!(!reference.is_empty());
+    let n = reference.len();
     let mut sig_pow = 0.0f64;
     let mut err_pow = 0.0f64;
     let mut max_err = 0.0f32;
@@ -149,32 +151,13 @@ fn compute_snr_f32(reference: &[f32], actual: &[f32]) -> (f64, f32) {
         err_pow += e * e;
         max_err = max_err.max((reference[i] - actual[i]).abs());
     }
+    assert!(sig_pow > 0.0 && sig_pow.is_finite() && err_pow.is_finite());
     let snr = if err_pow == 0.0 {
         f64::INFINITY
     } else {
         10.0 * (sig_pow / err_pow).log10()
     };
     (snr, max_err)
-}
-
-fn find_alignment_offset(reference: &[f32], actual: &[f32], max_offset: usize) -> usize {
-    let search_len = reference.len().min(4096);
-    let mut best_offset = 0usize;
-    let mut best_corr = f64::NEG_INFINITY;
-    for off in 0..=max_offset {
-        if off + search_len > actual.len() {
-            break;
-        }
-        let mut corr = 0.0f64;
-        for i in 0..search_len {
-            corr += reference[i] as f64 * actual[off + i] as f64;
-        }
-        if corr > best_corr {
-            best_corr = corr;
-            best_offset = off;
-        }
-    }
-    best_offset
 }
 
 #[test]
@@ -301,7 +284,7 @@ fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
 }
 
 #[test]
-fn symphonia_mp3_decode_aligned_snr_vs_ffmpeg_oracle() {
+fn symphonia_mp3_decode_snr_vs_ffmpeg_oracle() {
     let dir = temp_test_dir("symphonia_mp3");
     let wav = generate_base_wav(&dir, "src.wav", 44100, 2);
     let mp3 = dir.join("test.mp3");
@@ -309,18 +292,8 @@ fn symphonia_mp3_decode_aligned_snr_vs_ffmpeg_oracle() {
 
     let wd = decode_wedeo_to_f32(&mp3);
     let ff = decode_ffmpeg_oracle_f32(&mp3);
-    assert!(!wd.is_empty());
-
-    let count_diff = (wd.len() as i64 - ff.len() as i64).unsigned_abs() as usize;
-    assert!(
-        count_diff < 1152 * 2 * 4,
-        "MP3 sample count diff too large: {count_diff}"
-    );
-
-    let offset = find_alignment_offset(&ff, &wd, 4096);
-    let len = ff.len().min(wd.len() - offset);
-    let (snr, max_err) = compute_snr_f32(&ff[..len], &wd[offset..offset + len]);
-    assert!(snr > 100.0, "MP3 aligned SNR too low: {snr:.2} dB");
+    let (snr, max_err) = compute_snr_f32(&ff, &wd);
+    assert!(snr > 100.0, "MP3 SNR too low: {snr:.2} dB");
     assert!(max_err < 1e-3, "MP3 max err too high: {max_err}");
 }
 
@@ -333,13 +306,11 @@ fn symphonia_aac_m4a_and_adts_decode_vs_ffmpeg_oracle() {
     transcode_fixture(&wav, &m4a, &["-c:a", "aac", "-b:a", "192k"]);
     let wd_m4a = decode_wedeo_to_f32(&m4a);
     let ff_m4a = decode_ffmpeg_oracle_f32(&m4a);
-    assert!(!wd_m4a.is_empty());
-    let m4a_off = find_alignment_offset(&ff_m4a, &wd_m4a, 6000);
-    let m4a_len = ff_m4a.len().min(wd_m4a.len() - m4a_off);
-    let (m4a_snr, _) = compute_snr_f32(&ff_m4a[..m4a_len], &wd_m4a[m4a_off..m4a_off + m4a_len]);
+    assert_eq!(wd_m4a.len(), ff_m4a.len(), "M4A priming or EOS differs");
+    let (snr, peak) = compute_snr_f32(&ff_m4a, &wd_m4a);
     assert!(
-        m4a_snr > 40.0,
-        "M4A AAC aligned SNR too low: {m4a_snr:.2} dB"
+        snr > 100.0 && peak < 1e-4,
+        "M4A SNR {snr:.2} dB, peak {peak}"
     );
 
     let adts = dir.join("test.aac");

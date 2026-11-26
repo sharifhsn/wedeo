@@ -7,8 +7,8 @@ use symphonia::core::formats::Packet as SymphoniaPacket;
 use wedeo_core::{
     AudioBlock, ChannelLayout, CodecContext, CodecId, Decoder, DecoderDescriptor, DecoderFactory,
     Error, ErrorPolicy, HealthEvent, HealthIssue, MediaType, MediaUnit, OptionSchema, Packet,
-    Rational, RecvStatus, Registry, Result, SendStatus, SideData, StreamHealth, TrackDescriptor,
-    TrackId,
+    Rational, RecvStatus, Registry, Result, SendStatus, SideData, StreamHealth, Timestamp,
+    TrackDescriptor, TrackId, rescale_q,
 };
 
 use crate::codec_map::{default_bits_for_codec, wedeo_to_symphonia};
@@ -122,6 +122,7 @@ pub struct SymphoniaDecoderWrapper {
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
+    aac_media_start: Option<i64>,
     ctx: CodecContext,
     health: StreamHealth,
 }
@@ -157,7 +158,16 @@ impl SymphoniaDecoderWrapper {
         }
 
         if !audio.extradata.is_empty() {
-            sp.with_extra_data(audio.extradata.clone().into_boxed_slice());
+            let mut config = audio.extradata.as_slice();
+            // MOV carries version/flags before the ALAC magic cookie. Keep the
+            // original bytes for stream copy and hand Symphonia its 24/48-byte cookie.
+            if track.codec_id == CodecId::Alac
+                && matches!(config.len(), 28 | 52)
+                && config.starts_with(&[0; 4])
+            {
+                config = &config[4..];
+            }
+            sp.with_extra_data(config.into());
         }
 
         let bits = if audio.bits_per_coded_sample > 0 {
@@ -198,6 +208,15 @@ impl SymphoniaDecoderWrapper {
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
             track_time_base,
+            aac_media_start: match track.edit_list.as_slice() {
+                [edit] if track.codec_id == CodecId::Aac && edit.rate == Rational::new(1, 1) => {
+                    edit.media_time
+                        .get()
+                        .filter(|&t| t > 0)
+                        .map(|t| rescale_q(t, edit.time_base, track_time_base))
+                }
+                _ => None,
+            },
             ctx,
             health: StreamHealth::new(),
         })
@@ -276,9 +295,30 @@ impl Decoder for SymphoniaDecoderWrapper {
                 &self.ctx.pool,
             )?;
 
-            let (trim_start, trim_end) = extract_sample_trim(&pkt);
+            let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
+            // Decode AAC preroll to populate the overlap buffer before applying a
+            // single normal-rate MOV edit. Packet copy retains coded media time.
+            if let (Some(start), Some(pts)) = (self.aac_media_start, pkt.pts.get()) {
+                let start = rescale_q(start, self.track_time_base, effective_tb);
+                let presentation_pts = pts.saturating_sub(start);
+                let skip = rescale_q(
+                    presentation_pts.saturating_neg().max(0),
+                    effective_tb,
+                    Rational::new(1, effective_sr as i32),
+                );
+                trim_start = trim_start.max(skip as usize);
+                block.pts = Timestamp::new(presentation_pts.max(0));
+            }
             if trim_start > 0 || trim_end > 0 {
                 trim_audio_block(&mut block, trim_start, trim_end);
+                if block.nb_samples == 0 {
+                    continue;
+                }
+                block.duration = rescale_q(
+                    i64::from(block.nb_samples),
+                    Rational::new(1, effective_sr as i32),
+                    effective_tb,
+                );
             }
             propagate_non_trim_side_data(&pkt, &mut block);
 

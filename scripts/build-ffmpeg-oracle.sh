@@ -8,8 +8,8 @@ mkdir -p "$root/target/ffmpeg-oracle"
 cd "$root/target/ffmpeg-oracle"
 "$source_dir/configure" --disable-autodetect --disable-doc --disable-debug --disable-network \
     --disable-everything --enable-ffmpeg --enable-ffprobe --enable-protocol=file,pipe \
-    --enable-demuxer=ivf,h264,mov,matroska,wav,pcm_s16le \
-    --enable-decoder=h264,vp9,pcm_s16le,pcm_s24le,pcm_s32le,aac,rawvideo \
-    --enable-encoder=rawvideo,pcm_s16le,pcm_s32le --enable-muxer=framecrc,framemd5,null,rawvideo,pcm_s16le,wav \
-    --enable-filter=scale,format,aresample --enable-parser=h264,vp9,aac,av1
+    --enable-demuxer=ivf,h264,mov,matroska,wav,pcm_s16le,aac,flac,ogg,mp3,aiff \
+    --enable-decoder=h264,vp9,pcm_s16le,pcm_s24le,pcm_s32le,pcm_s16be,pcm_f32le,aac,alac,flac,vorbis,opus,mp3float,rawvideo \
+    --enable-encoder=rawvideo,pcm_s16le,pcm_s32le,pcm_f32le --enable-muxer=framecrc,framemd5,null,rawvideo,pcm_s16le,pcm_s32le,pcm_f32le,wav,mp4 \
+    --enable-filter=scale,format,aresample --enable-parser=h264,vp9,aac,av1,flac,mpegaudio,vorbis,opus
 make -j2 ffmpeg ffprobe

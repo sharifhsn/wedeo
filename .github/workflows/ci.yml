@@ -43,6 +43,11 @@ jobs:
         run: ./scripts/build-ffmpeg-oracle.sh
       - name: Unit & integration tests
         run: cargo nextest run --workspace --profile ci --exclude wedeo-oracle
+      - name: Audio decode and stream-copy conformance
+        run: |
+          cargo test --locked -p wedeo-oracle --test fate_symphonia
+          cargo build --locked -p wedeo-cli
+          python3 scripts/check_multitrack_remux.py --wedeo target/debug/wedeo
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

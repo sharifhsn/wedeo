@@ -289,7 +289,10 @@ impl AudioOpList {
 
     /// Build and optimize an `AudioOpList` converting directly from `src` to `dst`.
     pub fn build(src: AudioContract, dst: AudioContract) -> Result<Self> {
+        // libswresample's auto_matrix limits integer output to unity gain.
+        let integer_output = !matches!(dst.format.packed(), SampleFormat::F32 | SampleFormat::F64);
         let mut builder = AudioOpListBuilder::new(src)
+            .normalize_rematrix(integer_output)
             .format(dst.format)
             .sample_rate(dst.sample_rate)
             .channels(dst.channel_layout);

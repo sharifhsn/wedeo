@@ -1647,6 +1647,7 @@ fn infer_audio_sample_format(codec_id: CodecId, bit_depth: u32) -> SampleFormat 
         CodecId::Aac | CodecId::Opus | CodecId::Vorbis | CodecId::Mp3 | CodecId::Mp2 => {
             SampleFormat::F32Planar
         }
+        CodecId::Flac | CodecId::Alac => SampleFormat::S32,
         _ => match bit_depth {
             8 => SampleFormat::U8,
             24 | 32 => SampleFormat::S32,

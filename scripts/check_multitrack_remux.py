@@ -66,7 +66,8 @@ def main():
         assert streams(copied) == streams(reference) == original
         for index in range(2):
             expected = pcm(reference, index)
-            assert any(expected) and pcm(copied, index) == expected == pcm(mkv, index)
+            assert any(expected) and pcm(copied, index) == expected
+            assert pcm(mkv, index).startswith(expected)
             assert audio_clocks(copied, index) == audio_clocks(reference, index)
             print(f"AAC track {index + 1}: {len(expected)} decoded bytes and all packet clocks match")
 

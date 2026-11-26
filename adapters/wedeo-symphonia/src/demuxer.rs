@@ -115,7 +115,9 @@ fn guess_sample_format(codec_id: CodecId, bits_per_sample: u32) -> SampleFormat 
         | CodecId::PcmU32be => SampleFormat::S32,
         CodecId::PcmF32le | CodecId::PcmF32be => SampleFormat::F32,
         CodecId::PcmF64le | CodecId::PcmF64be => SampleFormat::F64,
-        CodecId::Flac | CodecId::Alac | CodecId::WavPack => match bits_per_sample {
+        // Both lossless decoders emit left-aligned i32 even on a 16-bit source.
+        CodecId::Flac | CodecId::Alac => SampleFormat::S32,
+        CodecId::WavPack => match bits_per_sample {
             0..=16 => SampleFormat::S16,
             _ => SampleFormat::S32,
         },

@@ -354,6 +354,24 @@ impl Mp4Demuxer {
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
                 ap.bits_per_coded_sample = u32::from(stsd.sample_size);
+                if codec_id == CodecId::Aac
+                    && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&stsd.extradata)
+                {
+                    // mp4a commonly declares two channels even for a mono AAC stream.
+                    if asc.channels > 0 && asc.ps != Some(true) {
+                        ap.channel_layout = asc.channel_layout();
+                    }
+                    ap.sample_rate = if asc.sbr == Some(true) && asc.ext_sample_rate > 0 {
+                        asc.ext_sample_rate
+                    } else {
+                        asc.sample_rate
+                    };
+                    ap.frame_size = rescale_q(
+                        i64::from(asc.frame_length),
+                        Rational::new(1, asc.sample_rate as i32),
+                        Rational::new(1, ap.sample_rate as i32),
+                    ) as u32;
+                }
                 ap.bit_rate = stsd.avg_bitrate;
                 ap.initial_padding = stsd.initial_padding;
                 ap.extradata = stsd.extradata.clone();
@@ -753,6 +771,30 @@ impl Demuxer for Mp4Demuxer {
             pkt.pts = Timestamp::new(pts_val);
             pkt.duration = i64::from(sample.duration);
             pkt.pos = Some(sample.offset);
+            // MOV's final sample duration can be shorter than one access unit.
+            // Interior timestamp rounding is not an instruction to discard PCM.
+            if !self.is_fragmented && track.current_sample == track.samples.len() {
+                let desc = &self.header.tracks[track_idx];
+                if desc.codec_id == CodecId::Aac
+                    && let Some(audio) = desc.params.audio()
+                    && audio.frame_size > 0
+                    && audio.sample_rate > 0
+                    && pkt.duration > 0
+                {
+                    let keep = rescale_q(
+                        pkt.duration,
+                        pkt.time_base,
+                        Rational::new(1, audio.sample_rate as i32),
+                    );
+                    let discard = i64::from(audio.frame_size) - keep;
+                    if discard > 0 {
+                        pkt.side_data.push(SideData::SampleTrim {
+                            skip_start: 0,
+                            skip_end: discard as u32,
+                        });
+                    }
+                }
+            }
             if sample.is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
