@@ -7,6 +7,7 @@
 
 pub mod chain;
 pub mod dither;
+mod integer;
 pub mod ops;
 pub mod optimizer;
 pub mod rematrix;
@@ -387,6 +388,59 @@ mod tests {
             .zip(&right)
             .map(|(&l, &r)| ((i32::from(l) + i32::from(r) + 1) >> 1) as i16);
         assert!(actual.eq(expected));
+    }
+
+    #[test]
+    fn integer_repacking_preserves_s64_low_bits_across_trim_and_reframe() {
+        let layout = ChannelLayout::stereo();
+        let src = AudioContract::new(SampleFormat::S64, 48000, layout.clone());
+        let ops = AudioOpList::builder(src)
+            .format(SampleFormat::S64Planar)
+            .trim(SampleTrim {
+                skip_start: 5,
+                skip_end: 13,
+            })
+            .reframe(17)
+            .build()
+            .unwrap();
+        let pool = BufferPool::new();
+        let mut chain = CompiledAudioOps::compile(&ops).unwrap();
+        let mut out = Vec::new();
+        let mut frames = Vec::new();
+        for count in [23, 47, 29] {
+            let first = frames.len();
+            frames.extend(
+                (first..first + count).map(|i| [i64::MAX - i as i64 * 3, i64::MIN + i as i64 * 7]),
+            );
+            let data: Vec<_> = frames[first..]
+                .iter()
+                .flatten()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect();
+            let mut block = AudioBlock::new(
+                vec![Buffer::from_slice(&data)],
+                count as u32,
+                SampleFormat::S64,
+                48000,
+                layout.clone(),
+            );
+            block.pts = Timestamp::new(first as i64);
+            block.time_base = Rational::new(1, 48000);
+            chain.process_into(block, &pool, &mut out).unwrap();
+        }
+        chain.flush_into(&pool, &mut out).unwrap();
+        assert_eq!(out[0].pts.get(), Some(5));
+        for ch in 0..2 {
+            let got = out.iter().flat_map(|b| {
+                b.planes[ch]
+                    .data()
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&v| i64::from_ne_bytes(v))
+            });
+            assert!(got.eq(frames[5..frames.len() - 13].iter().map(|f| f[ch])));
+        }
     }
 
     #[test]

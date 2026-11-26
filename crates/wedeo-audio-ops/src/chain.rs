@@ -18,6 +18,7 @@ use crate::dither::{
     DitherState, pack_slab_f32_to_buffers, pack_slab_f32_to_vecs, pack_slab_f64_to_buffers,
     pack_slab_f64_to_vecs, record_clipping, unpack_slab_f32, unpack_slab_f64,
 };
+use crate::integer::IntegerCast;
 use crate::ops::{AudioContract, AudioDither, AudioOp, AudioOpList, ChannelMatrix};
 use crate::optimizer;
 use crate::resample::PolyphaseResampler;
@@ -563,6 +564,7 @@ pub struct CompiledAudioOps {
     src: AudioContract,
     dst: AudioContract,
     is_noop: bool,
+    integer_cast: Option<IntegerCast>,
     remaining_skip_start: u64,
     initial_skip_start: u32,
     trim_tail: Option<TrimTailState>,
@@ -686,10 +688,22 @@ impl CompiledAudioOps {
             Vec::new()
         };
 
+        let integer_cast = if resampler.is_none()
+            && pre_rematrix.is_none()
+            && post_rematrix.is_none()
+            && dither_mode == AudioDither::None
+            && src_ch == dst_ch
+        {
+            IntegerCast::new(op_list.src.format, op_list.dst.format, src_ch)
+        } else {
+            None
+        };
+
         Ok(Self {
             src: op_list.src.clone(),
             dst: op_list.dst.clone(),
             is_noop,
+            integer_cast,
             remaining_skip_start: trim.skip_start as u64,
             initial_skip_start: trim.skip_start,
             trim_tail,
@@ -1008,6 +1022,17 @@ impl CompiledAudioOps {
         let src_fmt = self.src.format;
         self.clock.observe_input(pts, tb, count);
 
+        if let Some(cast) = self.integer_cast {
+            return self.cast_integer(
+                cast,
+                |i| src_vecs[i].as_slice(),
+                0,
+                count,
+                side_data,
+                pool,
+                out,
+            );
+        }
         unpack_vecs_into_slab(src_vecs, src_fmt, src_ch, count, &mut self.slabs)?;
         self.run_slabs_on_chunk(count, side_data, pool, out)
     }
@@ -1026,18 +1051,24 @@ impl CompiledAudioOps {
     ) -> Result<()> {
         self.clock.observe_input(pts, tb, count);
 
+        if let Some(cast) = self.integer_cast {
+            return self.cast_integer(
+                cast,
+                |i| planes[i].data(),
+                start_sample,
+                count,
+                side_data,
+                pool,
+                out,
+            );
+        }
+
         // Fast non-resampling, non-reframing path: still executes in L1 1024-sample slabs,
         // writing directly into a single pooled output AudioBlock.
         if self.resampler.is_none() && self.reframe_ring.is_none() {
             let dst_ch = self.dst.channel_layout.nb_channels as usize;
             let dst_fmt = self.dst.format;
-            let bps = dst_fmt.bytes_per_sample();
-            let mut dst_bufs = if dst_fmt.is_planar() {
-                let bytes = count * bps;
-                (0..dst_ch).map(|_| pool.acquire_reused(bytes)).collect()
-            } else {
-                vec![pool.acquire_reused(count * bps * dst_ch)]
-            };
+            let mut dst_bufs = self.allocate_output(count, pool);
 
             let src_ch = self.src.channel_layout.nb_channels as usize;
             let src_fmt = self.src.format;
@@ -1078,18 +1109,7 @@ impl CompiledAudioOps {
                 }
             }
 
-            let (out_pts, out_dur, out_tb) = self.clock.next_output_timing(count);
-            out.push(AudioBlock {
-                planes: dst_bufs,
-                nb_samples: count as u32,
-                format: self.dst.format,
-                sample_rate: self.dst.sample_rate,
-                channel_layout: self.dst.channel_layout.clone(),
-                pts: out_pts,
-                duration: out_dur,
-                time_base: out_tb,
-                side_data: filter_side_data(side_data),
-            });
+            self.emit_output(dst_bufs, count, side_data, out);
             return Ok(());
         }
 
@@ -1111,6 +1131,85 @@ impl CompiledAudioOps {
             offset += chunk;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cast_integer<'a>(
+        &mut self,
+        cast: IntegerCast,
+        source: impl Fn(usize) -> &'a [u8],
+        start: usize,
+        count: usize,
+        side_data: &[SideData],
+        pool: &Arc<BufferPool>,
+        out: &mut Vec<AudioBlock>,
+    ) -> Result<()> {
+        if let Some(fs) = self.reframe_size {
+            for offset in (0..count).step_by(AUDIO_SLAB_SAMPLES) {
+                let chunk = (count - offset).min(AUDIO_SLAB_SAMPLES);
+                for (i, dst) in self.pack_scratch_vecs.iter_mut().enumerate() {
+                    cast.write_plane(i, start + offset, chunk, &source, dst);
+                }
+                self.queue_scratch(chunk, fs, side_data, pool, out);
+            }
+        } else {
+            let mut planes = self.allocate_output(count, pool);
+            for (i, dst) in planes.iter_mut().enumerate() {
+                let data = dst.try_data_mut().ok_or_else(|| {
+                    Error::internal("audio_chain", "pooled output is not writable")
+                })?;
+                cast.write_plane(i, start, count, &source, data);
+            }
+            self.emit_output(planes, count, side_data, out);
+        }
+        Ok(())
+    }
+
+    fn allocate_output(&self, count: usize, pool: &Arc<BufferPool>) -> Vec<Buffer> {
+        let channels = self.dst.channel_layout.nb_channels as usize;
+        let bytes = count * self.dst.format.bytes_per_sample();
+        if self.dst.format.is_planar() {
+            (0..channels).map(|_| pool.acquire_reused(bytes)).collect()
+        } else {
+            vec![pool.acquire_reused(bytes * channels)]
+        }
+    }
+
+    fn emit_output(
+        &mut self,
+        planes: Vec<Buffer>,
+        count: usize,
+        side_data: &[SideData],
+        out: &mut Vec<AudioBlock>,
+    ) {
+        let (pts, duration, time_base) = self.clock.next_output_timing(count);
+        out.push(AudioBlock {
+            planes,
+            nb_samples: count as u32,
+            format: self.dst.format,
+            sample_rate: self.dst.sample_rate,
+            channel_layout: self.dst.channel_layout.clone(),
+            pts,
+            duration,
+            time_base,
+            side_data: filter_side_data(side_data),
+        });
+    }
+
+    fn queue_scratch(
+        &mut self,
+        count: usize,
+        fs: usize,
+        side_data: &[SideData],
+        pool: &Arc<BufferPool>,
+        out: &mut Vec<AudioBlock>,
+    ) {
+        if let Some(ring) = &mut self.reframe_ring {
+            ring.push_from_vecs(&self.pack_scratch_vecs, count);
+        }
+        while self.reframe_ring.as_ref().is_some_and(|r| r.len() >= fs) {
+            self.pop_reframe_block(fs, side_data, pool, out);
+        }
     }
 
     fn run_slabs_on_chunk(
@@ -1196,23 +1295,9 @@ impl CompiledAudioOps {
             );
             record_clipping(&mut self.health, self.last_pts, clipped);
 
-            if let Some(ring) = &mut self.reframe_ring {
-                ring.push_from_vecs(&self.pack_scratch_vecs, count);
-            }
-            while let Some(ring) = &self.reframe_ring {
-                if ring.len() < fs {
-                    break;
-                }
-                self.pop_reframe_block(fs, side_data, pool, out);
-            }
+            self.queue_scratch(count, fs, side_data, pool, out);
         } else {
-            let bps = dst_fmt.bytes_per_sample();
-            let mut dst_bufs = if dst_fmt.is_planar() {
-                let bytes = count * bps;
-                (0..dst_ch).map(|_| pool.acquire_reused(bytes)).collect()
-            } else {
-                vec![pool.acquire_reused(count * bps * dst_ch)]
-            };
+            let mut dst_bufs = self.allocate_output(count, pool);
             let clipped = pack_slab_into_buffers(
                 &self.slabs,
                 use_slab_b,
@@ -1225,18 +1310,7 @@ impl CompiledAudioOps {
             );
             record_clipping(&mut self.health, self.last_pts, clipped);
 
-            let (out_pts, out_dur, out_tb) = self.clock.next_output_timing(count);
-            out.push(AudioBlock {
-                planes: dst_bufs,
-                nb_samples: count as u32,
-                format: self.dst.format,
-                sample_rate: self.dst.sample_rate,
-                channel_layout: self.dst.channel_layout.clone(),
-                pts: out_pts,
-                duration: out_dur,
-                time_base: out_tb,
-                side_data: filter_side_data(side_data),
-            });
+            self.emit_output(dst_bufs, count, side_data, out);
         }
     }
 
@@ -1251,18 +1325,7 @@ impl CompiledAudioOps {
             return;
         };
         let planes = ring.pop_to_buffers(count, pool);
-        let (out_pts, out_dur, out_tb) = self.clock.next_output_timing(count);
-        out.push(AudioBlock {
-            planes,
-            nb_samples: count as u32,
-            format: self.dst.format,
-            sample_rate: self.dst.sample_rate,
-            channel_layout: self.dst.channel_layout.clone(),
-            pts: out_pts,
-            duration: out_dur,
-            time_base: out_tb,
-            side_data: filter_side_data(side_data),
-        });
+        self.emit_output(planes, count, side_data, out);
     }
 }
 

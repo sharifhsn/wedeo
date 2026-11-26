@@ -1,4 +1,4 @@
-"""Compare complete S16 channel mixes and float quantization with a pinned FFmpeg."""
+"""Compare complete PCM conversions and channel mixes with a pinned FFmpeg."""
 import argparse
 import random
 import struct
@@ -8,16 +8,22 @@ from pathlib import Path
 
 
 def run(*cmd, data=None):
-    return subprocess.run(cmd, check=True, input=data, stdout=subprocess.PIPE).stdout
+    result = subprocess.run(cmd, input=data, capture_output=True)
+    if result.returncode:
+        raise RuntimeError(f"{cmd}: {result.stderr.decode(errors='replace')}")
+    return result.stdout
 
 
-def compare(wedeo, oracle, source, output, channels):
-    run(wedeo, "transcode", "-y", "-i", source, "--no-video", "--audio", "pcm_s16le",
+WIDTH = {"u8": 1, "s16le": 2, "s24le": 3, "s32le": 4, "f32le": 4, "f64le": 8}
+
+
+def compare(wedeo, oracle, source, output, channels, fmt="s16le"):
+    run(wedeo, "transcode", "-y", "-i", source, "--no-video", "--audio", "pcm_" + fmt,
         "--channels", str(channels), "-o", output)
-    expected = run(oracle, "-v", "error", "-i", source, "-ac", str(channels), "-f", "s16le", "-")
-    actual = run(oracle, "-v", "error", "-i", output, "-f", "s16le", "-")
-    assert expected and actual == expected, f"{source.stem} to {channels} channels differs"
-    return len(actual) // 2
+    expected = run(oracle, "-v", "error", "-i", source, "-ac", str(channels), "-f", fmt, "-")
+    actual = run(oracle, "-v", "error", "-i", output, "-f", fmt, "-")
+    assert expected and actual == expected, f"{source.stem} to {fmt}, {channels} channels differs"
+    return len(actual) // WIDTH[fmt]
 
 
 def main():
@@ -46,7 +52,18 @@ def main():
         run("ffmpeg", "-v", "error", "-f", "f32le", "-ar", "48000", "-ac", "1",
             "-i", "pipe:0", "-c:a", "pcm_f32le", source, data=struct.pack("<65536f", *ties))
         assert compare(args.wedeo, args.oracle, source, output, 1) == len(ties)
-        print(f"36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
+        for fmt, width in WIDTH.items():
+            if fmt.startswith("f"):
+                values = [rng.uniform(-0.995, 0.995) for _ in range(8193)]
+                raw = struct.pack("<8193" + ("f" if width == 4 else "d"), *values)
+            else:
+                raw = b"".join(rng.getrandbits(width * 8).to_bytes(width, "little") for _ in range(8193))
+            source = directory / f"{fmt}.wav"
+            run("ffmpeg", "-v", "error", "-f", fmt, "-ar", "48000", "-ac", "1",
+                "-i", "pipe:0", "-c:a", "pcm_" + fmt, source, data=raw)
+            for target in WIDTH:
+                assert compare(args.wedeo, args.oracle, source, output, 1, target) == 8193
+        print(f"36 PCM format conversions, 36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
 
 
 if __name__ == "__main__":
