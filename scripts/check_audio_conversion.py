@@ -100,6 +100,10 @@ def check_ima_widths(wedeo, oracle, directory, rng):
             source = directory / "ima.wav"
             source.write_bytes(chunk(b"RIFF", riff))
             assert compare(wedeo, oracle, source, directory / "decoded.wav", channels, "s32le") == count * channels
+            copied = directory / "copied-ima.wav"
+            run(wedeo, "ffmpeg", "-y", "-i", source, "-c", "copy", copied)
+            pcm = lambda p: run(oracle, "-v", "error", "-xerror", "-i", p, "-f", "s32le", "-")
+            assert pcm(source) == pcm(copied)
     print("Eight IMA WAV code-width/channel combinations matched every decoded S32 value through the partial block")
 
 

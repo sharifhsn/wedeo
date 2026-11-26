@@ -45,7 +45,9 @@ uses Symphonia's decoder. IMA WAV uses FFmpeg 9.1's term-by-term predictor
 rounding, which differs from FFmpeg 7.1.5 and Symphonia 0.5. Mono and stereo
 2-, 3-, 4- and 5-bit IMA blocks are covered by full-width PCM comparisons.
 ALAC decoding also accepts the legacy CAF `frma`/`alac` cookie as well as
-the compact config.
+the compact config. WAV stream copy retains the ADPCM format extension and
+compressed data, and writes the decoded frame count to the seekable output's
+fact chunk.
 
 ### PCM sample widths, mixing and resampling
 

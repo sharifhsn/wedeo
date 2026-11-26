@@ -198,19 +198,14 @@ fn riff_info_tag_to_key(tag: &[u8; 4]) -> Option<&'static str> {
 /// Native WAV/RF64 muxer owning its `ByteSink`.
 pub struct WavMuxer {
     sink: Box<dyn ByteSink>,
-    format_tag: u16,
-    nb_channels: u16,
-    sample_rate: u32,
-    byte_rate: u32,
+    fmt_payload: Vec<u8>,
     block_align: u16,
-    bits_per_sample: u16,
-    channel_mask: Option<u32>,
-    extensible: bool,
+    adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
+    fact_pos: Option<u64>,
     bytes_written: u64,
     data_size: u64,
     fmt_offset: u64,
     data_size_pos: u64,
-    data_offset: u64,
     reserved_ds64_junk: bool,
     header_written: bool,
 }
@@ -219,19 +214,14 @@ impl WavMuxer {
     pub fn new(sink: Box<dyn ByteSink>) -> Self {
         Self {
             sink,
-            format_tag: 0,
-            nb_channels: 0,
-            sample_rate: 0,
-            byte_rate: 0,
+            fmt_payload: Vec::new(),
             block_align: 0,
-            bits_per_sample: 0,
-            channel_mask: None,
-            extensible: false,
+            adpcm: None,
+            fact_pos: None,
             bytes_written: 0,
             data_size: 0,
             fmt_offset: 0,
             data_size_pos: 0,
-            data_offset: 0,
             reserved_ds64_junk: false,
             header_written: false,
         }
@@ -245,10 +235,6 @@ impl WavMuxer {
         Ok(())
     }
 
-    fn write_u16le(&mut self, v: u16) -> Result<()> {
-        self.write_all(&v.to_le_bytes())
-    }
-
     fn write_u32le(&mut self, v: u32) -> Result<()> {
         self.write_all(&v.to_le_bytes())
     }
@@ -259,27 +245,13 @@ impl WavMuxer {
 
     fn write_fmt_chunk(&mut self) -> Result<()> {
         self.write_all(b"fmt ")?;
-        if self.extensible {
-            self.write_u32le(40)?;
-            self.write_u16le(WAVE_FORMAT_EXTENSIBLE)?;
-            self.write_u16le(self.nb_channels)?;
-            self.write_u32le(self.sample_rate)?;
-            self.write_u32le(self.byte_rate)?;
-            self.write_u16le(self.block_align)?;
-            self.write_u16le(self.bits_per_sample)?;
-            self.write_u16le(22)?; // cbSize
-            self.write_u16le(self.bits_per_sample)?; // wValidBitsPerSample
-            self.write_u32le(self.channel_mask.unwrap_or(0))?;
-            self.write_u32le(u32::from(self.format_tag))?;
-            self.write_all(&MEDIASUBTYPE_BASE_GUID)?;
-        } else {
-            self.write_u32le(16)?;
-            self.write_u16le(self.format_tag)?;
-            self.write_u16le(self.nb_channels)?;
-            self.write_u32le(self.sample_rate)?;
-            self.write_u32le(self.byte_rate)?;
-            self.write_u16le(self.block_align)?;
-            self.write_u16le(self.bits_per_sample)?;
+        self.write_u32le(self.fmt_payload.len() as u32)?;
+        self.sink
+            .write_all(&self.fmt_payload)
+            .map_err(|e| Error::io(COMPONENT, &e))?;
+        self.bytes_written += self.fmt_payload.len() as u64;
+        if !self.fmt_payload.len().is_multiple_of(2) {
+            self.write_all(&[0])?;
         }
         Ok(())
     }
@@ -293,36 +265,100 @@ impl Muxer for WavMuxer {
         let audio = track.params.audio().ok_or_else(|| {
             Error::invalid_argument(COMPONENT, "wav muxer only supports audio tracks")
         })?;
-        let (format_tag, bits_per_sample) =
-            codec_id_to_wav_format(track.codec_id).ok_or_else(|| {
+        let channels = u16::try_from(audio.channel_layout.nb_channels)
+            .map_err(|_| Error::invalid_argument(COMPONENT, "invalid channel count for wav"))?;
+        if channels == 0 || audio.sample_rate == 0 {
+            return Err(Error::invalid_argument(
+                COMPONENT,
+                "WAV requires nonzero channels and sample rate",
+            ));
+        }
+        self.adpcm = wedeo_syntax::adpcm::WavBlock::from_audio(track.codec_id, audio)?;
+        let (tag, bits, align, rate, extra) = if let Some(block) = self.adpcm {
+            let tag = if track.codec_id == CodecId::AdpcmImaWav {
+                WAVE_FORMAT_ADPCM_IMA_WAV
+            } else {
+                WAVE_FORMAT_ADPCM_MS
+            };
+            let extra = if audio.extradata.is_empty() {
+                let frames = u16::try_from(block.frames_per_block()).map_err(|_| {
+                    Error::invalid_argument(
+                        COMPONENT,
+                        "ADPCM frames per block exceeds WAVEFORMATEX",
+                    )
+                })?;
+                let mut extra = frames.to_le_bytes().to_vec();
+                if tag == WAVE_FORMAT_ADPCM_MS {
+                    extra.extend(7u16.to_le_bytes());
+                    for (a, b) in [
+                        (256i16, 0i16),
+                        (512, -256),
+                        (0, 0),
+                        (192, 64),
+                        (240, 0),
+                        (460, -208),
+                        (392, -232),
+                    ] {
+                        extra.extend(a.to_le_bytes());
+                        extra.extend(b.to_le_bytes());
+                    }
+                }
+                extra
+            } else {
+                audio.extradata.clone()
+            };
+            let rate = if audio.bit_rate > 0 {
+                audio.bit_rate as u64 / 8
+            } else {
+                u64::from(audio.sample_rate) * block.block_bytes() as u64
+                    / block.frames_per_block() as u64
+            };
+            let rate = u32::try_from(rate)
+                .map_err(|_| Error::invalid_argument(COMPONENT, "WAV byte rate out of range"))?;
+            (
+                tag,
+                audio.bits_per_coded_sample as u16,
+                block.block_bytes() as u16,
+                rate,
+                extra,
+            )
+        } else {
+            let (tag, bits) = codec_id_to_wav_format(track.codec_id).ok_or_else(|| {
                 Error::unsupported(
                     COMPONENT,
                     format!("unsupported codec for wav: {}", track.codec_id.name()),
                 )
             })?;
-
-        let nb_channels = u16::try_from(audio.channel_layout.nb_channels)
-            .map_err(|_| Error::invalid_argument(COMPONENT, "invalid channel count for wav"))?;
-        if nb_channels == 0 || audio.sample_rate == 0 {
-            return Err(Error::invalid_argument(
-                COMPONENT,
-                "wav sample_rate and channel count must be non-zero",
-            ));
+            let align = channels.checked_mul(bits / 8).ok_or_else(|| {
+                Error::invalid_argument(COMPONENT, "WAV block alignment out of range")
+            })?;
+            let rate = audio.sample_rate.saturating_mul(u32::from(align));
+            let mask = channel_layout_to_wav_mask(&audio.channel_layout);
+            if needs_waveformatextensible(&audio.channel_layout, mask) {
+                let mut extra = bits.to_le_bytes().to_vec();
+                extra.extend(mask.unwrap_or(0).to_le_bytes());
+                extra.extend(u32::from(tag).to_le_bytes());
+                extra.extend(MEDIASUBTYPE_BASE_GUID);
+                (WAVE_FORMAT_EXTENSIBLE, bits, align, rate, extra)
+            } else {
+                (tag, bits, align, rate, Vec::new())
+            }
+        };
+        self.block_align = align;
+        let fmt = &mut self.fmt_payload;
+        fmt.clear();
+        fmt.extend(tag.to_le_bytes());
+        fmt.extend(channels.to_le_bytes());
+        fmt.extend(audio.sample_rate.to_le_bytes());
+        fmt.extend(rate.to_le_bytes());
+        fmt.extend(align.to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        if !extra.is_empty() {
+            let n = u16::try_from(extra.len())
+                .map_err(|_| Error::invalid_argument(COMPONENT, "WAV format extension too long"))?;
+            fmt.extend(n.to_le_bytes());
+            fmt.extend(extra);
         }
-
-        let block_align = nb_channels * (bits_per_sample / 8);
-        let byte_rate = audio.sample_rate.saturating_mul(u32::from(block_align));
-        let channel_mask = channel_layout_to_wav_mask(&audio.channel_layout);
-        let extensible = needs_waveformatextensible(&audio.channel_layout, channel_mask);
-
-        self.format_tag = format_tag;
-        self.nb_channels = nb_channels;
-        self.sample_rate = audio.sample_rate;
-        self.byte_rate = byte_rate;
-        self.block_align = block_align;
-        self.bits_per_sample = bits_per_sample;
-        self.channel_mask = channel_mask;
-        self.extensible = extensible;
 
         // RIFF header (12 bytes)
         self.write_all(b"RIFF")?;
@@ -342,11 +378,16 @@ impl Muxer for WavMuxer {
             self.reserved_ds64_junk = true;
         }
 
+        if self.adpcm.is_some() && self.sink.is_seekable() {
+            self.write_all(b"fact")?;
+            self.write_u32le(4)?;
+            self.fact_pos = Some(self.bytes_written);
+            self.write_u32le(0)?;
+        }
         // data chunk header
         self.write_all(b"data")?;
         self.data_size_pos = self.bytes_written;
         self.write_u32le(0xFFFF_FFFF)?;
-        self.data_offset = self.bytes_written;
         self.header_written = true;
 
         self.sink.flush().map_err(|e| Error::io(COMPONENT, &e))?;
@@ -384,6 +425,22 @@ impl Muxer for WavMuxer {
                 && (riff_payload_size > u64::from(u32::MAX)
                     || self.data_size >= u64::from(u32::MAX));
 
+            let sample_count = self.adpcm.map_or_else(
+                || self.data_size / u64::from(self.block_align),
+                |b| b.packet_frames(self.data_size),
+            );
+            if let Some(pos) = self.fact_pos {
+                self.sink
+                    .seek(SeekFrom::Start(pos))
+                    .map_err(|e| Error::io(COMPONENT, &e))?;
+                self.sink
+                    .write_all(
+                        &u32::try_from(sample_count)
+                            .unwrap_or(u32::MAX)
+                            .to_le_bytes(),
+                    )
+                    .map_err(|e| Error::io(COMPONENT, &e))?;
+            }
             if use_rf64 {
                 self.sink
                     .seek(SeekFrom::Start(0))
@@ -399,11 +456,6 @@ impl Muxer for WavMuxer {
                 self.sink
                     .seek(SeekFrom::Start(self.fmt_offset))
                     .map_err(|e| Error::io(COMPONENT, &e))?;
-                let sample_count = if self.block_align > 0 {
-                    self.data_size / u64::from(self.block_align)
-                } else {
-                    0
-                };
                 self.write_all(b"ds64")?;
                 self.write_u32le(28)?;
                 self.write_u64le(riff_payload_size)?;
