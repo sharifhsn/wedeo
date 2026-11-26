@@ -27,12 +27,12 @@ fn eval_poly(coeff: &[f64], x: f64) -> f64 {
 pub fn bessel_i0(x: f64) -> f64 {
     const P1: [f64; 15] = [
         -2.233_558_263_947_437_5e+15,
-        -5.505_036_967_301_843e+14,
+        -550503696730184.25,
         -3.294_008_762_740_775e+13,
         -8.492_510_124_711_416e+11,
         -1.191_274_610_498_523_7e+10,
         -1.031_306_670_873_798_1e+08,
-        -5.954_562_601_984_79e+05,
+        -595456.2601984789,
         -2.412_519_587_604_189_7e+03,
         -7.093_534_744_921_055e+00,
         -1.545_397_779_178_685_1e-02,
@@ -45,9 +45,9 @@ pub fn bessel_i0(x: f64) -> f64 {
     const Q1: [f64; 6] = [
         -2.233_558_263_947_437_5e+15,
         7.885_869_256_675_100_3e+12,
-        -1.220_706_739_780_898e+10,
+        -12207067397.808979,
         1.037_708_105_806_216_6e+07,
-        -4.852_756_017_996_277e+03,
+        -4852.7560179962775,
         1.0,
     ];
     const P2: [f64; 7] = [
@@ -63,7 +63,7 @@ pub fn bessel_i0(x: f64) -> f64 {
         -5.519_433_023_100_548e-04,
         3.254_769_759_481_961_5e-02,
         -1.115_175_918_874_131_3e+00,
-        1.398_259_535_389_285_2e+01,
+        13.982595353892851,
         -6.022_800_206_674_334e+01,
         8.553_956_325_801_293e+01,
         -3.144_669_027_513_549e+01,
@@ -135,9 +135,9 @@ fn build_filter_bank_f64(
             }
         }
 
-        let inv_norm = if norm != 0.0 { 1.0 / norm } else { 1.0 };
+        let norm = if norm != 0.0 { norm } else { 1.0 };
         for (i, &val) in tab.iter().enumerate() {
-            bank[ph * filter_alloc + i] = val * inv_norm;
+            bank[ph * filter_alloc + i] = val / norm;
         }
         if phase_count.is_multiple_of(2) {
             let mirror_ph = phase_count - ph;
@@ -149,11 +149,9 @@ fn build_filter_bank_f64(
 
     // Populate wrap-around phase row `phase_count` for linear interpolation at `index == phase_count - 1`:
     // phase `1.0` at `sample_index` equals phase `0.0` at `sample_index + 1`.
-    bank[phase_count * filter_alloc] = 0.0;
-    for i in 1..tap_count {
-        bank[phase_count * filter_alloc + i] = bank[i - 1];
-    }
-
+    let wrap = phase_count * filter_alloc;
+    bank.copy_within(..filter_alloc, wrap);
+    bank[wrap..wrap + filter_alloc].rotate_right(1);
     bank
 }
 
@@ -192,12 +190,22 @@ pub struct PolyphaseResampler {
     in_offset: usize,
     in_len: usize,
     plane_cap: usize,
+    initial_end: usize,
     started: bool,
     flushed: bool,
     storage: ResampleStorage,
+    skipped: Vec<bool>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    avx2: Option<fearless_simd::x86::Avx2>,
 }
 
 impl PolyphaseResampler {
+    /// Graph compilation can prove that some planes contain silence or are
+    /// never read by the subsequent matrix. They still share the phase clock.
+    pub(crate) fn skip_channels(&mut self, skip: impl Fn(usize) -> bool) {
+        self.skipped = (0..self.channels).map(skip).collect();
+    }
+
     /// Default FFmpeg `libswresample` cutoff ratio (`0.97`).
     pub const DEFAULT_CUTOFF: f64 = 0.97;
 
@@ -303,9 +311,19 @@ impl PolyphaseResampler {
             in_offset,
             in_len: 0,
             plane_cap,
+            initial_end: 0,
             started: false,
             flushed: false,
             storage,
+            skipped: Vec::new(),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            avx2: if std::env::var_os("WEDEO_SCALAR_RESAMPLE").as_deref()
+                == Some(std::ffi::OsStr::new("1"))
+            {
+                None
+            } else {
+                fearless_simd::Level::new().as_avx2()
+            },
         })
     }
 
@@ -345,6 +363,7 @@ impl PolyphaseResampler {
         self.in_offset = self.filter_length;
         self.in_len = 0;
         self.started = false;
+        self.initial_end = 0;
         self.flushed = false;
     }
 
@@ -696,6 +715,9 @@ impl PolyphaseResampler {
         }
         self.in_offset -= left_pad;
         self.in_len += left_pad;
+        // swr initially copies just filter_length+1 input samples. The first
+        // vectorized convolution sees zero padding past this reflected window.
+        self.initial_end = self.filter_length + 1 + left_pad;
         self.started = true;
     }
 
@@ -787,7 +809,7 @@ impl PolyphaseResampler {
             max_out,
             out_planes.iter_mut().map(|plane| &mut **plane),
             resample_channel_f32,
-            resample_channel_f64_to_f32,
+            resample_channel_f64,
         ))
     }
 
@@ -806,7 +828,7 @@ impl PolyphaseResampler {
         Ok(self.drain_channels(
             max_out,
             out_planes.iter_mut().map(|plane| &mut **plane),
-            resample_channel_f32_to_f64,
+            resample_channel_f32,
             resample_channel_f64,
         ))
     }
@@ -828,7 +850,7 @@ impl PolyphaseResampler {
             max_out,
             slab.chunks_mut(stride.max(1)),
             resample_channel_f32,
-            resample_channel_f64_to_f32,
+            resample_channel_f64,
         ))
     }
 
@@ -848,11 +870,11 @@ impl PolyphaseResampler {
         Ok(self.drain_channels(
             max_out,
             slab.chunks_mut(stride.max(1)),
-            resample_channel_f32_to_f64,
+            resample_channel_f32,
             resample_channel_f64,
         ))
     }
-    fn drain_channels<'a, T: 'a>(
+    fn drain_channels<'a, T: FilterOutput + 'a>(
         &mut self,
         max_out: usize,
         output: impl Iterator<Item = &'a mut [T]>,
@@ -872,13 +894,20 @@ impl PolyphaseResampler {
             dst_incr_mod: self.dst_incr_mod,
             index: self.index,
             frac: self.frac,
+            initial_end: self.initial_end,
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            avx2: self.avx2,
             use_linear: self.linear_interp && (self.frac != 0 || self.dst_incr_mod != 0),
         };
         let input = self.in_offset..self.in_offset + self.in_len;
-        let mut consumed = 0;
+        let mut advanced = None;
         for (ch, plane) in output.take(self.channels).enumerate() {
             let dst = &mut plane[..n];
-            (consumed, self.index, self.frac) = match &self.storage {
+            if self.skipped.get(ch) == Some(&true) {
+                dst.fill(T::from_f32(0.0));
+                continue;
+            }
+            advanced = Some(match &self.storage {
                 ResampleStorage::F32 {
                     filter_bank,
                     in_planes,
@@ -887,8 +916,12 @@ impl PolyphaseResampler {
                     filter_bank,
                     in_planes,
                 } => from_f64(&in_planes[ch][input.clone()], dst, filter_bank, step),
-            };
+            });
         }
+        let (consumed, index, frac) = advanced.unwrap_or_else(|| step.advance(n));
+        self.index = index;
+        self.frac = frac;
+        self.initial_end = self.initial_end.saturating_sub(consumed);
         self.in_offset += consumed;
         self.in_len -= consumed;
         if self.in_len == 0 && self.started {
@@ -910,260 +943,242 @@ struct FilterStep {
     index: i64,
     frac: i64,
     use_linear: bool,
+    initial_end: usize,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    avx2: Option<fearless_simd::x86::Avx2>,
 }
 
-fn resample_channel_f32(
+// The same phase clock drives all precisions and CPU kernels. Filters are
+// padded to eight taps; the last source window can end at the logical tap count.
+impl FilterStep {
+    fn advance(self, n: usize) -> (usize, i64, i64) {
+        let frac = i128::from(self.frac) + n as i128 * i128::from(self.dst_incr_mod);
+        let index = i128::from(self.index)
+            + n as i128 * i128::from(self.dst_incr_div)
+            + frac / i128::from(self.src_incr);
+        (
+            (index / i128::from(self.phase_count)) as usize,
+            (index % i128::from(self.phase_count)) as i64,
+            (frac % i128::from(self.src_incr)) as i64,
+        )
+    }
+
+    #[inline(always)]
+    fn run<F, T>(
+        self,
+        src: &[F],
+        dst: &mut [T],
+        bank: &[F],
+        mut filter: impl FnMut(&[F], &[F], Option<&[F]>, i64) -> T,
+    ) -> (usize, i64, i64) {
+        let mut index = self.index % self.phase_count;
+        let mut sample = (self.index / self.phase_count) as usize;
+        let mut frac = self.frac;
+        for out in dst {
+            let base = self.filter_alloc * index as usize;
+            let row = &bank[base..base + self.filter_alloc];
+            let next = self
+                .use_linear
+                .then(|| &bank[base + self.filter_alloc..base + 2 * self.filter_alloc]);
+            let limit = if sample + self.filter_length <= self.initial_end {
+                self.initial_end.min(src.len())
+            } else {
+                src.len()
+            };
+            let end = (sample + self.filter_alloc).min(limit);
+            *out = filter(&src[sample..end], row, next, frac);
+            frac += self.dst_incr_mod;
+            index += self.dst_incr_div;
+            if frac >= self.src_incr {
+                frac -= self.src_incr;
+                index += 1;
+            }
+            while index >= self.phase_count {
+                sample += 1;
+                index -= self.phase_count;
+            }
+        }
+        (sample, index, frac)
+    }
+}
+
+trait FilterOutput: Copy {
+    fn from_f32(x: f32) -> Self;
+    fn from_f64(x: f64) -> Self;
+}
+
+impl FilterOutput for f32 {
+    #[inline(always)]
+    fn from_f32(x: f32) -> Self {
+        x
+    }
+    #[inline(always)]
+    fn from_f64(x: f64) -> Self {
+        x as f32
+    }
+}
+impl FilterOutput for f64 {
+    #[inline(always)]
+    fn from_f32(x: f32) -> Self {
+        f64::from(x)
+    }
+    #[inline(always)]
+    fn from_f64(x: f64) -> Self {
+        x
+    }
+}
+
+macro_rules! scalar_filter {
+    ($name:ident, $ty:ty, $convert:ident) => {
+        fn $name<T: FilterOutput>(
+            src: &[$ty],
+            dst: &mut [T],
+            bank: &[$ty],
+            step: FilterStep,
+        ) -> (usize, i64, i64) {
+            let inv = 1.0_f64 / step.src_incr as f64;
+            step.run(src, dst, bank, |samples, row, next, frac| {
+                let samples = &samples[..step.filter_length];
+                let (mut a, mut b) = (0.0, 0.0);
+                let value = if let Some(next) = next {
+                    for (i, &s) in samples.iter().enumerate() {
+                        a += s * row[i];
+                        b += s * next[i];
+                    }
+                    (f64::from(a) + f64::from(b - a) * inv * frac as f64) as $ty
+                } else {
+                    for (s, f) in samples.chunks_exact(2).zip(row.chunks_exact(2)) {
+                        a += s[0] * f[0];
+                        b += s[1] * f[1];
+                    }
+                    if samples.len() % 2 != 0 {
+                        let i = samples.len() - 1;
+                        a += samples[i] * row[i];
+                    }
+                    a + b
+                };
+                T::$convert(value)
+            })
+        }
+    };
+}
+scalar_filter!(scalar_f32, f32, from_f32);
+scalar_filter!(scalar_f64, f64, from_f64);
+
+fn resample_channel_f32<T: FilterOutput>(
     src: &[f32],
-    dst: &mut [f32],
-    filter_bank: &[f32],
+    dst: &mut [T],
+    bank: &[f32],
     step: FilterStep,
 ) -> (usize, i64, i64) {
-    let FilterStep {
-        filter_length,
-        filter_alloc,
-        phase_count,
-        src_incr,
-        dst_incr_div,
-        dst_incr_mod,
-        mut index,
-        mut frac,
-        use_linear,
-    } = step;
-    let mut sample_index = 0usize;
-    while index >= phase_count {
-        sample_index += 1;
-        index -= phase_count;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(simd) = step.avx2 {
+        return x86::f32_channel(simd, src, dst, bank, step);
     }
-
-    let inv_src_incr = 1.0_f32 / src_incr as f32;
-    for out_slot in dst.iter_mut() {
-        let base = filter_alloc * index as usize;
-        let f = &filter_bank[base..base + filter_length];
-        let s = &src[sample_index..sample_index + filter_length];
-
-        if use_linear {
-            let f_next = &filter_bank[base + filter_alloc..base + filter_alloc + filter_length];
-            let mut v1 = 0.0_f32;
-            let mut v2 = 0.0_f32;
-            for i in 0..filter_length {
-                v1 += s[i] * f[i];
-                v2 += s[i] * f_next[i];
-            }
-            *out_slot = v1 + (v2 - v1) * inv_src_incr * frac as f32;
-        } else {
-            let mut val = 0.0_f32;
-            let mut val2 = 0.0_f32;
-            let mut i = 0;
-            while i + 1 < filter_length {
-                val += s[i] * f[i];
-                val2 += s[i + 1] * f[i + 1];
-                i += 2;
-            }
-            if i < filter_length {
-                val += s[i] * f[i];
-            }
-            *out_slot = val + val2;
-        }
-
-        frac += dst_incr_mod;
-        index += dst_incr_div;
-        if frac >= src_incr {
-            frac -= src_incr;
-            index += 1;
-        }
-        while index >= phase_count {
-            sample_index += 1;
-            index -= phase_count;
-        }
-    }
-
-    (sample_index, index, frac)
+    scalar_f32(src, dst, bank, step)
 }
 
-fn resample_channel_f64(
+fn resample_channel_f64<T: FilterOutput>(
     src: &[f64],
-    dst: &mut [f64],
-    filter_bank: &[f64],
+    dst: &mut [T],
+    bank: &[f64],
     step: FilterStep,
 ) -> (usize, i64, i64) {
-    let FilterStep {
-        filter_length,
-        filter_alloc,
-        phase_count,
-        src_incr,
-        dst_incr_div,
-        dst_incr_mod,
-        mut index,
-        mut frac,
-        use_linear,
-    } = step;
-    let mut sample_index = 0usize;
-    while index >= phase_count {
-        sample_index += 1;
-        index -= phase_count;
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if let Some(simd) = step.avx2 {
+        return x86::f64_channel(simd, src, dst, bank, step);
     }
-
-    let inv_src_incr = 1.0_f64 / src_incr as f64;
-    for out_slot in dst.iter_mut() {
-        let base = filter_alloc * index as usize;
-        let f = &filter_bank[base..base + filter_length];
-        let s = &src[sample_index..sample_index + filter_length];
-
-        if use_linear {
-            let f_next = &filter_bank[base + filter_alloc..base + filter_alloc + filter_length];
-            let mut v1 = 0.0_f64;
-            let mut v2 = 0.0_f64;
-            for i in 0..filter_length {
-                v1 += s[i] * f[i];
-                v2 += s[i] * f_next[i];
-            }
-            *out_slot = v1 + (v2 - v1) * inv_src_incr * frac as f64;
-        } else {
-            let mut val = 0.0_f64;
-            let mut val2 = 0.0_f64;
-            let mut i = 0;
-            while i + 1 < filter_length {
-                val += s[i] * f[i];
-                val2 += s[i + 1] * f[i + 1];
-                i += 2;
-            }
-            if i < filter_length {
-                val += s[i] * f[i];
-            }
-            *out_slot = val + val2;
-        }
-
-        frac += dst_incr_mod;
-        index += dst_incr_div;
-        if frac >= src_incr {
-            frac -= src_incr;
-            index += 1;
-        }
-        while index >= phase_count {
-            sample_index += 1;
-            index -= phase_count;
-        }
-    }
-
-    (sample_index, index, frac)
+    scalar_f64(src, dst, bank, step)
 }
 
-fn resample_channel_f64_to_f32(
-    src: &[f64],
-    dst: &mut [f32],
-    filter_bank: &[f64],
-    step: FilterStep,
-) -> (usize, i64, i64) {
-    let FilterStep {
-        filter_length,
-        filter_alloc,
-        phase_count,
-        src_incr,
-        dst_incr_div,
-        dst_incr_mod,
-        mut index,
-        mut frac,
-        use_linear,
-    } = step;
-    let mut sample_index = 0usize;
-    while index >= phase_count {
-        sample_index += 1;
-        index -= phase_count;
-    }
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod x86 {
+    use super::{FilterOutput, FilterStep};
+    use fearless_simd::{f32x8, f64x4, prelude::*, x86::Avx2};
 
-    let inv_src_incr = 1.0_f64 / src_incr as f64;
-    for out_slot in dst.iter_mut() {
-        let base = filter_alloc * index as usize;
-        let f = &filter_bank[base..base + filter_length];
-        let s = &src[sample_index..sample_index + filter_length];
-        let res = if use_linear {
-            let f_next = &filter_bank[base + filter_alloc..base + filter_alloc + filter_length];
-            let mut v1 = 0.0_f64;
-            let mut v2 = 0.0_f64;
-            for i in 0..filter_length {
-                v1 += s[i] * f[i];
-                v2 += s[i] * f_next[i];
+    // Match libswresample/x86/resample.asm: fused lane accumulators,
+    // add high and low halves, interpolate, then reduce the remaining lanes.
+    macro_rules! channel {
+        ($name:ident,$ty:ty,$vec:ident,$lanes:literal,$convert:ident,$reduce:expr) => {
+            pub(super) fn $name<T: FilterOutput>(
+                simd: Avx2,
+                src: &[$ty],
+                dst: &mut [T],
+                bank: &[$ty],
+                step: FilterStep,
+            ) -> (usize, i64, i64) {
+                #[inline(always)]
+                fn run<T: FilterOutput, const GROUPS: usize>(
+                    simd: Avx2,
+                    src: &[$ty],
+                    dst: &mut [T],
+                    bank: &[$ty],
+                    step: FilterStep,
+                ) -> (usize, i64, i64) {
+                    let inv = 1.0 / step.src_incr as $ty;
+                    let used = step.filter_length.next_multiple_of($lanes);
+                    step.run(src, dst, bank, |samples, row, next, frac| {
+                        let (data, tail) = samples[..used.min(samples.len())].as_chunks::<$lanes>();
+                        let weights = row[..used].as_chunks::<$lanes>().0;
+                        let mut a = $vec::splat(simd, 0.0);
+                        let mut b = a;
+                        if GROUPS != 0
+                            && let Some(full) = data.first_chunk::<GROUPS>()
+                        {
+                            // Fixed bounds for the most common filter lengths.
+                            let weights = weights.first_chunk::<GROUPS>().unwrap();
+                            for i in 0..GROUPS {
+                                a = $vec::from_slice(simd, &full[i])
+                                    .mul_add($vec::from_slice(simd, &weights[i]), a);
+                            }
+                        } else if let Some(next) = next {
+                            for ((s, f), g) in
+                                data.iter().zip(weights).zip(next.as_chunks::<$lanes>().0)
+                            {
+                                let v = $vec::from_slice(simd, s);
+                                a = v.mul_add($vec::from_slice(simd, f), a);
+                                b = v.mul_add($vec::from_slice(simd, g), b);
+                            }
+                        } else {
+                            for (s, f) in data.iter().zip(weights) {
+                                a = $vec::from_slice(simd, s).mul_add($vec::from_slice(simd, f), a);
+                            }
+                        }
+                        if !tail.is_empty() {
+                            let mut padded = [0.0; $lanes];
+                            padded[..tail.len()].copy_from_slice(tail);
+                            let v = $vec::from_slice(simd, &padded);
+                            let i = data.len();
+                            a = v.mul_add($vec::from_slice(simd, &weights[i]), a);
+                            if let Some(n) = next {
+                                b = v.mul_add(
+                                    $vec::from_slice(simd, &n[i * $lanes..(i + 1) * $lanes]),
+                                    b,
+                                );
+                            }
+                        }
+                        let (lo, hi) = a.split();
+                        let mut sum = lo + hi;
+                        if GROUPS == 0 && next.is_some() {
+                            let (lo, hi) = b.split();
+                            sum = (lo + hi - sum).mul_add(frac as $ty * inv, sum);
+                        }
+                        T::$convert(($reduce)(sum.into()))
+                    })
+                }
+                simd.vectorize(
+                    || match (step.use_linear, step.filter_length.div_ceil($lanes)) {
+                        (false, 4) => run::<T, 4>(simd, src, dst, bank, step),
+                        (false, 5) => run::<T, 5>(simd, src, dst, bank, step),
+                        _ => run::<T, 0>(simd, src, dst, bank, step),
+                    },
+                )
             }
-            v1 + (v2 - v1) * inv_src_incr * frac as f64
-        } else {
-            let mut val = 0.0_f64;
-            for i in 0..filter_length {
-                val += s[i] * f[i];
-            }
-            val
         };
-        *out_slot = res as f32;
-
-        frac += dst_incr_mod;
-        index += dst_incr_div;
-        if frac >= src_incr {
-            frac -= src_incr;
-            index += 1;
-        }
-        while index >= phase_count {
-            sample_index += 1;
-            index -= phase_count;
-        }
     }
-    (sample_index, index, frac)
-}
-
-fn resample_channel_f32_to_f64(
-    src: &[f32],
-    dst: &mut [f64],
-    filter_bank: &[f32],
-    step: FilterStep,
-) -> (usize, i64, i64) {
-    let FilterStep {
-        filter_length,
-        filter_alloc,
-        phase_count,
-        src_incr,
-        dst_incr_div,
-        dst_incr_mod,
-        mut index,
-        mut frac,
-        use_linear,
-    } = step;
-    let mut sample_index = 0usize;
-    while index >= phase_count {
-        sample_index += 1;
-        index -= phase_count;
-    }
-
-    let inv_src_incr = 1.0_f32 / src_incr as f32;
-    for out_slot in dst.iter_mut() {
-        let base = filter_alloc * index as usize;
-        let f = &filter_bank[base..base + filter_length];
-        let s = &src[sample_index..sample_index + filter_length];
-        let res = if use_linear {
-            let f_next = &filter_bank[base + filter_alloc..base + filter_alloc + filter_length];
-            let mut v1 = 0.0_f32;
-            let mut v2 = 0.0_f32;
-            for i in 0..filter_length {
-                v1 += s[i] * f[i];
-                v2 += s[i] * f_next[i];
-            }
-            v1 + (v2 - v1) * inv_src_incr * frac as f32
-        } else {
-            let mut val = 0.0_f32;
-            for i in 0..filter_length {
-                val += s[i] * f[i];
-            }
-            val
-        };
-        *out_slot = res as f64;
-
-        frac += dst_incr_mod;
-        index += dst_incr_div;
-        if frac >= src_incr {
-            frac -= src_incr;
-            index += 1;
-        }
-        while index >= phase_count {
-            sample_index += 1;
-            index -= phase_count;
-        }
-    }
-    (sample_index, index, frac)
+    channel!(f32_channel, f32, f32x8, 8, from_f32, |v: [f32; 4]| (v[0]
+        + v[2])
+        + (v[1] + v[3]));
+    channel!(f64_channel, f64, f64x4, 4, from_f64, |v: [f64; 2]| v[0]
+        + v[1]);
 }

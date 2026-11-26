@@ -556,8 +556,7 @@ impl AudioOpListBuilder {
         })
     }
 
-    /// Build and optimize the [`AudioOpList`] (fusing matrices, ordering downmix-before-resample
-    /// and upmix-after-resample, and eliding identity/no-op steps).
+    /// Build and optimize the [`AudioOpList`] (fusing matrices, ordering resampling and channel mixing, and eliding identity/no-op steps).
     pub fn build(self) -> Result<AudioOpList> {
         let mut list = self.build_unoptimized()?;
         list.optimize();

@@ -2,7 +2,7 @@
 
 //! Pure-Rust `AudioOpList` compiler and execution engine porting FFmpeg `n9.1`
 //! `libswresample` (`rematrix.c`, `resample.c`, `dither.c`, `audioconvert.c`)
-//! with cost-optimal downmix-before-resample ordering, L1-cache-resident 1024-sample
+//! with FFmpeg rematrix/resample ordering, L1-cache-resident 1024-sample
 //! planar slabs, zero-alloc circular reframing, and VFR timestamp preservation.
 
 pub mod chain;
@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[test]
-    fn optimizer_downmix_before_resample_and_upmix_after_resample() {
+    fn optimizer_matches_swr_stage_order_and_fuses_linear_matrices() {
         // Downmix: 5.1 (6ch) -> Stereo (2ch) + gain + resample 48k -> 44.1k
         let src_5_1 = AudioContract::new(
             SampleFormat::F32Planar,
@@ -159,8 +159,8 @@ mod tests {
             .position(|op| matches!(op, AudioOp::Resample(_)))
             .expect("has resample");
         assert!(
-            rematrix_idx < resample_idx,
-            "downmix Rematrix must be ordered BEFORE Resample: {:?}",
+            resample_idx < rematrix_idx,
+            "48k 5.1 to 44.1k stereo must resample before mixing: {:?}",
             downmix.ops
         );
         assert_eq!(
@@ -201,12 +201,12 @@ mod tests {
             .position(|op| matches!(op, AudioOp::Resample(_)))
             .expect("has resample");
         assert!(
-            resample_idx < rematrix_idx,
-            "upmix Rematrix must be ordered AFTER Resample: {:?}",
+            rematrix_idx < resample_idx,
+            "44.1k stereo to 48k 5.1 must mix before resampling: {:?}",
             upmix.ops
         );
 
-        // Explicit matrix before Resample + gain after Resample on upmix must still fuse and move after Resample.
+        // Explicit matrix before Resample + gain after Resample on upmix must fuse in the same order as the automatic plan.
         let mut manual = AudioOpList {
             src: AudioContract::new(SampleFormat::F32Planar, 44_100, ChannelLayout::stereo()),
             dst: AudioContract::new(
@@ -233,12 +233,12 @@ mod tests {
         assert_eq!(
             manual.ops.len(),
             4,
-            "expected [Read, Resample, Rematrix, Write], got {:?}",
+            "expected [Read, Rematrix, Resample, Write], got {:?}",
             manual.ops
         );
-        assert!(matches!(manual.ops[1], AudioOp::Resample(_)));
-        assert!(matches!(manual.ops[2], AudioOp::Rematrix(_)));
-        if let AudioOp::Rematrix(m) = &manual.ops[2] {
+        assert!(matches!(manual.ops[1], AudioOp::Rematrix(_)));
+        assert!(matches!(manual.ops[2], AudioOp::Resample(_)));
+        if let AudioOp::Rematrix(m) = &manual.ops[1] {
             assert!((m.get(0, 0) - 0.5).abs() < 1e-12);
             assert!((m.get(1, 1) - 0.5).abs() < 1e-12);
         }

@@ -648,23 +648,29 @@ impl CompiledAudioOps {
             }
         }
 
-        let use_f64 = matches!(
-            op_list.src.format,
-            SampleFormat::F64
-                | SampleFormat::F64Planar
-                | SampleFormat::S64
-                | SampleFormat::S64Planar
-        ) || matches!(
-            op_list.dst.format,
-            SampleFormat::F64
-                | SampleFormat::F64Planar
-                | SampleFormat::S64
-                | SampleFormat::S64Planar
-        );
-
+        // swr selects filter precision from the input. A direct format
+        // conversion can still require f64 to preserve the input integer bits.
+        let high_precision =
+            |fmt: SampleFormat| matches!(fmt.packed(), SampleFormat::F64 | SampleFormat::S64);
+        let use_f64 = high_precision(op_list.src.format)
+            || (resample_cfg.is_none()
+                && pre_rematrix.is_none()
+                && post_rematrix.is_none()
+                && high_precision(op_list.dst.format));
         let resampler = if let Some(cfg) = resample_cfg {
             let resample_ch = pre_rematrix.as_ref().map_or(src_ch, |m| m.out_channels);
-            Some(PolyphaseResampler::new(cfg, resample_ch, use_f64)?)
+            let mut resampler = PolyphaseResampler::new(cfg, resample_ch, use_f64)?;
+            if pre_rematrix.is_some() || post_rematrix.is_some() {
+                resampler.skip_channels(|ch| {
+                    pre_rematrix
+                        .as_ref()
+                        .is_some_and(|m| (0..m.in_channels).all(|i| m.get(ch, i) == 0.0))
+                        || post_rematrix
+                            .as_ref()
+                            .is_some_and(|m| (0..m.out_channels).all(|o| m.get(o, ch) == 0.0))
+                });
+            }
+            Some(resampler)
         } else {
             None
         };

@@ -51,17 +51,17 @@ The regression covers nine source layouts feeding mono, stereo, 5.1 and
 `python3 scripts/check_audio_conversion.py --wedeo target/debug/wedeo`
 after building the pinned oracle.
 
-Resampled waveforms still depend on arithmetic order. In the six-second
-48 kHz stereo audit, 44.1 and 96 kHz stereo output matched FFmpeg with
-CPU-specific kernels disabled. The default x86 build differed on 143
-and 169 S16 values, respectively, each by one unit. In the stereo-to-mono
-cases a reference check that resamples each channel before mixing also
-matched the scalar FFmpeg output at 32, 16 and 8 kHz.
+Wedeo orders rate conversion and mixing with FFmpeg's channel-count and
+rate rule. On x86-64-v3 processors it uses Fearless SIMD for the eight-lane
+F32 and four-lane F64 fused multiply-add and horizontal reduction. Set
+`WEDEO_SCALAR_RESAMPLE=1` before opening a conversion to select the portable
+filter and compare with FFmpeg's `-cpuflags 0`. Other architectures currently
+use the portable filter.
 
-At EOS, Wedeo reflects the buffered tail before initializing the leading
-filter taps. The 84 short-stream cases span 1 to 1,023 input samples, four
-rate pairs and the thresholds where FFmpeg emits zero frames. All lengths
-match the native reference and every sample matches its scalar build.
+The command above compares all PCM bytes on 84 short inputs (including
+empty output at EOS) and 30 longer rate, layout and precision combinations,
+using both references on the Ryzen 5600X. Coverage includes fractional-phase
+interpolation at 48,001 and 32,771 Hz. Other CPU backends need native testing.
 
 ### MP3 gapless trimming
 

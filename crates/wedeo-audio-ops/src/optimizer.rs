@@ -1,14 +1,21 @@
-//! Cost-optimal `AudioOpList` optimizer.
+//! `AudioOpList` optimizer.
 //!
 //! - Multiplies all linear channel/pan/downmix/gain matrices into a single `M x N` `ChannelMatrix`.
-//! - Places `Rematrix` *before* `Resample` when downmixing (`out_ch < in_ch`) and
-//!   *after* `Resample` when upmixing (`out_ch > in_ch`).
+//! - Orders resampling and channel mixing using the FFmpeg swr_init rule.
 //! - Elides identity rematrix, identity resample (`in_rate == out_rate`), zero trim,
 //!   `AudioDither::None`, and detects pure zero-copy pass-through.
 
 use wedeo_core::SampleTrim;
 
-use crate::ops::{AudioContract, AudioDither, AudioOp};
+use crate::ops::{AudioContract, AudioDither, AudioOp, ChannelMatrix, SwrPolyphaseConfig};
+
+fn resample_first(m: &ChannelMatrix, r: &SwrPolyphaseConfig) -> bool {
+    // libswresample/swresample.c evaluates the channel ratio with integer
+    // division, then compares it to the floating-point sample-rate ratio.
+    m.out_channels
+        .checked_div(m.in_channels)
+        .is_some_and(|ratio| (ratio as f64) < f64::from(r.out_rate as f32 / r.in_rate as f32))
+}
 
 /// Optimize an `AudioOp` pipeline in place.
 pub fn optimize_ops(ops: &mut Vec<AudioOp>) {
@@ -29,7 +36,7 @@ pub fn optimize_ops(ops: &mut Vec<AudioOp>) {
             changed = true;
         }
 
-        // 2. Fuse adjacent ops and commute Rematrix across Resample for cost-optimal ordering.
+        // 2. Fuse adjacent ops and commute Rematrix across Resample for FFmpeg ordering.
         let mut i = 0;
         while i + 1 < ops.len() {
             match (&ops[i], &ops[i + 1]) {
@@ -55,14 +62,12 @@ pub fn optimize_ops(ops: &mut Vec<AudioOp>) {
                         continue;
                     }
                 }
-                // Downmix (or equal-channel gain/swap) after Resample -> move BEFORE Resample.
-                (AudioOp::Resample(_), AudioOp::Rematrix(m)) if m.out_channels <= m.in_channels => {
+                (AudioOp::Resample(r), AudioOp::Rematrix(m)) if !resample_first(m, r) => {
                     ops.swap(i, i + 1);
                     changed = true;
                     continue;
                 }
-                // Upmix before Resample -> move AFTER Resample.
-                (AudioOp::Rematrix(m), AudioOp::Resample(_)) if m.out_channels > m.in_channels => {
+                (AudioOp::Rematrix(m), AudioOp::Resample(r)) if resample_first(m, r) => {
                     ops.swap(i, i + 1);
                     changed = true;
                     continue;
@@ -77,15 +82,8 @@ pub fn optimize_ops(ops: &mut Vec<AudioOp>) {
                 && m1.out_channels == m2.in_channels
                 && let Ok(fused) = m1.then(m2)
             {
-                if fused.out_channels > fused.in_channels {
-                    // Upmix overall: place fused Rematrix AFTER Resample.
-                    ops[i + 2] = AudioOp::Rematrix(fused);
-                    ops.remove(i);
-                } else {
-                    // Downmix or equal-channel overall: place fused Rematrix BEFORE Resample.
-                    ops[i] = AudioOp::Rematrix(fused);
-                    ops.remove(i + 2);
-                }
+                ops[i] = AudioOp::Rematrix(fused);
+                ops.remove(i + 2);
                 changed = true;
                 continue;
             }

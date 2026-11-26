@@ -1,5 +1,6 @@
 """Compare complete PCM conversions and channel mixes with a pinned FFmpeg."""
 import argparse
+import os
 import random
 import struct
 import subprocess
@@ -8,8 +9,8 @@ import wave
 from pathlib import Path
 
 
-def run(*cmd, data=None):
-    result = subprocess.run(cmd, input=data, capture_output=True)
+def run(*cmd, data=None, env=None):
+    result = subprocess.run(cmd, input=data, capture_output=True, env=env)
     if result.returncode:
         raise RuntimeError(f"{cmd}: {result.stderr.decode(errors='replace')}")
     return result.stdout
@@ -36,14 +37,33 @@ def check_short_streams(wedeo, oracle, directory):
             with wave.open(str(src), "wb") as wav:
                 wav.setparams((1, 2, source_rate, 0, "NONE", "not compressed"))
                 wav.writeframes(b"".join(struct.pack("<h", i * 1213 % 32768 - 16384) for i in range(count)))
-            run(wedeo, "transcode", "-y", "-i", src, "--no-video", "--audio", "pcm_s16le",
-                "--sample-rate", str(target_rate), "-o", dst)
-            flags = ["-ar", str(target_rate), "-f", "s16le", "-"]
-            expected = run(oracle, "-v", "error", "-cpuflags", "0", "-i", src, *flags)
-            native = run(oracle, "-v", "error", "-i", src, *flags)
-            actual = run(oracle, "-v", "error", "-i", dst, "-f", "s16le", "-")
-            assert actual == expected and len(actual) == len(native), (count, source_rate, target_rate)
-    print("84 short resamples matched scalar FFmpeg byte-for-byte and its native frame counts")
+            compare_resample(wedeo, oracle, src, dst, target_rate, 1, "s16le")
+    print("84 short resamples matched both FFmpeg backends, including EOS")
+
+
+def compare_resample(wedeo, oracle, src, dst, rate, channels, fmt):
+    for scalar in (False, True):
+        env = dict(os.environ, WEDEO_SCALAR_RESAMPLE="1" if scalar else "0")
+        flags = ["-cpuflags", "0"] if scalar else []
+        run(wedeo, "transcode", "-y", "-i", src, "--no-video", "--audio", "pcm_" + fmt,
+            "--channels", str(channels), "--sample-rate", str(rate), "-o", dst, env=env)
+        expected = run(oracle, "-v", "error", *flags, "-i", src, "-ar", str(rate),
+                       "-ac", str(channels), "-f", fmt, "-")
+        actual = run(oracle, "-v", "error", "-i", dst, "-f", fmt, "-")
+        assert actual == expected, (src.name, rate, channels, fmt, "scalar" if scalar else "native")
+
+
+def check_fractional_rates(wedeo, oracle, directory, rng):
+    dst = directory / "filtered.wav"
+    for input_fmt, kind in [("f32le", "f"), ("f64le", "d")]:
+        src = directory / f"resample-{kind}.wav"
+        signal = [rng.uniform(-0.75, 0.75) for _ in range(20017 * 2)]
+        run("ffmpeg", "-v", "error", "-f", input_fmt, "-ar", "48000", "-ac", "2",
+            "-i", "pipe:0", "-c:a", "pcm_" + input_fmt, src, data=struct.pack(f"<{len(signal)}{kind}", *signal))
+        for rate, channels in [(48001, 2), (32771, 2), (44100, 2), (16000, 1), (96000, 6)]:
+            for fmt in ("s16le", "f32le", "f64le"):
+                compare_resample(wedeo, oracle, src, dst, rate, channels, fmt)
+    print("30 rate/layout/precision combinations matched native and scalar FFmpeg waveforms")
 
 
 def main():
@@ -84,6 +104,7 @@ def main():
             for target in WIDTH:
                 assert compare(args.wedeo, args.oracle, source, output, 1, target) == 8193
         check_short_streams(args.wedeo, args.oracle, directory)
+        check_fractional_rates(args.wedeo, args.oracle, directory, rng)
         print(f"36 PCM format conversions, 36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
 
 

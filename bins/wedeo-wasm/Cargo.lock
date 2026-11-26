@@ -65,6 +65,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "af9673d8203fcb076b19dfd17e38b3d4ae9f44959416ea532ce72415a6020365"
 
 [[package]]
+name = "fearless_simd"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "629c9d6b6f30b5604089e0980f4d924a013aacb1654a6cdf5d3d852224f68651"
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -391,6 +397,7 @@ dependencies = [
 name = "wedeo-audio-ops"
 version = "0.3.1"
 dependencies = [
+ "fearless_simd",
  "wedeo-core",
 ]
 
@@ -444,6 +451,7 @@ name = "wedeo-format-mp4"
 version = "0.3.1"
 dependencies = [
  "wedeo-core",
+ "wedeo-syntax",
 ]
 
 [[package]]
