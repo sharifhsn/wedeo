@@ -748,9 +748,7 @@ fn write_mp4a_entry(track: &TrackState) -> Vec<u8> {
 
 fn write_alac_entry(track: &TrackState) -> Vec<u8> {
     let mut c = write_audio_header(track, track.bits_per_sample.max(16));
-    if !track.extradata.is_empty() {
-        c.extend_from_slice(&mp4_box(b"alac", &track.extradata));
-    }
+    c.extend_from_slice(&full_box(b"alac", 0, 0, &track.extradata));
     mp4_box(b"alac", &c)
 }
 

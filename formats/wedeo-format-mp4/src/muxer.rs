@@ -271,7 +271,11 @@ impl Muxer for Mp4Muxer {
                         ap.channel_layout.nb_channels as u16,
                         (ap.bits_per_coded_sample as u16).max(16),
                         ap.bit_rate,
-                        ap.extradata.clone(),
+                        if desc.codec_id == CodecId::Alac {
+                            wedeo_syntax::alac::magic_cookie(&ap.extradata)?.to_vec()
+                        } else {
+                            ap.extradata.clone()
+                        },
                     )
                 }
                 _ => {

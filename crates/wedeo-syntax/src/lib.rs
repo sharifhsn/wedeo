@@ -8,6 +8,8 @@
 
 #[cfg(feature = "adpcm")]
 pub mod adpcm;
+#[cfg(feature = "alac")]
+pub mod alac;
 pub mod raw;
 
 #[cfg(any(feature = "h264", feature = "hevc"))]

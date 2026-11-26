@@ -55,10 +55,32 @@ def check_adts(cli, source, directory):
     print(f"ADTS: {len(actual)} decoded S16 values, peak error <= 1; MP4 access units and clocks match")
 
 
+def check_alac_copy(cli, source, directory, oracle):
+    caf = directory / "source.caf"
+    reference = directory / "reference-alac.mp4"
+    run("ffmpeg", "-v", "error", "-i", source, "-map", "0:a:0", "-c:a", "alac", caf)
+    run(oracle, "-v", "error", "-i", caf, "-c", "copy", reference)
+    expected = subprocess.check_output([oracle, "-v", "error", "-xerror", "-i", reference, "-f", "s32le", "-"])
+    assert any(expected)
+    input_file = caf
+    for name in ["from-caf.m4a", "from-mp4.m4a"]:
+        copied = directory / name
+        run(*cli, "ffmpeg", "-i", input_file, "-c", "copy", copied)
+        assert streams(copied) == streams(reference) == streams(caf)
+        assert audio_clocks(copied, 0) == audio_clocks(reference, 0)
+        actual = subprocess.check_output([oracle, "-v", "error", "-xerror", "-i", copied, "-f", "s32le", "-"])
+        assert actual == expected
+        input_file = copied
+    print(f"ALAC: CAF to MP4 and a second MP4 copy preserved all packets, clocks and {len(expected)} decoded bytes")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", help="local CLI executable (default: uvx wedeo)")
-    binary = parser.parse_args().wedeo
+    parser.add_argument("--oracle", type=Path, default=Path(__file__).resolve().parents[1] / "target/ffmpeg-oracle/ffmpeg",
+                        help="pinned FFmpeg executable for the CAF packet-duration comparison")
+    args = parser.parse_args()
+    binary = args.wedeo
     cli = [binary] if binary else ["uvx", "wedeo"]
     sample = Path(__file__).resolve().parents[1] / "web/samples/h264_aac_320x240.mp4"
     print(run("ffmpeg", "-version").splitlines()[0], run(*cli, "--version").strip(), sep="\n")
@@ -87,6 +109,7 @@ def main():
             return
 
         check_adts(cli, src, Path(tmp))
+        check_alac_copy(cli, src, Path(tmp), args.oracle)
 
         # Reverse direction exposes MP4 timing tables that look populated
         # but make an independent reader return empty AAC packets.

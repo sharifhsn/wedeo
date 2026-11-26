@@ -17,6 +17,7 @@ vp9 = []
 av1 = []
 aac = []
 adpcm = []
+alac = []
 hevc = []
 
 [dependencies]

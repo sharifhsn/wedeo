@@ -1050,28 +1050,18 @@ fn parse_audio_sub_boxes(
             }
             b"alac" if sub_payload >= 24 => {
                 let cookie = read_bytes_vec(io, sub_payload as usize)?;
-                // Standard 28-byte alac FullBox payload: 4-byte version/flags + 24-byte ALACSpecificConfig
-                // Bytes 4..8: frameLength (u32be), 8: compatibleVersion, 9: bitDepth,
-                // 13: numChannels, 24..28: sampleRate (u32be)
-                let cfg_offset = if cookie.len() >= 28 && cookie[0..4] == [0, 0, 0, 0] {
-                    4
-                } else {
-                    0
-                };
-                if cookie.len() >= cfg_offset + 24 {
-                    let cfg = &cookie[cfg_offset..cfg_offset + 24];
-                    let bit_depth = u16::from(cfg[5]);
-                    let channels = u16::from(cfg[9]);
-                    let sr = u32::from_be_bytes([cfg[20], cfg[21], cfg[22], cfg[23]]);
-                    if bit_depth > 0 {
-                        entry.sample_size = bit_depth;
-                    }
-                    if channels > 0 {
-                        entry.channel_count = channels;
-                    }
-                    if sr > 0 {
-                        entry.sample_rate = sr;
-                    }
+                let cfg = wedeo_syntax::alac::magic_cookie(&cookie)?;
+                let depth = u16::from(cfg[5]);
+                let channels = u16::from(cfg[9]);
+                let rate = u32::from_be_bytes(cfg[20..24].try_into().unwrap());
+                if depth != 0 {
+                    entry.sample_size = depth;
+                }
+                if channels != 0 {
+                    entry.channel_count = channels;
+                }
+                if rate != 0 {
+                    entry.sample_rate = rate;
                 }
                 entry.extradata = cookie;
             }

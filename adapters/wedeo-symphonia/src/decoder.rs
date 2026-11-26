@@ -176,25 +176,11 @@ impl SymphoniaDecoderWrapper {
         }
 
         if !audio.extradata.is_empty() {
-            let mut config = audio.extradata.as_slice();
-            // MOV carries version/flags before the ALAC magic cookie. Keep the
-            // original bytes for stream copy and hand Symphonia its 24/48-byte cookie.
-            if track.codec_id == CodecId::Alac && config.get(4..12) == Some(b"frmaalac") {
-                // The legacy CAF cookie embeds an frma atom and an alac FullBox.
-                if config.get(..4) != Some(&12u32.to_be_bytes())
-                    || config.get(12..16) != Some(&36u32.to_be_bytes())
-                    || config.get(16..24) != Some(b"alac\0\0\0\0")
-                    || config.len() < 48
-                {
-                    return Err(Error::invalid_data(COMPONENT, "invalid CAF ALAC cookie"));
-                }
-                config = &config[24..48];
-            } else if track.codec_id == CodecId::Alac
-                && matches!(config.len(), 28 | 52)
-                && config.starts_with(&[0; 4])
-            {
-                config = &config[4..];
-            }
+            let config = if track.codec_id == CodecId::Alac {
+                wedeo_syntax::alac::magic_cookie(&audio.extradata)?
+            } else {
+                &audio.extradata
+            };
             sp.with_extra_data(config.into());
         }
 
