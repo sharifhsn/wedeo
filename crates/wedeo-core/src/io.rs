@@ -38,17 +38,27 @@ pub trait ByteSink: Write + Send {
     }
 }
 
-/// File-backed seekable `ByteSource`.
+/// File-backed source, including forward-only named pipes.
 pub struct FileSource {
     file: File,
+    seekable: bool,
     size: Option<u64>,
 }
 
 impl FileSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path).map_err(|e| Error::io("io/file_source", &e))?;
-        let size = file.metadata().ok().map(|m| m.len());
-        Ok(Self { file, size })
+        let mut file = File::open(path).map_err(|e| Error::io("io/file_source", &e))?;
+        let size = file
+            .metadata()
+            .ok()
+            .filter(|m| m.is_file())
+            .map(|m| m.len());
+        let seekable = size.is_some() || file.stream_position().is_ok();
+        Ok(Self {
+            file,
+            size,
+            seekable,
+        })
     }
 }
 
@@ -58,9 +68,11 @@ impl Read for FileSource {
     }
 }
 
+impl ByteSource for std::io::Stdin {}
+
 impl ByteSource for FileSource {
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {

@@ -41,7 +41,7 @@ impl ByteSource for PrefixedSource {
 
 /// Read up to `PROBE_BYTES` from `source`, probe `reg`, rewind (or wrap in `PrefixedSource`),
 /// and open the winning demuxer.
-pub(crate) fn open_demuxer(
+pub fn open_demuxer(
     reg: &Registry,
     mut source: Box<dyn ByteSource>,
     ext: Option<&str>,

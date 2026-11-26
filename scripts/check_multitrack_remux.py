@@ -35,6 +35,11 @@ def check_adts(cli, source, directory):
     converted = directory / "decoded.wav"
     run("ffmpeg", "-v", "error", "-i", source, "-map", "0:a:0", "-c:a", "copy", "-f", "adts", adts)
     run(*cli, "transcode", "-i", adts, "--no-video", "--audio", "pcm_s16le", "-o", converted)
+    for alias, args in [("native", ["transcode", "-i", "-", "--no-video", "--audio", "pcm_s16le", "-o"]),
+                        ("shim", ["ffmpeg", "-i", "pipe:0", "-vn", "-c:a", "pcm_s16le"])]:
+        streamed = directory / f"{alias}-stdin.wav"
+        subprocess.run([*cli, *args, streamed], input=adts.read_bytes(), check=True)
+        assert streamed.read_bytes() == converted.read_bytes(), f"{alias} stdin WAV differs"
     expected = array.array("h", pcm(adts, 0))
     actual = array.array("h", pcm(converted, 0))
     assert len(actual) == len(expected) and any(expected)

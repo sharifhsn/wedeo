@@ -18,7 +18,7 @@ use crate::json::JsonValue;
 use crate::ops::{
     InspectReport, InspectReq, MuxReq, RunReport, TranscodeReq, format_codecs_table,
     format_decoders_table, format_encoders_table, format_formats_table, parse_pixel_layout,
-    parse_size, parse_timestamp_sec, run_inspect, run_mux, run_transcode,
+    parse_size, parse_timestamp_sec, run_cli_transcode as run_transcode, run_inspect, run_mux,
 };
 
 #[derive(Debug, Clone)]
@@ -858,6 +858,9 @@ struct FfMetadata {
 /// Parse an FFmpeg `;FFMETADATA1` sidecar file (used by `yt-dlp --embed-chapters`
 /// and `--embed-metadata`). Returns `None` if `path` is not an FFMETADATA1 file.
 fn try_parse_ffmetadata1(path: &str) -> Option<FfMetadata> {
+    if !std::path::Path::new(path).is_file() {
+        return None;
+    }
     let text = std::fs::read_to_string(path).ok()?;
     let first_line = text.lines().next()?.trim();
     if !first_line.starts_with(";FFMETADATA") {

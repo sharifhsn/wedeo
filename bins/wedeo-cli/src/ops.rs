@@ -28,11 +28,11 @@ use wedeo::graph::{
 use wedeo::syntax::{BitstreamUnit, PacketInspection, h264, hevc, inspect_packet};
 use wedeo::video_ops::VideoContract;
 use wedeo::{
-    AudioStreamParams, BufferPool, ByteSink, ChannelLayout, CodecContext, CodecId, ContainerHeader,
-    Decoder, Demuxer, EncodeHint, Encoder, Error, ErrorPolicy, FileSink, FileSource, HealthEvent,
-    MediaType, MediaUnit, MemorySink, Packet, PacketFlags, PassMode, PixelLayout, Rational,
-    RecvStatus, Registry, Result, SampleFormat, SendStatus, StreamHealth, StreamParams, Timestamp,
-    TrackDescriptor, TrackId, VideoStreamParams,
+    AudioStreamParams, BufferPool, ByteSink, ByteSource, ChannelLayout, CodecContext, CodecId,
+    ContainerHeader, Decoder, Demuxer, EncodeHint, Encoder, Error, ErrorPolicy, FileSink,
+    FileSource, HealthEvent, MediaType, MediaUnit, MemorySink, Packet, PacketFlags, PassMode,
+    PixelLayout, Rational, RecvStatus, Registry, Result, SampleFormat, SendStatus, StreamHealth,
+    StreamParams, Timestamp, TrackDescriptor, TrackId, VideoStreamParams,
 };
 
 use crate::json::JsonValue;
@@ -40,8 +40,6 @@ use crate::json::JsonValue;
 // ============================================================================
 // Shared Helpers (Demuxing, Probing, Format/Codec Resolution)
 // ============================================================================
-
-const PROBE_BYTES: usize = 8192;
 
 pub fn open_demuxer_path(
     reg: &Registry,
@@ -52,27 +50,7 @@ pub fn open_demuxer_path(
     if let Some(sub) = try_open_text_subtitle_demuxer(path, ext)? {
         return Ok(sub);
     }
-    let mut file = FileSource::open(path)?;
-    let mut head = Vec::with_capacity(PROBE_BYTES);
-    let mut buf = [0u8; 4096];
-    while head.len() < PROBE_BYTES {
-        let want = (PROBE_BYTES - head.len()).min(buf.len());
-        match file.read(&mut buf[..want]) {
-            Ok(0) => break,
-            Ok(n) => head.extend_from_slice(&buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(Error::io("wedeo-cli/open", &e)),
-        }
-    }
-    let factory = reg.probe_demuxer(&head, ext).ok_or_else(|| {
-        Error::not_found(
-            "wedeo-cli/open",
-            format!("no registered demuxer matched '{path}'"),
-        )
-    })?;
-    wedeo::core::ByteSource::seek(&mut file, SeekFrom::Start(0))
-        .map_err(|e| Error::io("wedeo-cli/open", &e))?;
-    factory.open(Box::new(file), policy)
+    wedeo::open_demuxer(reg, Box::new(FileSource::open(path)?), ext, policy)
 }
 
 /// Lightweight in-memory WebVTT / SubRip (`.vtt` / `.srt`) demuxer so
@@ -1183,7 +1161,11 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         })
         .collect();
 
-    let container_ast = inspect_container_ast(&req.input, hdr.format_name)?;
+    let container_ast = if Path::new(&req.input).is_file() {
+        inspect_container_ast(&req.input, hdr.format_name)?
+    } else {
+        Vec::new()
+    };
 
     let need_packet_loop = req.verify || req.level != InspectLevel::Container;
     let mut packets = Vec::new();
@@ -1771,13 +1753,29 @@ impl RunReport {
 }
 
 pub fn run_explain(reg: &Registry, req: &ExplainReq) -> Result<ExecutionPlan> {
-    let (_graph, plan, _fmt, _tracks) = build_transcode_graph(reg, &req.transcode, true)?;
+    let (_graph, plan, _fmt, _tracks) = build_transcode_graph(reg, &req.transcode, true, None)?;
     Ok(plan)
 }
 
+pub fn run_cli_transcode(reg: &Registry, req: &TranscodeReq) -> Result<RunReport> {
+    let source = match req.input.as_str() {
+        "-" | "pipe:0" | "pipe:" => Some(Box::new(std::io::stdin()) as Box<dyn ByteSource>),
+        _ => None,
+    };
+    transcode_with_source(reg, req, source)
+}
+
 pub fn run_transcode(reg: &Registry, req: &TranscodeReq) -> Result<RunReport> {
+    transcode_with_source(reg, req, None)
+}
+
+fn transcode_with_source(
+    reg: &Registry,
+    req: &TranscodeReq,
+    source: Option<Box<dyn ByteSource>>,
+) -> Result<RunReport> {
     check_overwrite(&req.output, req.overwrite)?;
-    let (mut graph, plan, out_fmt, track_count) = build_transcode_graph(reg, req, false)?;
+    let (mut graph, plan, out_fmt, track_count) = build_transcode_graph(reg, req, false, source)?;
     let pool = BufferPool::new();
     let report = graph.run(&pool)?;
     Ok(RunReport {
@@ -1804,13 +1802,17 @@ fn build_transcode_graph(
     reg: &Registry,
     req: &TranscodeReq,
     compile_only: bool,
+    source: Option<Box<dyn ByteSource>>,
 ) -> Result<(CompiledGraph, ExecutionPlan, String, usize)> {
     let policy = if req.strict {
         ErrorPolicy::Strict
     } else {
         ErrorPolicy::Resilient
     };
-    let demuxer = open_demuxer_path(reg, &req.input, policy)?;
+    let demuxer = match source {
+        Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
+        None => open_demuxer_path(reg, &req.input, policy)?,
+    };
     let in_hdr = demuxer.header().clone();
     let out_fmt = resolve_muxer_name(reg, &req.output, req.format.as_deref())?;
     let muxer_factory = reg
@@ -2392,6 +2394,17 @@ pub fn run_cut(reg: &Registry, req: &CutReq) -> Result<RunReport> {
     } else {
         ErrorPolicy::Resilient
     };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        if std::fs::metadata(&req.input).is_ok_and(|m| m.file_type().is_fifo()) {
+            return Err(Error::not_seekable(
+                "cut",
+                "the keyframe scan requires a reusable input file",
+            ));
+        }
+    }
 
     // Index keyframes on the input file for SmartCutPlan
     let mut scan_demuxer = open_demuxer_path(reg, &req.input, policy)?;

@@ -26,6 +26,14 @@ uvx wedeo ffmpeg -i input.wav -ar 16000 -ac 1 ffmpeg-style.wav
 uvx wedeo transcode -i input.wav --sample-rate 16000 --channels 1 -o native-style.wav
 ```
 
+The source checkout also supports piped input for transcoding. To decode a
+streamed Ogg Opus file, run either command after building the CLI:
+
+```sh
+target/debug/wedeo ffmpeg -i pipe:0 -c:a pcm_s16le decoded.wav < voice.ogg
+target/debug/wedeo transcode -i - --no-video --audio pcm_s16le -o decoded.wav < voice.ogg
+```
+
 Use `uvx wedeo --help` to explore the native commands or `uvx wedeo studio` to open the browser studio. The FFmpeg interface supports a subset of FFmpeg options. The prebuilt wheel runs on x86-64 Linux with glibc 2.39 or later. Source installs require Rust and NASM.
 
 ### What happens to the second audio track?

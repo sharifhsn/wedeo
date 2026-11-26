@@ -10,6 +10,7 @@
 
 pub mod audio;
 mod reader;
+pub use reader::open_demuxer;
 pub mod video;
 
 pub use wedeo_core as core;

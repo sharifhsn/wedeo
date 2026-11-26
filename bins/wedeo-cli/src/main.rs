@@ -19,7 +19,7 @@ use crate::ffmpeg_compat::{FfmpegResult, execute_ffmpeg, execute_ffprobe};
 use crate::ops::{
     CutMode, CutReq, ExplainReq, InspectLevel, InspectReq, MuxReq, TranscodeReq,
     format_codecs_table, format_formats_table, parse_pixel_layout, parse_size, parse_timestamp_sec,
-    run_cut, run_explain, run_inspect, run_mux, run_transcode,
+    run_cli_transcode as run_transcode, run_cut, run_explain, run_inspect, run_mux,
 };
 
 fn main() {
