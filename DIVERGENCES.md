@@ -41,6 +41,23 @@ multiplied by `block_align`.
 differ from FFmpeg, so framecrc output is not line-for-line identical.
 However, the total decoded audio data is byte-identical.
 
+### PCM sample widths, mixing and resampling
+
+The native CLI compares complete output against the pinned FFmpeg build
+for all 36 pairs among U8, S16, S24, S32, F32 and F64 WAV input and output.
+Same-rate S16 channel mixing uses FFmpeg's Q15 coefficients and rounding.
+The regression covers nine source layouts feeding mono, stereo, 5.1 and
+7.1, plus every half-integer midpoint for F32 to S16. Run
+`python3 scripts/check_audio_conversion.py --wedeo target/debug/wedeo`
+after building the pinned oracle.
+
+Resampled waveforms still depend on arithmetic order. In the six-second
+48 kHz stereo audit, 44.1 and 96 kHz stereo output matched FFmpeg with
+CPU-specific kernels disabled. The default x86 build differed on 143
+and 169 S16 values, respectively, each by one unit. In the stereo-to-mono
+cases a reference check that resamples each channel before mixing also
+matched the scalar FFmpeg output at 32, 16 and 8 kHz.
+
 ### MP3 gapless trimming
 
 Symphonia applies the LAME/Xing gapless information. The MP3 oracle checks

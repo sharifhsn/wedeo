@@ -430,16 +430,26 @@ impl InputMix {
         dst: &AudioContract,
         resampling: bool,
         dither: AudioDither,
-    ) -> Self {
+    ) -> Result<Self> {
         let Some(matrix) = matrix else {
-            return Self::None;
+            return Ok(Self::None);
         };
         if resampling
             || dither != AudioDither::None
             || src.format.packed() != SampleFormat::S16
             || dst.format.packed() != SampleFormat::S16
         {
-            return Self::Float(matrix);
+            return Ok(Self::Float(matrix));
+        }
+
+        if matrix.in_channels != src.channel_layout.nb_channels as usize
+            || matrix.out_channels != dst.channel_layout.nb_channels as usize
+            || matrix.in_channels.checked_mul(matrix.out_channels) != Some(matrix.coeffs.len())
+        {
+            return Err(Error::invalid_argument(
+                "audio_chain",
+                "integer remix matrix dimensions do not match audio contracts",
+            ));
         }
 
         // The stereo surround kernels share the center and LFE terms.
@@ -468,7 +478,7 @@ impl InputMix {
                 let target = coeff * 32768.0 + remainder;
                 let rounded = (target as f32).round_ties_even();
                 if !rounded.is_finite() || f64::from(rounded).abs() > f64::from(i32::MAX) {
-                    return Self::Float(matrix);
+                    return Ok(Self::Float(matrix));
                 }
                 let mut weight = rounded as i32;
                 if native {
@@ -491,11 +501,11 @@ impl InputMix {
                 .map(|&(_, w)| u64::from(w.unsigned_abs()))
                 .sum();
             if magnitude > ((i64::MAX - 16384) / 32768) as u64 {
-                return Self::Float(matrix);
+                return Ok(Self::Float(matrix));
             }
             rows.push(weights);
         }
-        Self::S16(rows)
+        Ok(Self::S16(rows))
     }
 
     fn apply(&self, slabs: &mut SlabStorage, count: usize) -> bool {
@@ -713,7 +723,7 @@ impl CompiledAudioOps {
                 &op_list.dst,
                 resampler.is_some(),
                 dither_mode,
-            ),
+            )?,
             resampler,
             post_rematrix,
             dither: DitherState::new(dither_mode, dst_ch),
