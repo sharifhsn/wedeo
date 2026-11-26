@@ -15,7 +15,7 @@ use std::process::Command;
 
 use wedeo::core::{CodecId, Rational, SampleFormat, SeekTarget, Timestamp};
 use wedeo::default_registry;
-use wedeo_oracle::{ffmpeg_oracle_bin, find_oracle_bin, system_ffmpeg_bin, temp_test_dir};
+use wedeo_oracle::{ffmpeg_oracle_bin, find_oracle_bin, system_ffmpeg_bin};
 
 fn wedeo_audiogen_bin() -> PathBuf {
     find_oracle_bin("wedeo-audiogen", Some("CARGO_BIN_EXE_wedeo-audiogen"))
@@ -215,25 +215,27 @@ fn symphonia_priority_and_registration_invariants() {
 }
 
 #[test]
-fn symphonia_flac_16bit_and_24bit_decode_bitexact_vs_ffmpeg_oracle() {
-    let dir = temp_test_dir("symphonia_flac");
-    let wav = generate_base_wav(&dir, "src.wav", 44100, 2);
+fn symphonia_flac_and_alac_decode_bitexact_vs_ffmpeg_oracle() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let wav = generate_base_wav(dir, "src.wav", 44100, 2);
 
     let flac16 = dir.join("test_16bit.flac");
     transcode_fixture(&wav, &flac16, &["-c:a", "flac", "-sample_fmt", "s16"]);
 
-    let (fmt16, sr16, ch16, wd16) = decode_wedeo_samples_raw(&flac16);
-    assert_eq!((sr16, ch16), (44100, 2));
-    let ff16 = match fmt16 {
-        SampleFormat::S16 => decode_ffmpeg_oracle_raw(&flac16, "s16le", "pcm_s16le"),
-        SampleFormat::S32 => decode_ffmpeg_oracle_raw(&flac16, "s32le", "pcm_s32le"),
-        other => panic!("unexpected FLAC 16-bit format: {other:?}"),
-    };
-    assert_eq!(wd16.len(), ff16.len(), "FLAC 16-bit length mismatch");
-    assert_eq!(
-        wd16, ff16,
-        "FLAC 16-bit decode not bit-exact vs FFmpeg n9.1"
-    );
+    let alac = dir.join("test.m4a");
+    transcode_fixture(&wav, &alac, &["-c:a", "alac"]);
+    for path in [&flac16, &alac] {
+        let (fmt, sr, ch, samples) = decode_wedeo_samples_raw(path);
+        assert_eq!((fmt, sr, ch), (SampleFormat::S32, 44100, 2));
+        let reference = decode_ffmpeg_oracle_raw(path, "s32le", "pcm_s32le");
+        assert!(!reference.is_empty());
+        assert!(
+            samples == reference,
+            "{} PCM differs from FFmpeg",
+            path.display()
+        );
+    }
 
     let flac24 = dir.join("test_24bit.flac");
     transcode_fixture(
@@ -254,9 +256,10 @@ fn symphonia_flac_16bit_and_24bit_decode_bitexact_vs_ffmpeg_oracle() {
 
 #[test]
 fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
-    let dir = temp_test_dir("symphonia_vorbis");
-    let wav_stereo = generate_base_wav(&dir, "src_stereo.wav", 44100, 2);
-    let wav_mono = generate_base_wav(&dir, "src_mono.wav", 44100, 1);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let wav_stereo = generate_base_wav(dir, "src_stereo.wav", 44100, 2);
+    let wav_mono = generate_base_wav(dir, "src_mono.wav", 44100, 1);
 
     for (name, src, ch) in [
         ("stereo.ogg", &wav_stereo, 2u32),
@@ -265,12 +268,17 @@ fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
         let ogg = dir.join(name);
         transcode_fixture(src, &ogg, &["-c:a", "libvorbis", "-q:a", "4"]);
 
-        let (fmt, sr, got_ch, _) = decode_wedeo_samples_raw(&ogg);
+        let (fmt, sr, got_ch, raw) = decode_wedeo_samples_raw(&ogg);
         assert_eq!(fmt, SampleFormat::F32);
         assert_eq!(sr, 44100);
         assert_eq!(got_ch, ch);
 
-        let wd = decode_wedeo_to_f32(&ogg);
+        let wd: Vec<_> = raw
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&v| f32::from_le_bytes(v))
+            .collect();
         let ff = decode_ffmpeg_oracle_f32(&ogg);
         assert_eq!(wd.len(), ff.len(), "Vorbis {name} sample count differs");
 
@@ -285,8 +293,9 @@ fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
 
 #[test]
 fn symphonia_mp3_decode_snr_vs_ffmpeg_oracle() {
-    let dir = temp_test_dir("symphonia_mp3");
-    let wav = generate_base_wav(&dir, "src.wav", 44100, 2);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let wav = generate_base_wav(dir, "src.wav", 44100, 2);
     let mp3 = dir.join("test.mp3");
     transcode_fixture(&wav, &mp3, &["-c:a", "libmp3lame", "-b:a", "192k"]);
 
@@ -299,8 +308,9 @@ fn symphonia_mp3_decode_snr_vs_ffmpeg_oracle() {
 
 #[test]
 fn symphonia_aac_m4a_and_adts_decode_vs_ffmpeg_oracle() {
-    let dir = temp_test_dir("symphonia_aac");
-    let wav = generate_base_wav(&dir, "src.wav", 44100, 2);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let wav = generate_base_wav(dir, "src.wav", 44100, 2);
 
     let m4a = dir.join("test.m4a");
     transcode_fixture(&wav, &m4a, &["-c:a", "aac", "-b:a", "192k"]);
@@ -337,8 +347,9 @@ fn symphonia_aac_m4a_and_adts_decode_vs_ffmpeg_oracle() {
 
 #[test]
 fn symphonia_aiff_and_seek_roundtrips() {
-    let dir = temp_test_dir("symphonia_seek_aiff");
-    let wav = generate_base_wav(&dir, "src.wav", 44100, 2);
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let wav = generate_base_wav(dir, "src.wav", 44100, 2);
 
     // AIFF PCM bit-exact check
     let aiff = dir.join("test.aiff");

@@ -26,3 +26,6 @@ gpu-readback = ["wedeo/gpu-wgpu"]
 wedeo = { workspace = true, features = ["rav1d"] }
 adler2 = "2.0.1"
 md-5 = "0.10.6"
+
+[dev-dependencies]
+tempfile = { version = "3.27.0", default-features = false }

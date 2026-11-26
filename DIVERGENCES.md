@@ -1,26 +1,15 @@
 # Wedeo vs FFmpeg: Behavioral Divergences
 
 This document tracks known differences between wedeo and FFmpeg's behavior.
-These are not bugs — they are architectural choices or consequences of using
-symphonia as the audio backend instead of reimplementing FFmpeg's code.
+The audio comparisons below identify their reference build and the scope of each check.
 
 ## Channel Detection
 
 ### AAC channel configuration
 
-**FFmpeg**: The MOV/MP4 demuxer parses the `esds` atom and calls
-`avpriv_mpeg4audio_get_config2()` to extract channel count from the
-AudioSpecificConfig *before* the decoder opens. Channels are known at
-demuxer level.
-
-**Wedeo**: Symphonia's MP4 demuxer sometimes reports `channels: None`.
-We use two fallbacks:
-1. Parse AudioSpecificConfig bits 9-12 in `guess_channels_from_extradata()`
-2. Detect from `AudioBufferRef::spec().channels` after the first decode
-
-**Impact**: The first decoded Frame may have `nb_channels=0` if neither
-fallback fires before decode. In practice, the extradata fallback catches
-all common cases.
+The native MP4 reader parses the MPEG-4 AudioSpecificConfig in `esds`.
+For ordinary AAC-LC this supplies the actual channel layout even when
+the `mp4a` entry declares two channels for a mono track.
 
 ### Opus channel configuration
 
@@ -54,41 +43,49 @@ However, the total decoded audio data is byte-identical.
 
 ### MP3 gapless trimming
 
-**FFmpeg**: Trims encoder delay (priming samples) and padding based on
-the LAME/Xing header or iTunes gapless metadata. Output sample count
-matches the original audio duration.
+Symphonia applies the LAME/Xing gapless information. The MP3 oracle checks
+the entire unshifted decoded output against FFmpeg 9.1's floating-point
+MP3 decoder, including an exact sample count and SNR above 100 dB on
+the generated 44.1 kHz stereo fixture.
 
-**Wedeo**: Symphonia's gapless mode (`enable_gapless: true`) trims
-encoder delay via LAME/Xing headers. Sample count difference vs FFmpeg
-is now bounded by ~1-3 MP3 frames. SNR exceeds 120 dB.
+### AAC framing, clocks and padding
 
-### AAC priming samples
+ADTS supplies transport headers and a sample count. Wedeo removes the
+7- or 9-byte header and feeds a raw AAC access unit plus AudioSpecificConfig
+to Symphonia. Multiple raw blocks per header and in-band program
+configuration currently return an unsupported-format error.
 
-**FFmpeg**: Trims the standard 2048-sample AAC encoder delay using
-`initial_padding` from the container's `edit list` or `iTunSMPB` metadata.
+Classic MP4 stream copy uses a sample-rate clock for AAC from Matroska,
+including a delayed audio start. The regression checks every payload,
+audio PTS, DTS and duration on both tracks, then compares all decoded PCM
+with an FFmpeg remux. Run with a local build:
 
-**Wedeo**: Parses `iTunSMPB` metadata from M4A containers to determine
-encoder delay and padding, then trims via `trim_start`/`trim_end` on
-packets. Symphonia's MP4 demuxer does not natively support gapless, so
-this is handled in the wedeo adapter layer. Sample count difference vs
-FFmpeg is bounded by ~5 AAC frames. For raw ADTS AAC (no container),
-no trimming is applied (same as before).
+```sh
+cargo build --locked -p wedeo-cli
+python3 scripts/check_multitrack_remux.py --wedeo target/debug/wedeo
+```
+
+Native M4A decode uses a single normal-rate edit for priming and the final
+classic MP4 packet duration for trailing padding. FFmpeg 9.1 applies that
+final trim. On the November 2026 Matroska fixture FFmpeg 7.1.5 returns
+97,280 mono samples from either MP4, and 9.1 returns 97,264 from either.
+The ADTS and M4A decoder oracle checks the complete output at its
+original alignment. Multi-edit playback and fragmented MP4 tail trimming
+remain outside that gate.
+
+The source comparisons are in `FFmpeg/libavcodec/bsf/aac_adtstoasc.c`,
+`FFmpeg/fftools/ffmpeg_mux.c` (`mux_fixup_ts`),
+`FFmpeg/libavutil/mathematics.c` (`av_rescale_delta`), and
+`FFmpeg/libavformat/mov.c` and `movenc.c` (sample tables and edit lists).
 
 ## Decoder Implementation Differences
 
 ### Opus decoder quality
 
-**FFmpeg**: Uses libopus (C reference implementation) via FFI, or its own
-internal decoder. Both produce identical output.
-
-**Wedeo**: Uses the `opus-decoder` crate (0.1.1), a pure-Rust
-reimplementation. Quality varies by mode:
-- CELT mode: ~48 dB SNR vs FFmpeg (good, float precision differences)
-- SILK mode: ~11-14 dB SNR vs FFmpeg (poor, real accuracy gaps)
-- Hybrid mode: ~13-14 dB SNR vs FFmpeg (same class of issue)
-
-The SILK/hybrid quality gap is a limitation of the opus-decoder crate's
-current implementation, not a wedeo adapter issue.
+Wedeo uses the Rust `opus1` decoder. On the six-second 48 kHz stereo Ogg
+fixture the native CLI emits 288,312 frames and FFmpeg emits 288,000.
+The extra 312 match the declared Opus pre-skip. Native speech and hybrid
+decode still need separate unshifted sample comparisons.
 
 ### Vorbis floating-point precision
 

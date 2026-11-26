@@ -783,6 +783,15 @@ mod tests {
         let parsed = parse_adts_header(&frame).unwrap();
         assert_eq!(parsed.header_size(), 9);
         assert_eq!(parsed.samples(), 2048);
+        assert!(AacAdtsFramer::new().next_unit(&frame, true).is_err());
+        frame[6] &= !3; // single raw block with a 16-bit transport CRC
+        let FrameStep::Emit { range, consume, .. } =
+            AacAdtsFramer::new().next_unit(&frame, true).unwrap()
+        else {
+            panic!("missing AAC access unit");
+        };
+        assert_eq!(&frame[range], &[1, 2, 3, 4]);
+        assert_eq!(consume, frame.len());
         assert_eq!(parsed.channel_layout(), ChannelLayout::surround_5_1());
 
         // Custom 24-bit explicit sample rate (e.g. 44101 Hz) in AudioSpecificConfig

@@ -1,5 +1,6 @@
 """Compare default stream selection on a file with two distinct audio tracks."""
 import argparse
+import array
 import json
 import subprocess
 import tempfile
@@ -29,6 +30,26 @@ def pcm(path, index):
                                     "-map", f"0:a:{index}", "-f", "s16le", "-"])
 
 
+def check_adts(cli, source, directory):
+    adts = directory / "raw.aac"
+    converted = directory / "decoded.wav"
+    run("ffmpeg", "-v", "error", "-i", source, "-map", "0:a:0", "-c:a", "copy", "-f", "adts", adts)
+    run(*cli, "transcode", "-i", adts, "--no-video", "--audio", "pcm_s16le", "-o", converted)
+    expected = array.array("h", pcm(adts, 0))
+    actual = array.array("h", pcm(converted, 0))
+    assert len(actual) == len(expected) and any(expected)
+    assert max(abs(a - b) for a, b in zip(actual, expected)) <= 1
+
+    copied = directory / "access-units.m4a"
+    reference = directory / "reference.m4a"
+    run(*cli, "ffmpeg", "-i", adts, "-c", "copy", copied)
+    run("ffmpeg", "-v", "error", "-i", adts, "-c", "copy", reference)
+    assert streams(copied) == streams(reference)
+    assert audio_clocks(copied, 0) == audio_clocks(reference, 0)
+    assert pcm(copied, 0) == pcm(reference, 0)
+    print(f"ADTS: {len(actual)} decoded S16 values, peak error <= 1; MP4 access units and clocks match")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", help="local CLI executable (default: uvx wedeo)")
@@ -55,6 +76,12 @@ def main():
             assert actual == expected, f"{name}: unexpected streams or packet payloads"
             print(name, [(codec, len(packets)) for codec, packets in actual])
 
+
+        if not binary:
+            # With uvx this reproduces the published stream-selection example.
+            return
+
+        check_adts(cli, src, Path(tmp))
 
         # Reverse direction exposes MP4 timing tables that look populated
         # but make an independent reader return empty AAC packets.
