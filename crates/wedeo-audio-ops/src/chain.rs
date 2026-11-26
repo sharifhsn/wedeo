@@ -10,8 +10,8 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use wedeo_core::{
-    AudioBlock, Buffer, BufferPool, Error, Rational, Result, Rounding, SampleFormat, SampleTrim,
-    SideData, StreamHealth, Timestamp, rescale, rescale_q,
+    AudioBlock, Buffer, BufferPool, ChannelLayout, Error, Rational, Result, Rounding, SampleFormat,
+    SampleTrim, SideData, StreamHealth, Timestamp, rescale, rescale_q,
 };
 
 use crate::dither::{
@@ -413,6 +413,151 @@ impl SlabStorage {
     }
 }
 
+/// The integer remix stage in libswresample uses Q15 coefficients and
+/// rounds the dot product once. S16 samples unpacked into the existing
+/// planar slabs are exactly representable.
+enum InputMix {
+    None,
+    Float(ChannelMatrix),
+    S16(Vec<Vec<(usize, i32)>>),
+}
+
+impl InputMix {
+    fn compile(
+        matrix: Option<ChannelMatrix>,
+        src: &AudioContract,
+        dst: &AudioContract,
+        resampling: bool,
+        dither: AudioDither,
+    ) -> Self {
+        let Some(matrix) = matrix else {
+            return Self::None;
+        };
+        if resampling
+            || dither != AudioDither::None
+            || src.format.packed() != SampleFormat::S16
+            || dst.format.packed() != SampleFormat::S16
+        {
+            return Self::Float(matrix);
+        }
+
+        // The stereo surround kernels share the center and LFE terms.
+        // Other rows with more than two contributors use matrix32, whose
+        // coefficients are rounded independently (libswresample/rematrix.c).
+        let surround = dst.channel_layout == ChannelLayout::stereo()
+            && [0x3f, 0x60f, 0x63f]
+                .iter()
+                .any(|&mask| src.channel_layout == ChannelLayout::from_wav_channel_mask(mask))
+            && matrix.out_channels == 2
+            && matches!(matrix.in_channels, 6 | 8)
+            && matrix.get(0, 2) == matrix.get(1, 2)
+            && matrix.get(0, 3) == matrix.get(1, 3)
+            && matrix.get(0, 1) == 0.0
+            && matrix.get(0, 5) == 0.0
+            && matrix.get(1, 0) == 0.0
+            && matrix.get(1, 4) == 0.0
+            && (matrix.in_channels == 6 || (matrix.get(0, 7) == 0.0 && matrix.get(1, 6) == 0.0));
+        let mut rows = Vec::with_capacity(matrix.out_channels);
+        let mut shared = [0; 2];
+        for (out, row) in matrix.coeffs.chunks_exact(matrix.in_channels).enumerate() {
+            let native = surround || row.iter().filter(|&&v| v != 0.0).count() <= 2;
+            let mut remainder = 0.0;
+            let mut weights = Vec::new();
+            for (input, &coeff) in row.iter().enumerate() {
+                let target = coeff * 32768.0 + remainder;
+                let rounded = (target as f32).round_ties_even();
+                if !rounded.is_finite() || f64::from(rounded).abs() > f64::from(i32::MAX) {
+                    return Self::Float(matrix);
+                }
+                let mut weight = rounded as i32;
+                if native {
+                    remainder += target - f64::from(weight);
+                }
+                if surround && (2..4).contains(&input) {
+                    if out == 0 {
+                        shared[input - 2] = weight;
+                    }
+                    weight = shared[input - 2];
+                }
+                if weight != 0 && (coeff != 0.0 || (surround && (2..4).contains(&input))) {
+                    weights.push((input, weight));
+                }
+            }
+            // Keep user-defined gain matrices outside the i64 accumulator's
+            // range on the existing floating-point path.
+            let magnitude: u64 = weights
+                .iter()
+                .map(|&(_, w)| u64::from(w.unsigned_abs()))
+                .sum();
+            if magnitude > ((i64::MAX - 16384) / 32768) as u64 {
+                return Self::Float(matrix);
+            }
+            rows.push(weights);
+        }
+        Self::S16(rows)
+    }
+
+    fn apply(&self, slabs: &mut SlabStorage, count: usize) -> bool {
+        match self {
+            Self::None => return false,
+            Self::Float(m) => apply_rematrix_a_to_b(m, slabs, count),
+            Self::S16(rows) => {
+                let SlabStorage::F32 { slab_a, slab_b } = slabs else {
+                    unreachable!("S16 contracts use f32 slabs");
+                };
+                for (out, row) in rows.iter().enumerate() {
+                    let mut sums = [16384i64; AUDIO_SLAB_SAMPLES];
+                    for &(input, weight) in row {
+                        let start = input * AUDIO_SLAB_SAMPLES;
+                        for (sum, &v) in sums.iter_mut().zip(&slab_a[start..start + count]) {
+                            *sum += i64::from((v * 32768.0) as i16) * i64::from(weight);
+                        }
+                    }
+                    let start = out * AUDIO_SLAB_SAMPLES;
+                    for (sample, sum) in slab_b[start..start + count].iter_mut().zip(sums.iter()) {
+                        *sample = (sum >> 15) as f32 * (1.0 / 32768.0);
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Apply the same Q15 rows directly to interleaved S16 frames. Packed input
+/// and output can bypass unpacking and repacking the floating-point slabs.
+fn mix_packed_s16(
+    rows: &[Vec<(usize, i32)>],
+    src: &[u8],
+    dst: &mut [u8],
+    channels: usize,
+    start: usize,
+) -> Result<u64> {
+    let input = src.as_chunks::<2>().0;
+    let output = dst.as_chunks_mut::<2>().0;
+    let begin = start * channels;
+    let count = output.len() / rows.len();
+    let input = input
+        .get(begin..begin + count * channels)
+        .ok_or_else(|| Error::invalid_data("audio_chain", "short packed S16 input plane"))?;
+    let mut clipped = 0;
+    for (source, dest) in input
+        .chunks_exact(channels)
+        .zip(output.chunks_exact_mut(rows.len()))
+    {
+        for (row, sample) in rows.iter().zip(dest) {
+            let sum = row.iter().fold(16384i64, |acc, &(i, weight)| {
+                acc + i64::from(i16::from_ne_bytes(source[i])) * i64::from(weight)
+            });
+            let value = sum >> 15;
+            let bounded = value.clamp(i64::from(i16::MIN), i64::from(i16::MAX));
+            clipped += u64::from(value != bounded);
+            *sample = (bounded as i16).to_ne_bytes();
+        }
+    }
+    Ok(clipped)
+}
+
 /// Compiled, L1-cache-resident, steady-state zero-allocation audio execution pipeline.
 pub struct CompiledAudioOps {
     src: AudioContract,
@@ -421,7 +566,7 @@ pub struct CompiledAudioOps {
     remaining_skip_start: u64,
     initial_skip_start: u32,
     trim_tail: Option<TrimTailState>,
-    pre_rematrix: Option<ChannelMatrix>,
+    pre_rematrix: InputMix,
     resampler: Option<PolyphaseResampler>,
     post_rematrix: Option<ChannelMatrix>,
     dither: DitherState,
@@ -548,7 +693,13 @@ impl CompiledAudioOps {
             remaining_skip_start: trim.skip_start as u64,
             initial_skip_start: trim.skip_start,
             trim_tail,
-            pre_rematrix,
+            pre_rematrix: InputMix::compile(
+                pre_rematrix,
+                &op_list.src,
+                &op_list.dst,
+                resampler.is_some(),
+                dither_mode,
+            ),
             resampler,
             post_rematrix,
             dither: DitherState::new(dither_mode, dst_ch),
@@ -890,31 +1041,41 @@ impl CompiledAudioOps {
 
             let src_ch = self.src.channel_layout.nb_channels as usize;
             let src_fmt = self.src.format;
-            let mut offset = 0usize;
-            while offset < count {
-                let chunk = (count - offset).min(AUDIO_SLAB_SAMPLES);
-                unpack_buffers_into_slab(
-                    planes,
-                    src_fmt,
-                    src_ch,
-                    start_sample + offset,
-                    chunk,
-                    &mut self.slabs,
-                )?;
-                let rematrix_ref = self.pre_rematrix.as_ref().or(self.post_rematrix.as_ref());
-                let out_in_b = apply_rematrix_on_slabs(rematrix_ref, &mut self.slabs, chunk);
-                let clipped = pack_slab_into_buffers(
-                    &self.slabs,
-                    out_in_b,
-                    dst_ch,
-                    chunk,
-                    dst_fmt,
-                    &mut self.dither,
-                    &mut dst_bufs,
-                    offset,
-                );
+            if src_fmt == SampleFormat::S16
+                && dst_fmt == SampleFormat::S16
+                && let InputMix::S16(rows) = &self.pre_rematrix
+            {
+                let dst = dst_bufs[0].try_data_mut().ok_or_else(|| {
+                    Error::internal("audio_chain", "pooled output is not writable")
+                })?;
+                let clipped = mix_packed_s16(rows, planes[0].data(), dst, src_ch, start_sample)?;
                 record_clipping(&mut self.health, self.last_pts, clipped);
-                offset += chunk;
+            } else {
+                let mut offset = 0usize;
+                while offset < count {
+                    let chunk = (count - offset).min(AUDIO_SLAB_SAMPLES);
+                    unpack_buffers_into_slab(
+                        planes,
+                        src_fmt,
+                        src_ch,
+                        start_sample + offset,
+                        chunk,
+                        &mut self.slabs,
+                    )?;
+                    let out_in_b = self.pre_rematrix.apply(&mut self.slabs, chunk);
+                    let clipped = pack_slab_into_buffers(
+                        &self.slabs,
+                        out_in_b,
+                        dst_ch,
+                        chunk,
+                        dst_fmt,
+                        &mut self.dither,
+                        &mut dst_bufs,
+                        offset,
+                    );
+                    record_clipping(&mut self.health, self.last_pts, clipped);
+                    offset += chunk;
+                }
             }
 
             let (out_pts, out_dur, out_tb) = self.clock.next_output_timing(count);
@@ -959,7 +1120,7 @@ impl CompiledAudioOps {
         pool: &Arc<BufferPool>,
         out: &mut Vec<AudioBlock>,
     ) -> Result<()> {
-        let out_in_b = apply_rematrix_on_slabs(self.pre_rematrix.as_ref(), &mut self.slabs, chunk);
+        let out_in_b = self.pre_rematrix.apply(&mut self.slabs, chunk);
 
         if self.resampler.is_some() {
             push_slab_to_resampler(

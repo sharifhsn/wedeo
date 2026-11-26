@@ -349,6 +349,47 @@ mod tests {
     }
 
     #[test]
+    fn s16_planar_remix_reframes_without_changing_q15_rounding() {
+        let src = AudioContract::new(SampleFormat::S16Planar, 48000, ChannelLayout::stereo());
+        let dst = AudioContract::new(SampleFormat::S16, 48000, ChannelLayout::mono())
+            .with_frame_size(Some(257));
+        let mut chain = CompiledAudioOps::compile(&AudioOpList::build(src, dst).unwrap()).unwrap();
+        let pool = BufferPool::new();
+        let left: Vec<i16> = (0..2039).map(|n| (n * 2753) as i16).collect();
+        let right: Vec<i16> = (0..2039).map(|n| (n * 337 + 1) as i16).collect();
+        let plane = |samples: &[i16]| {
+            Buffer::from_slice(
+                &samples
+                    .iter()
+                    .flat_map(|x| x.to_ne_bytes())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let block = AudioBlock::new(
+            vec![plane(&left), plane(&right)],
+            left.len() as u32,
+            SampleFormat::S16Planar,
+            48000,
+            ChannelLayout::stereo(),
+        );
+        let mut blocks = chain.process(block, &pool).unwrap();
+        chain.flush_into(&pool, &mut blocks).unwrap();
+        let actual = blocks.iter().flat_map(|block| {
+            block.planes[0]
+                .data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&v| i16::from_ne_bytes(v))
+        });
+        let expected = left
+            .iter()
+            .zip(&right)
+            .map(|(&l, &r)| ((i32::from(l) + i32::from(r) + 1) >> 1) as i16);
+        assert!(actual.eq(expected));
+    }
+
+    #[test]
     fn bessel_i0_matches_reference_values() {
         assert!((bessel_i0(0.0) - 1.0).abs() < 1e-15);
         assert!((bessel_i0(1.0) - 1.266_065_877_752_008_4).abs() < 1e-13);

@@ -333,7 +333,7 @@ fn unpack_contiguous_f64(src: &[u8], fmt: SampleFormat, dst: &mut [f64]) {
 fn encode_sample_f64(val: f64, fmt: SampleFormat, out: &mut [u8], clipped: &mut u64) {
     match fmt {
         SampleFormat::U8 | SampleFormat::U8Planar => {
-            let scaled = (val * 128.0).round() + 128.0;
+            let scaled = (val * 128.0).round_ties_even() + 128.0;
             let byte = if !scaled.is_finite() {
                 *clipped += 1;
                 0x80
@@ -349,7 +349,7 @@ fn encode_sample_f64(val: f64, fmt: SampleFormat, out: &mut [u8], clipped: &mut 
             out[0] = byte;
         }
         SampleFormat::S16 | SampleFormat::S16Planar => {
-            let scaled = (val * 32768.0).round();
+            let scaled = (val * 32768.0).round_ties_even();
             let sample = if !scaled.is_finite() {
                 *clipped += 1;
                 0
@@ -365,7 +365,7 @@ fn encode_sample_f64(val: f64, fmt: SampleFormat, out: &mut [u8], clipped: &mut 
             out[..2].copy_from_slice(&sample.to_ne_bytes());
         }
         SampleFormat::S32 | SampleFormat::S32Planar => {
-            let scaled = (val * 2_147_483_648.0).round();
+            let scaled = (val * 2_147_483_648.0).round_ties_even();
             let sample = if !scaled.is_finite() {
                 *clipped += 1;
                 0
@@ -381,7 +381,7 @@ fn encode_sample_f64(val: f64, fmt: SampleFormat, out: &mut [u8], clipped: &mut 
             out[..4].copy_from_slice(&sample.to_ne_bytes());
         }
         SampleFormat::S64 | SampleFormat::S64Planar => {
-            let scaled = (val * 9_223_372_036_854_775_808.0).round();
+            let scaled = (val * 9_223_372_036_854_775_808.0).round_ties_even();
             let sample = if !scaled.is_finite() {
                 *clipped += 1;
                 0
