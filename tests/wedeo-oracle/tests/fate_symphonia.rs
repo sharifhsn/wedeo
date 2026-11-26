@@ -292,6 +292,70 @@ fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
 }
 
 #[test]
+fn opus_eos_granule_and_preskip_survive_full_decode_and_seek() {
+    let scratch = tempfile::tempdir().unwrap();
+    let wav = generate_base_wav(scratch.path(), "source.wav", 48000, 2);
+    let opus = scratch.path().join("test.ogg");
+    let reg = default_registry();
+    for duration in ["0.003", "0.07", "1.2"] {
+        transcode_fixture(
+            &wav,
+            &opus,
+            &[
+                "-c:a",
+                "libopus",
+                "-application",
+                "lowdelay",
+                "-t",
+                duration,
+            ],
+        );
+        let actual = decode_wedeo_to_f32(&opus);
+        let expected = decode_ffmpeg_oracle_f32(&opus);
+        let (snr, peak) = compute_snr_f32(&expected, &actual);
+        assert!(
+            snr > 80.0 && peak < 1e-3,
+            "Opus {duration}: {snr} dB, peak {peak}"
+        );
+
+        let mut reader = wedeo::audio::AudioReader::open(&reg, &opus).unwrap();
+        let frames = actual.len() / 2;
+        for at in [frames / 2, 0] {
+            reader
+                .seek(SeekTarget {
+                    track: None,
+                    timestamp: Timestamp::new(at as i64),
+                    time_base: Rational::new(1, 48000),
+                    backward: true,
+                })
+                .unwrap();
+            let mut next = at;
+            while let Some(block) = reader.next_block().unwrap() {
+                assert_eq!(
+                    block.pts.get(),
+                    Some(next as i64),
+                    "timestamp after seek to {at}"
+                );
+                assert_eq!(block.duration, i64::from(block.nb_samples));
+                let end = next + block.nb_samples as usize;
+                if at <= 3840 {
+                    // The seek includes every packet from BOS. Compare all PCM bits.
+                    let got = block.planes[0]
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&b| f32::from_le_bytes(b));
+                    assert!(got.eq(actual[2 * next..2 * end].iter().copied()));
+                }
+                next = end;
+            }
+            assert_eq!(next, frames, "Opus {duration} seek changed EOS");
+        }
+    }
+}
+
+#[test]
 fn symphonia_mp3_decode_snr_vs_ffmpeg_oracle() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();

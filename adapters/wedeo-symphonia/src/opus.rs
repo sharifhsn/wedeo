@@ -184,6 +184,16 @@ impl Decoder for OpusDecoderWrapper {
             let (trim_start, trim_end) = extract_sample_trim(&pkt);
             if trim_start > 0 || trim_end > 0 {
                 trim_audio_block(&mut block, trim_start, trim_end);
+                if block.nb_samples == 0 {
+                    continue;
+                }
+                let sample_tb = Rational::new(1, self.sample_rate as i32);
+                let advance = wedeo_core::rescale_q(trim_start as i64, sample_tb, block.time_base);
+                if let Some(pts) = pkt.pts.get() {
+                    block.pts = wedeo_core::Timestamp::new(pts.saturating_add(advance));
+                }
+                block.duration =
+                    wedeo_core::rescale_q(i64::from(block.nb_samples), sample_tb, block.time_base);
             }
             propagate_non_trim_side_data(&pkt, &mut block);
 

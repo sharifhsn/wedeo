@@ -82,10 +82,14 @@ The source comparisons are in `FFmpeg/libavcodec/bsf/aac_adtstoasc.c`,
 
 ### Opus decoder quality
 
-Wedeo uses the Rust `opus1` decoder. On the six-second 48 kHz stereo Ogg
-fixture the native CLI emits 288,312 frames and FFmpeg emits 288,000.
-The extra 312 match the declared Opus pre-skip. Native speech and hybrid
-decode still need separate unshifted sample comparisons.
+Wedeo uses the Rust `opus1` decoder. For indexed Ogg Opus files the
+adapter applies OpusHead pre-skip and terminal granule padding independently.
+On the six-second stereo fixture Wedeo and FFmpeg emit 288,000 sample frames;
+the largest S16 difference is one unit. On the retained mono speech fixture
+the unshifted float samples match FFmpeg 7.1.5's libopus decoder exactly.
+The same samples measure 19.45 dB SNR against FFmpeg's native Opus decoder.
+FFmpeg's native SILK path uses libswresample. Native hybrid decoding on the
+mixed fixture measures 31.15 dB SNR.
 
 ### Vorbis floating-point precision
 

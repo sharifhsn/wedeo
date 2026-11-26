@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo, Track};
-use symphonia::core::io::MediaSourceStream;
+use symphonia::core::io::{MediaSourceStream, ReadBytes, SeekBuffered};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
@@ -200,11 +200,93 @@ fn track_to_descriptor(
     desc
 }
 
+/// OpusHead pre-skip and the EOS page granule bound the PCM interval.
+/// Symphonia 0.5 can report a short final page's padding as initial delay.
+/// Keep its packet splitter, raw block durations and granule index.
+#[derive(Debug, Clone)]
+struct OggOpusClock {
+    origin: u64,
+    end: u64,
+    pre_skip: u64,
+    next: u64,
+    keep_from: u64,
+    decode_from: u64,
+}
+
+impl OggOpusClock {
+    fn from_track(track: &Track) -> Option<Self> {
+        let params = &track.codec_params;
+        let head = params.extra_data.as_deref()?.strip_prefix(b"OpusHead")?;
+        let pre_skip = u64::from(u16::from_le_bytes(head.get(2..4)?.try_into().ok()?));
+        let origin = params.start_ts;
+        let end = origin.checked_add(params.n_frames?)?;
+        Some(Self {
+            origin,
+            end,
+            pre_skip,
+            next: origin,
+            keep_from: origin.checked_add(pre_skip)?,
+            decode_from: origin,
+        })
+    }
+
+    fn seek_granule(&self, target: u64) -> u64 {
+        // A page has at most 255 terminating laces and an Opus packet at
+        // most 5,760 samples. A file that could fit on one audio page can
+        // have its EOS padding subtracted from every reported packet PTS.
+        // Reconstruct its clock from BOS, skipping compressed preroll below.
+        if self.end - self.origin <= 255 * 5760 {
+            self.origin
+        } else {
+            target
+                .saturating_add(self.pre_skip)
+                .saturating_sub(3840)
+                .max(self.origin)
+        }
+    }
+
+    fn reset(&mut self, target: u64) {
+        self.next = self.origin;
+        self.keep_from = target.max(self.origin).saturating_add(self.pre_skip);
+        self.decode_from = self.keep_from.saturating_sub(3840).max(self.origin);
+        if target <= self.origin {
+            self.decode_from = self.origin;
+        }
+    }
+
+    fn apply(&mut self, sym: &symphonia::core::formats::Packet, pkt: &mut Packet) -> bool {
+        let start = if sym.ts() == u64::MAX {
+            self.next
+        } else {
+            sym.ts().max(self.next)
+        };
+        let count = sym.block_dur();
+        self.next = start.saturating_add(count);
+        if self.next <= self.decode_from {
+            return false;
+        }
+        let keep = self.end.saturating_sub(start).min(count);
+        let skip_start = self.keep_from.saturating_sub(start).min(keep) as u32;
+        let skip_end = (count - keep) as u32;
+        pkt.pts = Timestamp::new((start as i64).saturating_sub(self.pre_skip as i64));
+        pkt.dts = pkt.pts;
+        pkt.duration = keep as i64;
+        if skip_start != 0 || skip_end != 0 {
+            pkt.side_data.push(SideData::SampleTrim {
+                skip_start,
+                skip_end,
+            });
+        }
+        true
+    }
+}
+
 #[derive(Debug, Clone)]
 struct TrackState {
     wedeo_id: TrackId,
     sym_id: u32,
     time_base: Rational,
+    ogg_opus: Option<OggOpusClock>,
     initial_trim_start: u32,
     remaining_trim_start: u32,
 }
@@ -224,7 +306,9 @@ impl SymphoniaDemuxer {
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
         let is_seekable = source.is_seekable();
         let media_source = WedeoMediaSource::new(source);
-        let mss = MediaSourceStream::new(Box::new(media_source), Default::default());
+        let mut mss = MediaSourceStream::new(Box::new(media_source), Default::default());
+        let is_ogg = mss.read_quad_bytes().is_ok_and(|magic| magic == *b"OggS");
+        mss.seek_buffered(0);
 
         let fmt_opts = FormatOptions {
             enable_gapless: true,
@@ -253,16 +337,27 @@ impl SymphoniaDemuxer {
         let mut sym_to_track_idx = HashMap::with_capacity(sym_tracks.len());
 
         for (idx, sym_track) in sym_tracks.iter().enumerate() {
-            let desc = track_to_descriptor(sym_track, idx, aac_start, aac_end);
+            let mut desc = track_to_descriptor(sym_track, idx, aac_start, aac_end);
             let wedeo_id = desc.id;
             let time_base = desc.time_base;
             let sym_id = sym_track.id;
 
+            let ogg_opus = if is_ogg && desc.codec_id == CodecId::Opus {
+                OggOpusClock::from_track(sym_track)
+            } else {
+                None
+            };
+            if let Some(clock) = &ogg_opus
+                && let StreamParams::Audio(ap) = &mut desc.params
+            {
+                ap.initial_padding = clock.pre_skip as u32;
+            }
             sym_to_track_idx.insert(sym_id, idx);
             track_states.push(TrackState {
                 wedeo_id,
                 sym_id,
                 time_base,
+                ogg_opus,
                 initial_trim_start: aac_start,
                 remaining_trim_start: aac_start,
             });
@@ -337,6 +432,12 @@ impl Demuxer for SymphoniaDemuxer {
                     pkt.duration = sym_pkt.dur() as i64;
                     pkt.flags = PacketFlags::KEY;
 
+                    if let Some(clock) = &mut track_state.ogg_opus {
+                        if clock.apply(&sym_pkt, &mut pkt) {
+                            return Ok(RecvStatus::Ready(pkt));
+                        }
+                        continue;
+                    }
                     let mut trim_start = sym_pkt.trim_start();
                     let trim_end = sym_pkt.trim_end();
 
@@ -441,7 +542,10 @@ impl Demuxer for SymphoniaDemuxer {
 
         let ts = rescaled_ts.max(0) as u64;
         let seek_to = SeekTo::TimeStamp {
-            ts,
+            ts: track_state
+                .ogg_opus
+                .as_ref()
+                .map_or(ts, |clock| clock.seek_granule(ts)),
             track_id: sym_track_id,
         };
 
@@ -451,6 +555,10 @@ impl Demuxer for SymphoniaDemuxer {
 
         // Reset per-track state after seek.
         for st in &mut self.track_states {
+            if let Some(clock) = &mut st.ogg_opus {
+                let target = wedeo_core::rescale_q(rescaled_ts.max(0), track_tb, st.time_base);
+                clock.reset(target as u64);
+            }
             st.remaining_trim_start = if ts == 0 { st.initial_trim_start } else { 0 };
         }
 
