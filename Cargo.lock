@@ -2470,6 +2470,7 @@ name = "wedeo-format-wav"
 version = "0.3.1"
 dependencies = [
  "wedeo-core",
+ "wedeo-syntax",
 ]
 
 [[package]]
@@ -2526,6 +2527,7 @@ dependencies = [
  "opus1",
  "symphonia",
  "wedeo-core",
+ "wedeo-syntax",
 ]
 
 [[package]]

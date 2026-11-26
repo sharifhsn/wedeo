@@ -22,6 +22,7 @@ pub mod codec_map;
 pub mod decoder;
 pub mod demuxer;
 pub mod error;
+mod ima;
 pub(crate) mod io_bridge;
 pub mod metadata;
 mod ogg_end;

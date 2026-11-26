@@ -127,7 +127,8 @@ pub(crate) fn trim_audio_block(block: &mut AudioBlock, trim_start: usize, trim_e
 
 /// Symphonia decoder wrapper implementing `wedeo_core::Decoder`.
 pub struct SymphoniaDecoderWrapper {
-    inner: Box<dyn symphonia::core::codecs::Decoder>,
+    inner: Backend,
+    adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -137,6 +138,11 @@ pub struct SymphoniaDecoderWrapper {
     aac_media_start: Option<i64>,
     ctx: CodecContext,
     health: StreamHealth,
+}
+
+enum Backend {
+    Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
+    Ima(crate::ima::ImaWav),
 }
 
 impl SymphoniaDecoderWrapper {
@@ -173,7 +179,17 @@ impl SymphoniaDecoderWrapper {
             let mut config = audio.extradata.as_slice();
             // MOV carries version/flags before the ALAC magic cookie. Keep the
             // original bytes for stream copy and hand Symphonia its 24/48-byte cookie.
-            if track.codec_id == CodecId::Alac
+            if track.codec_id == CodecId::Alac && config.get(4..12) == Some(b"frmaalac") {
+                // The legacy CAF cookie embeds an frma atom and an alac FullBox.
+                if config.get(..4) != Some(&12u32.to_be_bytes())
+                    || config.get(12..16) != Some(&36u32.to_be_bytes())
+                    || config.get(16..24) != Some(b"alac\0\0\0\0")
+                    || config.len() < 48
+                {
+                    return Err(Error::invalid_data(COMPONENT, "invalid CAF ALAC cookie"));
+                }
+                config = &config[24..48];
+            } else if track.codec_id == CodecId::Alac
                 && matches!(config.len(), 28 | 52)
                 && config.starts_with(&[0; 4])
             {
@@ -192,7 +208,11 @@ impl SymphoniaDecoderWrapper {
             sp.with_bits_per_sample(bits);
         }
 
-        if audio.frame_size > 0 {
+        let adpcm = wedeo_syntax::adpcm::WavBlock::from_audio(track.codec_id, audio)?;
+        if let Some(block) = adpcm {
+            sp.with_frames_per_block(block.frames_per_block() as u64);
+            sp.with_max_frames_per_packet(block.frames_per_block() as u64);
+        } else if audio.frame_size > 0 {
             sp.with_max_frames_per_packet(audio.frame_size as u64);
         } else if is_pcm_or_adpcm(track.codec_id) {
             sp.with_max_frames_per_packet(1152);
@@ -200,9 +220,24 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = registry
-            .make(&sp, &opts)
-            .map_err(|e| from_symphonia(COMPONENT, e))?;
+        let inner = if let Some(block) = adpcm
+            && track.codec_id == CodecId::AdpcmImaWav
+        {
+            let channels = sp
+                .channels
+                .ok_or_else(|| Error::invalid_data(COMPONENT, "IMA WAV channel layout missing"))?;
+            Backend::Ima(crate::ima::ImaWav::new(
+                block,
+                bits,
+                symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
+            ))
+        } else {
+            Backend::Symphonia(
+                registry
+                    .make(&sp, &opts)
+                    .map_err(|e| from_symphonia(COMPONENT, e))?,
+            )
+        };
 
         let track_time_base = if track.time_base.is_valid() {
             track.time_base
@@ -214,6 +249,7 @@ impl SymphoniaDecoderWrapper {
 
         Ok(Self {
             inner,
+            adpcm,
             pending_packets: VecDeque::new(),
             drained: false,
             sample_rate: audio.sample_rate,
@@ -248,8 +284,47 @@ impl Decoder for SymphoniaDecoderWrapper {
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
             let raw_ts = pkt.pts.get().unwrap_or(0).max(0) as u64;
-            let raw_dur = pkt.duration.max(0) as u64;
-            let data = pkt.data.data().to_vec();
+            let mut raw_dur = pkt.duration.max(0) as u64;
+            let mut data = pkt.data.data().to_vec();
+            let mut pad_frames = 0;
+            if let Some(block) = self.adpcm {
+                let valid = block.packet_frames(data.len() as u64);
+                let tail = block.trailing_bytes(data.len());
+                if data.is_empty() || tail > 0 {
+                    if self.ctx.error_policy == ErrorPolicy::Strict {
+                        return Err(Error::corrupt(
+                            COMPONENT,
+                            "incomplete WAV ADPCM header or channel group",
+                        ));
+                    }
+                    self.health.record(HealthEvent {
+                        track: pkt.track_id,
+                        pts: pkt.pts,
+                        byte_offset: pkt.pos,
+                        kind: HealthIssue::TruncatedPacket,
+                        detail: "incomplete WAV ADPCM header or channel group",
+                    });
+                    data.truncate(data.len() - tail);
+                    if data.is_empty() {
+                        continue;
+                    }
+                }
+                let blocks = data.len().div_ceil(block.block_bytes());
+                raw_dur = (blocks * block.frames_per_block()) as u64;
+                // Symphonia expects complete fixed-size blocks. Only emit frames
+                // backed by the bytes supplied in the last partial block.
+                pad_frames = (raw_dur - valid) as usize;
+                data.resize(blocks * block.block_bytes(), 0);
+                if let Backend::Symphonia(inner) = &mut self.inner
+                    && inner.codec_params().max_frames_per_packet.unwrap_or(0) < raw_dur
+                {
+                    let mut params = inner.codec_params().clone();
+                    params.with_max_frames_per_packet(raw_dur);
+                    *inner = symphonia::default::get_codecs()
+                        .make(&params, &SymphoniaDecoderOptions::default())
+                        .map_err(|e| from_symphonia(COMPONENT, e))?;
+                }
+            }
             let sym_pkt = SymphoniaPacket::new_from_boxed_slice(
                 self.track_id.0,
                 raw_ts,
@@ -257,7 +332,11 @@ impl Decoder for SymphoniaDecoderWrapper {
                 data.into_boxed_slice(),
             );
 
-            let decoded = match self.inner.decode(&sym_pkt) {
+            let decoded = match &mut self.inner {
+                Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
+                Backend::Symphonia(decoder) => decoder.decode(&sym_pkt),
+            };
+            let decoded = match decoded {
                 Ok(buf) => buf,
                 Err(e) => {
                     if self.ctx.error_policy == ErrorPolicy::Strict {
@@ -304,6 +383,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             )?;
 
             let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
+            let trim_end = trim_end.saturating_add(pad_frames);
             // Decode AAC preroll to populate the overlap buffer before applying a
             // single normal-rate MOV edit. Packet copy retains coded media time.
             if let (Some(start), Some(pts)) = (self.aac_media_start, pkt.pts.get()) {
@@ -328,6 +408,13 @@ impl Decoder for SymphoniaDecoderWrapper {
                     effective_tb,
                 );
             }
+            if self.adpcm.is_some() {
+                block.duration = rescale_q(
+                    i64::from(block.nb_samples),
+                    Rational::new(1, effective_sr as i32),
+                    effective_tb,
+                );
+            }
             propagate_non_trim_side_data(&pkt, &mut block);
 
             return Ok(RecvStatus::Ready(MediaUnit::Audio(block)));
@@ -341,7 +428,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
-        self.inner.reset();
+        if let Backend::Symphonia(decoder) = &mut self.inner {
+            decoder.reset();
+        }
         self.pending_packets.clear();
         self.drained = false;
     }
@@ -402,7 +491,7 @@ static SYMPHONIA_DECODER_DESCRIPTORS: &[DecoderDescriptor] = &[
     audio_desc(
         CodecId::AdpcmImaWav,
         "adpcm_ima_wav_symphonia",
-        "ADPCM IMA WAV [symphonia]",
+        "ADPCM IMA WAV (2–5 bit, FFmpeg 9.1 arithmetic)",
     ),
     audio_desc(
         CodecId::AdpcmMs,

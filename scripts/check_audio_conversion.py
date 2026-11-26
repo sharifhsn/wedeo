@@ -79,6 +79,30 @@ def check_low_bit_rates(wedeo, oracle, directory, rng):
     print("20 low-bit-depth conversions matched native and scalar FFmpeg waveforms")
 
 
+def check_ima_widths(wedeo, oracle, directory, rng):
+    def chunk(tag, payload):
+        return tag + struct.pack("<I", len(payload)) + payload + bytes(len(payload) % 2)
+
+    for channels in (1, 2):
+        for bits, group_bytes, frames in [(2, 4, 16), (3, 12, 32), (4, 4, 8), (5, 20, 32)]:
+            block_bytes = channels * (4 + 7 * group_bytes)
+            frames_per_block = 1 + 7 * frames
+            # Complete headers and signed codes, with one code group in the last block.
+            blocks = []
+            for groups in (7, 7, 7, 7, 1):
+                header = b"".join(struct.pack("<hBB", rng.randrange(-32768, 32768), rng.randrange(89), 0)
+                                  for _ in range(channels))
+                blocks.append(header + rng.randbytes(channels * groups * group_bytes))
+            count = 4 * frames_per_block + 1 + frames
+            fmt = struct.pack("<HHIIHHHH", 17, channels, 32000, 32000 * block_bytes // frames_per_block,
+                              block_bytes, bits, 2, frames_per_block)
+            riff = b"WAVE" + chunk(b"fmt ", fmt) + chunk(b"fact", struct.pack("<I", count)) + chunk(b"data", b"".join(blocks))
+            source = directory / "ima.wav"
+            source.write_bytes(chunk(b"RIFF", riff))
+            assert compare(wedeo, oracle, source, directory / "decoded.wav", channels, "s32le") == count * channels
+    print("Eight IMA WAV code-width/channel combinations matched every decoded S32 value through the partial block")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", required=True)
@@ -119,6 +143,7 @@ def main():
         check_short_streams(args.wedeo, args.oracle, directory)
         check_fractional_rates(args.wedeo, args.oracle, directory, rng)
         check_low_bit_rates(args.wedeo, args.oracle, directory, rng)
+        check_ima_widths(args.wedeo, args.oracle, directory, rng)
         print(f"36 PCM format conversions, 36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
 
 

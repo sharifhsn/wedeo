@@ -46,6 +46,7 @@ jobs:
       - name: Audio decode and stream-copy conformance
         run: |
           cargo test --locked -p wedeo-oracle --test fate_symphonia
+          cargo test --locked -p wedeo-oracle --test fate_pcm_wav wav_packet_framecrc_bitexact_vs_ffmpeg_oracle
           cargo build --locked -p wedeo-cli
           python3 scripts/check_multitrack_remux.py --wedeo target/debug/wedeo
           python3 scripts/check_audio_conversion.py --wedeo target/debug/wedeo

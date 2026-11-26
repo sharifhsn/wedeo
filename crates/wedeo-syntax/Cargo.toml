@@ -16,6 +16,7 @@ h264 = []
 vp9 = []
 av1 = []
 aac = []
+adpcm = []
 hevc = []
 
 [dependencies]

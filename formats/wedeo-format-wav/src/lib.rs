@@ -14,8 +14,8 @@ use wedeo_core::{
 
 const COMPONENT: &str = "wav";
 
-/// Default maximum packet payload size matching FFmpeg `wavdec.c` (`4096`).
-const MAX_SIZE: usize = 4096;
+/// Fallback for unknown bitrate or absent block alignment (libavformat/pcm.c).
+const FALLBACK_PACKET_BYTES: usize = 4096;
 
 /// WAVE format codes.
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -114,8 +114,8 @@ fn wav_format_to_codec(
         },
         WAVE_FORMAT_ALAW => Some((CodecId::PcmAlaw, SampleFormat::S16)),
         WAVE_FORMAT_MULAW => Some((CodecId::PcmMulaw, SampleFormat::S16)),
-        WAVE_FORMAT_ADPCM_MS => Some((CodecId::AdpcmMs, SampleFormat::S16)),
-        WAVE_FORMAT_ADPCM_IMA_WAV => Some((CodecId::AdpcmImaWav, SampleFormat::S16)),
+        WAVE_FORMAT_ADPCM_MS => Some((CodecId::AdpcmMs, SampleFormat::S32)),
+        WAVE_FORMAT_ADPCM_IMA_WAV => Some((CodecId::AdpcmImaWav, SampleFormat::S32)),
         WAVE_FORMAT_MP2 => Some((CodecId::Mp2, SampleFormat::S16)),
         WAVE_FORMAT_MP3 => Some((CodecId::Mp3, SampleFormat::S16)),
         _ => None,
@@ -454,6 +454,7 @@ pub struct WavDemuxer {
     data_size: u64,
     data_end: u64,
     block_align: usize,
+    adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     max_size: usize,
     current_sample: u64,
     eof: bool,
@@ -661,23 +662,36 @@ impl WavDemuxer {
             .ok_or_else(|| Error::internal(COMPONENT, "wav track missing audio stream params"))?;
         let block_align = audio.block_align as usize;
         let nb_channels = u64::from(audio.channel_layout.nb_channels);
+        let adpcm = wedeo_syntax::adpcm::WavBlock::from_audio(track.codec_id, audio)?;
 
         if sample_count == 0 && data_size != u64::MAX && block_align > 0 && nb_channels > 0 {
-            sample_count = data_size / block_align as u64;
+            sample_count = adpcm.map_or(data_size / block_align as u64, |block| {
+                block.packet_frames(data_size)
+            });
         }
         if sample_count > 0 {
             track.duration = sample_count as i64;
             header.duration = Some(rescale_q(sample_count as i64, track.time_base, TIME_BASE_Q));
         }
 
-        let max_size = if block_align > 1 {
-            if MAX_SIZE < block_align {
-                block_align
-            } else {
-                (MAX_SIZE / block_align) * block_align
-            }
+        let bits = match track.codec_id {
+            CodecId::AdpcmImaWav | CodecId::AdpcmMs => 4,
+            CodecId::Mp2 | CodecId::Mp3 => 0,
+            _ => audio.bits_per_coded_sample,
+        };
+        let bitrate = if bits > 0 {
+            u64::from(audio.sample_rate) * nb_channels * u64::from(bits)
         } else {
-            MAX_SIZE
+            audio.bit_rate.max(0) as u64
+        };
+        let max_size = if block_align == 0 {
+            FALLBACK_PACKET_BYTES
+        } else if bitrate > 0 {
+            let blocks = (bitrate / 8 / 10 / block_align as u64)
+                .clamp(1, (i32::MAX as u64) / block_align as u64);
+            (1usize << blocks.ilog2()) * block_align
+        } else {
+            (FALLBACK_PACKET_BYTES / block_align).max(1) * block_align
         };
 
         header.tracks.push(track);
@@ -692,6 +706,7 @@ impl WavDemuxer {
             data_size,
             data_end,
             block_align,
+            adpcm,
             max_size,
             current_sample: 0,
             eof: false,
@@ -752,20 +767,14 @@ impl Demuxer for WavDemuxer {
 
         let to_read = (self.max_size as u64).min(left) as usize;
         let pkt_pos = self.src.tell();
-        let mut raw = vec![0u8; to_read];
-        let mut filled = 0usize;
-        let mut truncated = false;
-
-        while filled < to_read {
-            match self.src.read(&mut raw[filled..]) {
-                Ok(0) => {
-                    truncated = self.data_size != u64::MAX;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(e) => return Err(Error::io(COMPONENT, &e)),
-            }
-        }
+        let mut raw = Vec::with_capacity(to_read.min(FALLBACK_PACKET_BYTES));
+        let filled = self
+            .src
+            .by_ref()
+            .take(to_read as u64)
+            .read_to_end(&mut raw)
+            .map_err(|e| Error::io(COMPONENT, &e))?;
+        let truncated = filled < to_read && self.data_size != u64::MAX;
 
         if filled == 0 {
             if truncated {
@@ -787,15 +796,25 @@ impl Demuxer for WavDemuxer {
             return Ok(RecvStatus::Eof);
         }
 
-        raw.truncate(filled);
-        let samples = filled.checked_div(self.block_align).unwrap_or(0) as u64;
+        let samples = self.adpcm.map_or_else(
+            || filled.checked_div(self.block_align).unwrap_or(0) as u64,
+            |b| b.packet_frames(filled as u64),
+        );
 
         let track = &self.header.tracks[0];
         let mut pkt = Packet::new(Buffer::from_slice(&raw), track.id, track.time_base);
-        pkt.pts = Timestamp::new(self.current_sample as i64);
-        pkt.dts = pkt.pts;
-        pkt.duration = samples as i64;
+        // FFmpeg estimates compressed packet duration from whole blocks.
+        // A partial block still has decodable samples, accounted in the
+        // sample cursor below and by the decoder when emitting PCM.
+        pkt.duration = self.adpcm.map_or(samples, |b| {
+            (filled / b.block_bytes()) as u64 * b.frames_per_block() as u64
+        }) as i64;
+        if self.adpcm.is_none() || pkt.duration > 0 {
+            pkt.pts = Timestamp::new(self.current_sample as i64);
+            pkt.dts = pkt.pts;
+        }
         pkt.pos = Some(pkt_pos);
+        pkt.flags |= PacketFlags::KEY;
         if truncated {
             pkt.flags |= PacketFlags::CORRUPT;
             self.health.record(HealthEvent {
@@ -829,16 +848,29 @@ impl Demuxer for WavDemuxer {
         };
         let target_samples = target_samples.max(0) as u64;
         let align = self.block_align.max(1) as u64;
-        let mut byte_off = target_samples.saturating_mul(align);
+        let frames = self.adpcm.map_or(1, |b| b.frames_per_block() as u64);
+        let target_block = if target.backward {
+            target_samples / frames
+        } else {
+            target_samples.div_ceil(frames)
+        };
+        let mut byte_off = target_block.saturating_mul(align);
         if self.data_size != u64::MAX {
-            byte_off = byte_off.min(self.data_size);
+            if let Some(block) = self.adpcm
+                && target_samples >= block.packet_frames(self.data_size)
+            {
+                byte_off = self.data_size;
+            } else {
+                byte_off = byte_off.min(self.data_size);
+            }
         }
-        byte_off = (byte_off / align) * align;
 
         self.src
             .seek_abs(self.data_ofs.saturating_add(byte_off))
             .map_err(|e| Error::io(COMPONENT, &e))?;
-        self.current_sample = byte_off / align;
+        self.current_sample = self
+            .adpcm
+            .map_or_else(|| byte_off / align, |b| b.packet_frames(byte_off));
         self.eof = false;
         Ok(())
     }
@@ -956,6 +988,9 @@ fn parse_fmt_chunk(src: &mut BufByteSource, mut size: u64, rifx: bool) -> Result
     audio.bits_per_coded_sample = u32::from(bits_per_coded_sample);
     audio.bit_rate = i64::from(byte_rate) * 8;
     audio.extradata = extradata;
+    if let Some(block) = wedeo_syntax::adpcm::WavBlock::from_audio(codec_id, &audio)? {
+        audio.frame_size = block.frames_per_block() as u32;
+    }
 
     let mut track = TrackDescriptor::new(
         TrackId(0),
@@ -1133,7 +1168,7 @@ mod tests {
         pkt.duration = 1;
         muxer.write_packet(&pkt).unwrap();
 
-        // Write 4098 more bytes (1366 samples) so total > 4096 to exercise MAX_SIZE chunking
+        // Write 4098 more bytes (1366 samples) to exercise odd-sized data padding
         let big = vec![0x7Fu8; 4098];
         let pkt2 = Packet::from_slice(&big);
         muxer.write_packet(&pkt2).unwrap();
@@ -1166,8 +1201,8 @@ mod tests {
             ));
             muxer.write_header(&header).unwrap();
 
-            // 500 samples * 6 channels * 2 bytes = 6000 bytes (> 4096)
-            let samples: Vec<u8> = (0..6000u32).map(|i| (i & 0xFF) as u8).collect();
+            // Two complete 4096-frame packets and one final frame.
+            let samples: Vec<u8> = (0..(8193 * 12u32)).map(|i| (i & 0xFF) as u8).collect();
             muxer.write_packet(&Packet::from_slice(&samples)).unwrap();
             muxer.finalize().unwrap();
         }
@@ -1184,7 +1219,7 @@ mod tests {
         assert_eq!(hdr.tracks.len(), 1);
         let t = &hdr.tracks[0];
         assert_eq!(t.codec_id, CodecId::PcmS16le);
-        assert_eq!(t.duration, 500);
+        assert_eq!(t.duration, 8193);
         let a = t.params.audio().unwrap();
         assert_eq!(a.sample_rate, 44_100);
         assert_eq!(a.channel_layout, ChannelLayout::surround_5_1());
@@ -1193,7 +1228,14 @@ mod tests {
         loop {
             match demuxer.read_packet().unwrap() {
                 RecvStatus::Ready(p) => {
-                    assert!(p.len() <= MAX_SIZE);
+                    assert_eq!(
+                        p.len(),
+                        if reassembled.len() < 8192 * 12 {
+                            4096 * 12
+                        } else {
+                            12
+                        }
+                    );
                     assert_eq!(p.len() % 12, 0); // block_align = 6 * 2 = 12
                     reassembled.extend_from_slice(p.data.data());
                 }
@@ -1201,7 +1243,7 @@ mod tests {
                 RecvStatus::NeedMore => unreachable!(),
             }
         }
-        assert_eq!(reassembled.len(), 6000);
+        assert_eq!(reassembled.len(), 8193 * 12);
         for (i, &b) in reassembled.iter().enumerate() {
             assert_eq!(b, (i & 0xFF) as u8);
         }

@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "adpcm")]
+pub mod adpcm;
 pub mod raw;
 
 #[cfg(any(feature = "h264", feature = "hevc"))]

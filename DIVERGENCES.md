@@ -31,15 +31,21 @@ return `ChannelLayout::mono()` (FC), matching FFmpeg.
 
 ## Packet Boundaries
 
-### PCM packet sizing
+### WAV packet boundaries and compressed blocks
 
-**FFmpeg**: Uses `ff_pcm_default_packet_size` which computes
-`bitrate / 8 / 10 / block_align`, rounded down to a power of 2, then
-multiplied by `block_align`.
+For PCM, G.711, MS ADPCM and IMA WAV, Wedeo uses FFmpeg's nominal bitrate
+and aligned, power-of-two block count per packet. The packet oracle compares
+actual framecrc records, including PTS, DTS, duration, size, flags and CRC.
+Packet duration covers whole ADPCM blocks. A packet containing only a short
+final block has unknown timestamps and a zero duration field. The decoder
+counts the actual recoverable samples through EOS.
 
-**Wedeo**: Symphonia uses its own packet sizing logic. Packet boundaries
-differ from FFmpeg, so framecrc output is not line-for-line identical.
-However, the total decoded audio data is byte-identical.
+The native WAV reader and Symphonia adapter share block geometry. MS ADPCM
+uses Symphonia's decoder. IMA WAV uses FFmpeg 9.1's term-by-term predictor
+rounding, which differs from FFmpeg 7.1.5 and Symphonia 0.5. Mono and stereo
+2-, 3-, 4- and 5-bit IMA blocks are covered by full-width PCM comparisons.
+ALAC decoding also accepts the legacy CAF `frma`/`alac` cookie as well as
+the compact config.
 
 ### PCM sample widths, mixing and resampling
 

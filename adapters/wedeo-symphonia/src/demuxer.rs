@@ -128,7 +128,7 @@ fn guess_sample_format(codec_id: CodecId, bits_per_sample: u32) -> SampleFormat 
         | CodecId::Aac
         | CodecId::Vorbis
         | CodecId::Opus => SampleFormat::F32,
-        CodecId::AdpcmImaWav | CodecId::AdpcmMs => SampleFormat::S16,
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => SampleFormat::S32,
         _ => SampleFormat::S32,
     }
 }
@@ -165,7 +165,13 @@ fn track_to_descriptor(
     let format = guess_sample_format(codec_id, if raw_bits > 0 { raw_bits } else { coded_bits });
     let mut audio_params = AudioStreamParams::new(sample_rate, format, channel_layout);
     audio_params.bits_per_coded_sample = coded_bits;
-    if let Some(max_frames) = track.codec_params.max_frames_per_packet {
+    if matches!(codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav) {
+        audio_params.frame_size = track
+            .codec_params
+            .frames_per_block
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(0);
+    } else if let Some(max_frames) = track.codec_params.max_frames_per_packet {
         audio_params.frame_size = max_frames as u32;
     }
     audio_params.initial_padding = track.codec_params.delay.unwrap_or(aac_delay);

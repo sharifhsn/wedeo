@@ -225,7 +225,9 @@ fn symphonia_flac_and_alac_decode_bitexact_vs_ffmpeg_oracle() {
 
     let alac = dir.join("test.m4a");
     transcode_fixture(&wav, &alac, &["-c:a", "alac"]);
-    for path in [&flac16, &alac] {
+    let caf = dir.join("legacy-cookie.caf");
+    transcode_fixture(&wav, &caf, &["-c:a", "alac"]);
+    for path in [&flac16, &alac, &caf] {
         let (fmt, sr, ch, samples) = decode_wedeo_samples_raw(path);
         assert_eq!((fmt, sr, ch), (SampleFormat::S32, 44100, 2));
         let reference = decode_ffmpeg_oracle_raw(path, "s32le", "pcm_s32le");
@@ -252,6 +254,50 @@ fn symphonia_flac_and_alac_decode_bitexact_vs_ffmpeg_oracle() {
         wd24, ff24,
         "FLAC 24-bit decode not bit-exact vs FFmpeg n9.1"
     );
+}
+
+#[test]
+fn wav_adpcm_decodes_and_seeks_on_compressed_block_boundaries() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    for channels in [1, 2] {
+        let wav = generate_base_wav(dir, "source.wav", 32000, channels);
+        for codec in ["adpcm_ima_wav", "adpcm_ms"] {
+            let path = dir.join("compressed.wav");
+            transcode_fixture(&wav, &path, &["-c:a", codec, "-block_size", "256"]);
+            let (format, rate, count, audio) = decode_wedeo_samples_raw(&path);
+            let reference = decode_ffmpeg_oracle_raw(&path, "s32le", "pcm_s32le");
+            assert_eq!((format, rate, count), (SampleFormat::S32, 32000, channels));
+            assert!(
+                !reference.is_empty() && audio == reference,
+                "{codec}, {channels} channels"
+            );
+
+            let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &path).unwrap();
+            let frames = reader.params().frame_size;
+            for (backward, first) in [(true, frames), (false, 2 * frames)] {
+                reader
+                    .seek(SeekTarget {
+                        track: None,
+                        timestamp: Timestamp::new(i64::from(frames + 1)),
+                        time_base: Rational::new(1, 32000),
+                        backward,
+                    })
+                    .unwrap();
+                let mut offset = first as usize * channels as usize * 4;
+                while let Some(block) = reader.next_block().unwrap() {
+                    assert_eq!(
+                        block.pts.get(),
+                        Some((offset / (channels as usize * 4)) as i64)
+                    );
+                    let bytes = block.planes[0].data();
+                    assert!(reference[offset..].starts_with(bytes));
+                    offset += bytes.len();
+                }
+                assert_eq!(offset, reference.len());
+            }
+        }
+    }
 }
 
 #[test]
