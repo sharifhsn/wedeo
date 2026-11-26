@@ -291,6 +291,18 @@ fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
     }
 }
 
+struct PipeFile(std::fs::File);
+
+impl std::io::Read for PipeFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        // Split page headers and payloads across short reads.
+        let n = buf.len().min(13);
+        std::io::Read::read(&mut self.0, &mut buf[..n])
+    }
+}
+
+impl wedeo::ByteSource for PipeFile {}
+
 #[test]
 fn opus_eos_granule_and_preskip_survive_full_decode_and_seek() {
     let scratch = tempfile::tempdir().unwrap();
@@ -318,6 +330,29 @@ fn opus_eos_granule_and_preskip_survive_full_decode_and_seek() {
             "Opus {duration}: {snr} dB, peak {peak}"
         );
 
+        let mut pipe = wedeo::audio::AudioReader::from_source(
+            &reg,
+            Box::new(PipeFile(std::fs::File::open(&opus).unwrap())),
+            wedeo::ErrorPolicy::Strict,
+        )
+        .unwrap();
+        let mut offset = 0;
+        while let Some(block) = pipe.next_block().unwrap() {
+            assert_eq!(block.pts.get(), Some((offset / 2) as i64));
+            let end = offset + 2 * block.nb_samples as usize;
+            let got = block.planes[0]
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| f32::from_le_bytes(b));
+            assert!(
+                got.eq(actual[offset..end].iter().copied()),
+                "pipe PCM at {offset}"
+            );
+            offset = end;
+        }
+        assert_eq!(offset, actual.len(), "pipe EOS at {duration}");
         let mut reader = wedeo::audio::AudioReader::open(&reg, &opus).unwrap();
         let frames = actual.len() / 2;
         assert!(

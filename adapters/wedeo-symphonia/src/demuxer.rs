@@ -18,6 +18,7 @@ use crate::channel_layout::channels_to_layout;
 use crate::codec_map::{default_bits_for_codec, symphonia_to_wedeo};
 use crate::error::from_symphonia;
 use crate::io_bridge::WedeoMediaSource;
+use crate::ogg_end::{EndSlot, SharedEnds};
 
 const COMPONENT: &str = "symphonia/demuxer";
 const MAX_CONSECUTIVE_DEMUX_ERRORS: u32 = 64;
@@ -206,7 +207,8 @@ fn track_to_descriptor(
 #[derive(Debug, Clone)]
 struct OggOpusClock {
     origin: u64,
-    end: u64,
+    end: Option<u64>,
+    forward_end: Option<EndSlot>,
     pre_skip: u64,
     next: u64,
     keep_from: u64,
@@ -214,15 +216,21 @@ struct OggOpusClock {
 }
 
 impl OggOpusClock {
-    fn from_track(track: &Track) -> Option<Self> {
+    fn from_track(track: &Track, forward_ends: Option<&SharedEnds>) -> Option<Self> {
         let params = &track.codec_params;
         let head = params.extra_data.as_deref()?.strip_prefix(b"OpusHead")?;
         let pre_skip = u64::from(u16::from_le_bytes(head.get(2..4)?.try_into().ok()?));
         let origin = params.start_ts;
-        let end = origin.checked_add(params.n_frames?)?;
+        let end = params.n_frames.and_then(|count| origin.checked_add(count));
         Some(Self {
             origin,
             end,
+            forward_end: forward_ends.and_then(|ends| {
+                ends.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&track.id)
+                    .cloned()
+            }),
             pre_skip,
             next: origin,
             keep_from: origin.checked_add(pre_skip)?,
@@ -235,7 +243,10 @@ impl OggOpusClock {
         // most 5,760 samples. A file that could fit on one audio page can
         // have its EOS padding subtracted from every reported packet PTS.
         // Reconstruct its clock from BOS, skipping compressed preroll below.
-        if self.end - self.origin <= 255 * 5760 {
+        if self
+            .end
+            .is_some_and(|end| end.saturating_sub(self.origin) <= 255 * 5760)
+        {
             self.origin
         } else {
             target
@@ -265,7 +276,13 @@ impl OggOpusClock {
         if self.next <= self.decode_from {
             return false;
         }
-        let keep = self.end.saturating_sub(start).min(count);
+        let keep = self
+            .end
+            .or_else(|| self.forward_end.as_ref()?.get().copied())
+            .map_or_else(
+                || count.saturating_sub(u64::from(sym.trim_end())),
+                |end| end.saturating_sub(start).min(count),
+            );
         let skip_start = self.keep_from.saturating_sub(start).min(keep) as u32;
         let skip_end = (count - keep) as u32;
         pkt.pts = Timestamp::new((start as i64).saturating_sub(self.pre_skip as i64));
@@ -305,7 +322,8 @@ pub struct SymphoniaDemuxer {
 impl SymphoniaDemuxer {
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
         let is_seekable = source.is_seekable();
-        let media_source = WedeoMediaSource::new(source);
+        let forward_ends = (!is_seekable).then(SharedEnds::default);
+        let media_source = WedeoMediaSource::new(source, forward_ends.clone());
         let mut mss = MediaSourceStream::new(Box::new(media_source), Default::default());
         let is_ogg = mss.read_quad_bytes().is_ok_and(|magic| magic == *b"OggS");
         mss.seek_buffered(0);
@@ -343,7 +361,7 @@ impl SymphoniaDemuxer {
             let sym_id = sym_track.id;
 
             let ogg_opus = if is_ogg && desc.codec_id == CodecId::Opus {
-                OggOpusClock::from_track(sym_track)
+                OggOpusClock::from_track(sym_track, forward_ends.as_ref())
             } else {
                 None
             };
@@ -543,7 +561,9 @@ impl Demuxer for SymphoniaDemuxer {
         let ts = rescaled_ts.max(0) as u64;
         if let Some(clock) = &track_state.ogg_opus
             && (ts < clock.origin
-                || ts > clock.end.saturating_sub(clock.pre_skip).max(clock.origin))
+                || clock
+                    .end
+                    .is_some_and(|end| ts > end.saturating_sub(clock.pre_skip).max(clock.origin)))
         {
             return Err(Error::invalid_argument(
                 COMPONENT,

@@ -1,6 +1,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::Mutex;
 
+use crate::ogg_end::{PageObserver, SharedEnds};
 use symphonia::core::io::MediaSource;
 use wedeo_core::ByteSource;
 
@@ -10,16 +11,18 @@ use wedeo_core::ByteSource;
 /// `Read` and `Seek` use `Mutex::get_mut` for zero-lock-overhead exclusive access.
 pub(crate) struct WedeoMediaSource {
     inner: Mutex<Box<dyn ByteSource>>,
+    observer: Option<PageObserver>,
     cached_size: Option<u64>,
     seekable: bool,
 }
 
 impl WedeoMediaSource {
-    pub(crate) fn new(inner: Box<dyn ByteSource>) -> Self {
+    pub(crate) fn new(inner: Box<dyn ByteSource>, ends: Option<SharedEnds>) -> Self {
         let cached_size = inner.size_hint();
         let seekable = inner.is_seekable();
         Self {
             inner: Mutex::new(inner),
+            observer: ends.map(PageObserver::new),
             cached_size,
             seekable,
         }
@@ -32,7 +35,13 @@ impl Read for WedeoMediaSource {
             .inner
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        inner.read(buf)
+        let n = inner.read(buf)?;
+        if let Some(observer) = &mut self.observer
+            && !observer.observe(&buf[..n])
+        {
+            self.observer = None;
+        }
+        Ok(n)
     }
 }
 

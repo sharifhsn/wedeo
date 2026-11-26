@@ -24,6 +24,7 @@ pub mod demuxer;
 pub mod error;
 pub(crate) mod io_bridge;
 pub mod metadata;
+mod ogg_end;
 pub mod opus;
 pub mod sample_format;
 
