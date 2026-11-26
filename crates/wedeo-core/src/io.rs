@@ -87,18 +87,20 @@ impl ByteSource for FileSource {
 /// File-backed seekable `ByteSink`.
 pub struct FileSink {
     file: File,
+    seekable: bool,
 }
 
 impl FileSink {
     pub fn create(path: impl AsRef<Path>) -> Result<Self> {
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(true)
             .open(path)
             .map_err(|e| Error::io("io/file_sink", &e))?;
-        Ok(Self { file })
+        let seekable = file.metadata().is_ok_and(|m| m.is_file()) || file.stream_position().is_ok();
+        Ok(Self { file, seekable })
     }
 }
 
@@ -112,9 +114,11 @@ impl Write for FileSink {
     }
 }
 
+impl ByteSink for std::io::BufWriter<std::io::Stdout> {}
+
 impl ByteSink for FileSink {
     fn is_seekable(&self) -> bool {
-        true
+        self.seekable
     }
 
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {

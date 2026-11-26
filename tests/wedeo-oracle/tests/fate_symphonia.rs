@@ -257,6 +257,53 @@ fn symphonia_flac_and_alac_decode_bitexact_vs_ffmpeg_oracle() {
 }
 
 #[test]
+fn au_reader_seeks_to_sample_ticks_and_checks_truncated_input() {
+    let reg = default_registry();
+    let make_au = |size: u32| {
+        let mut bytes = b".snd".to_vec();
+        for v in [24u32, size, 3, 48000, 1] {
+            bytes.extend(v.to_be_bytes());
+        }
+        for i in 0..100i16 {
+            bytes.extend(i.to_be_bytes());
+        }
+        bytes
+    };
+    for size in [200, u32::MAX] {
+        let src = wedeo::MemorySource::new(make_au(size));
+        let mut reader =
+            wedeo::audio::AudioReader::from_source(&reg, Box::new(src), wedeo::ErrorPolicy::Strict)
+                .unwrap();
+        assert_eq!(reader.header().format_name, "au");
+        for (backward, first) in [(true, 2), (false, 3)] {
+            reader
+                .seek(SeekTarget {
+                    track: None,
+                    timestamp: Timestamp::new(5),
+                    time_base: Rational::new(1, 96000),
+                    backward,
+                })
+                .unwrap();
+            let block = reader.next_block().unwrap().unwrap();
+            assert_eq!(block.pts.get(), Some(i64::from(first)));
+            assert_eq!(block.nb_samples, 100 - first as u32);
+            assert_eq!(
+                i16::from_ne_bytes(block.planes[0].data()[..2].try_into().unwrap()),
+                first
+            );
+            assert!(reader.next_block().unwrap().is_none());
+        }
+    }
+    let mut reader = wedeo::audio::AudioReader::from_source(
+        &reg,
+        Box::new(wedeo::MemorySource::new(make_au(202))),
+        wedeo::ErrorPolicy::Strict,
+    )
+    .unwrap();
+    assert!(reader.next_block().is_err());
+}
+
+#[test]
 fn wav_adpcm_decodes_and_seeks_on_compressed_block_boundaries() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();

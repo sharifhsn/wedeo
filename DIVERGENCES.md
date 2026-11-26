@@ -31,6 +31,14 @@ return `ChannelLayout::mono()` (FC), matching FFmpeg.
 
 ## Packet Boundaries
 
+### Sun AU
+
+Wedeo reads, writes and stream-copies AU signed PCM (8/16/24/32 bits),
+IEEE float (32/64 bits), and G.711 A-law and mu-law. Indexed files and
+unknown-size pipes use the same packet clock. The AU regression compares
+whole files, annotations, packet clocks, seeking, and decoded samples.
+G.722 and G.726 AU tags still require a codec implementation.
+
 ### WAV packet boundaries and compressed blocks
 
 For PCM, G.711, MS ADPCM and IMA WAV, Wedeo uses FFmpeg's nominal bitrate

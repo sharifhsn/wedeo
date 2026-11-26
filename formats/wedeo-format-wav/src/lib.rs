@@ -12,10 +12,30 @@ use wedeo_core::{
     TIME_BASE_Q, Timestamp, TrackDescriptor, TrackId, rescale_q,
 };
 
+pub mod au;
+
 const COMPONENT: &str = "wav";
 
 /// Fallback for unknown bitrate or absent block alignment (libavformat/pcm.c).
 const FALLBACK_PACKET_BYTES: usize = 4096;
+
+fn pcm_packet_size(bitrate: u64, block_align: usize) -> usize {
+    if block_align == 0 {
+        FALLBACK_PACKET_BYTES
+    } else if bitrate > 0 {
+        let blocks = (bitrate / 8 / 10 / block_align as u64)
+            .clamp(1, (i32::MAX as u64) / block_align as u64);
+        (1usize << blocks.ilog2()) * block_align
+    } else {
+        (FALLBACK_PACKET_BYTES / block_align).max(1) * block_align
+    }
+}
+
+fn read_payload(src: &mut BufByteSource, limit: usize) -> io::Result<Vec<u8>> {
+    let mut data = Vec::with_capacity(limit.min(FALLBACK_PACKET_BYTES));
+    src.by_ref().take(limit as u64).read_to_end(&mut data)?;
+    Ok(data)
+}
 
 /// WAVE format codes.
 const WAVE_FORMAT_PCM: u16 = 0x0001;
@@ -736,15 +756,7 @@ impl WavDemuxer {
         } else {
             audio.bit_rate.max(0) as u64
         };
-        let max_size = if block_align == 0 {
-            FALLBACK_PACKET_BYTES
-        } else if bitrate > 0 {
-            let blocks = (bitrate / 8 / 10 / block_align as u64)
-                .clamp(1, (i32::MAX as u64) / block_align as u64);
-            (1usize << blocks.ilog2()) * block_align
-        } else {
-            (FALLBACK_PACKET_BYTES / block_align).max(1) * block_align
-        };
+        let max_size = pcm_packet_size(bitrate, block_align);
 
         header.tracks.push(track);
 
@@ -819,13 +831,8 @@ impl Demuxer for WavDemuxer {
 
         let to_read = (self.max_size as u64).min(left) as usize;
         let pkt_pos = self.src.tell();
-        let mut raw = Vec::with_capacity(to_read.min(FALLBACK_PACKET_BYTES));
-        let filled = self
-            .src
-            .by_ref()
-            .take(to_read as u64)
-            .read_to_end(&mut raw)
-            .map_err(|e| Error::io(COMPONENT, &e))?;
+        let raw = read_payload(&mut self.src, to_read).map_err(|e| Error::io(COMPONENT, &e))?;
+        let filled = raw.len();
         let truncated = filled < to_read && self.data_size != u64::MAX;
 
         if filled == 0 {

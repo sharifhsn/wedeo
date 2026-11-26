@@ -34,6 +34,12 @@ target/debug/wedeo ffmpeg -i pipe:0 -c:a pcm_s16le decoded.wav < voice.ogg
 target/debug/wedeo transcode -i - --no-video --audio pcm_s16le -o decoded.wav < voice.ogg
 ```
 
+To send AU audio through stdout from the source build:
+
+```sh
+target/debug/wedeo ffmpeg -i voice.wav -c:a pcm_mulaw -f au pipe:1 > voice.au
+```
+
 Use `uvx wedeo --help` to explore the native commands or `uvx wedeo studio` to open the browser studio. The FFmpeg interface supports a subset of FFmpeg options. The prebuilt wheel runs on x86-64 Linux with glibc 2.39 or later. Source installs require Rust and NASM.
 
 ### What happens to the second audio track?

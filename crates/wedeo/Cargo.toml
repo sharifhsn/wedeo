@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "h264", "vp9", "mp4", "mkv", "ivf", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -20,6 +20,7 @@ graph = ["dep:wedeo-graph", "audio-ops", "video-ops", "syntax"]
 gpu-wgpu = ["dep:wedeo-gpu-wgpu", "video-ops"]
 pcm = ["dep:wedeo-codec-pcm"]
 wav = ["dep:wedeo-format-wav"]
+au = ["dep:wedeo-format-wav"]
 h264 = ["dep:wedeo-codec-h264", "syntax"]
 vp9 = ["dep:wedeo-codec-vp9", "syntax"]
 mp4 = ["dep:wedeo-format-mp4", "syntax"]

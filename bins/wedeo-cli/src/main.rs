@@ -391,10 +391,15 @@ fn cmd_transcode(reg: &Registry, args: &[String]) -> Result<()> {
     }
     let (req, json_out) = parse_transcode_args(args, "transcode")?;
     let report = run_transcode(reg, &req)?;
-    if json_out {
-        println!("{}", report.to_json());
+    let text = if json_out {
+        format!("{}\n", report.to_json())
     } else {
-        print!("{}", report.format_human());
+        report.format_human()
+    };
+    if ops::is_stdout_path(&req.output) {
+        eprint!("{text}");
+    } else {
+        print!("{text}");
     }
     Ok(())
 }

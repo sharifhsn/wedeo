@@ -1752,8 +1752,20 @@ impl RunReport {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    File,
+    Stdout,
+    Explain,
+}
+
+pub fn is_stdout_path(path: &str) -> bool {
+    matches!(path, "-" | "pipe:1" | "pipe:")
+}
+
 pub fn run_explain(reg: &Registry, req: &ExplainReq) -> Result<ExecutionPlan> {
-    let (_graph, plan, _fmt, _tracks) = build_transcode_graph(reg, &req.transcode, true, None)?;
+    let (_graph, plan, _fmt, _tracks) =
+        build_transcode_graph(reg, &req.transcode, Destination::Explain, None)?;
     Ok(plan)
 }
 
@@ -1762,20 +1774,33 @@ pub fn run_cli_transcode(reg: &Registry, req: &TranscodeReq) -> Result<RunReport
         "-" | "pipe:0" | "pipe:" => Some(Box::new(std::io::stdin()) as Box<dyn ByteSource>),
         _ => None,
     };
-    transcode_with_source(reg, req, source)
+    transcode_with_source(
+        reg,
+        req,
+        source,
+        if is_stdout_path(&req.output) {
+            Destination::Stdout
+        } else {
+            Destination::File
+        },
+    )
 }
 
 pub fn run_transcode(reg: &Registry, req: &TranscodeReq) -> Result<RunReport> {
-    transcode_with_source(reg, req, None)
+    transcode_with_source(reg, req, None, Destination::File)
 }
 
 fn transcode_with_source(
     reg: &Registry,
     req: &TranscodeReq,
     source: Option<Box<dyn ByteSource>>,
+    destination: Destination,
 ) -> Result<RunReport> {
-    check_overwrite(&req.output, req.overwrite)?;
-    let (mut graph, plan, out_fmt, track_count) = build_transcode_graph(reg, req, false, source)?;
+    if destination == Destination::File {
+        check_overwrite(&req.output, req.overwrite)?;
+    }
+    let (mut graph, plan, out_fmt, track_count) =
+        build_transcode_graph(reg, req, destination, source)?;
     let pool = BufferPool::new();
     let report = graph.run(&pool)?;
     Ok(RunReport {
@@ -1801,9 +1826,10 @@ fn transcode_with_source(
 fn build_transcode_graph(
     reg: &Registry,
     req: &TranscodeReq,
-    compile_only: bool,
+    destination: Destination,
     source: Option<Box<dyn ByteSource>>,
 ) -> Result<(CompiledGraph, ExecutionPlan, String, usize)> {
+    let compile_only = destination == Destination::Explain;
     let policy = if req.strict {
         ErrorPolicy::Strict
     } else {
@@ -2213,10 +2239,10 @@ fn build_transcode_graph(
         ));
     }
 
-    let sink: Box<dyn ByteSink> = if compile_only {
-        Box::new(MemorySink::new())
-    } else {
-        Box::new(FileSink::create(&req.output)?)
+    let sink: Box<dyn ByteSink> = match destination {
+        Destination::File => Box::new(FileSink::create(&req.output)?),
+        Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
+        Destination::Explain => Box::new(MemorySink::new()),
     };
     let muxer = muxer_factory.create(sink)?;
     let track_count = out_header.tracks.len();
@@ -3092,7 +3118,7 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" => mt == MediaType::Audio,
+        "wav" | "au" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3131,27 +3157,7 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
-    match codec {
-        CodecId::PcmU8 => SampleFormat::U8,
-        CodecId::PcmS8
-        | CodecId::PcmS16le
-        | CodecId::PcmS16be
-        | CodecId::PcmU16le
-        | CodecId::PcmU16be
-        | CodecId::PcmAlaw
-        | CodecId::PcmMulaw => SampleFormat::S16,
-        CodecId::PcmS24le
-        | CodecId::PcmS24be
-        | CodecId::PcmU24le
-        | CodecId::PcmU24be
-        | CodecId::PcmS32le
-        | CodecId::PcmS32be
-        | CodecId::PcmU32le
-        | CodecId::PcmU32be => SampleFormat::S32,
-        CodecId::PcmF32le | CodecId::PcmF32be => SampleFormat::F32,
-        CodecId::PcmF64le | CodecId::PcmF64be => SampleFormat::F64,
-        _ => src,
-    }
+    wedeo::codecs::pcm::codec_id_to_sample_format(codec).unwrap_or(src)
 }
 
 fn encoded_packet_contract(fmt: &str, codec_id: CodecId, extradata: Vec<u8>) -> PacketContract {
