@@ -93,21 +93,20 @@ pub fn write_moov(
     metadata: &[(String, String)],
     chapters: &[Chapter],
 ) -> Vec<u8> {
-    let movie_duration: u64 = if fragmented {
-        0
-    } else {
-        tracks
+    let duration_in_movie = |t: &TrackState| {
+        if fragmented || t.sample_count == 0 {
+            return 0;
+        }
+        if t.edit_list.is_empty() {
+            return rescale_duration(t.duration_ts, t.timescale, movie_timescale);
+        }
+        let movie_tb = Rational::new(1, movie_timescale as i32);
+        t.edit_list
             .iter()
-            .map(|t| {
-                if t.timescale == 0 || t.sample_count == 0 {
-                    0
-                } else {
-                    rescale_duration(t.duration_ts, t.timescale, movie_timescale)
-                }
-            })
-            .max()
-            .unwrap_or(0)
+            .map(|e| edit_duration(e, movie_tb))
+            .fold(0u64, u64::saturating_add)
     };
+    let movie_duration = tracks.iter().map(duration_in_movie).max().unwrap_or(0);
 
     let next_track_id = tracks.len() as u32 + 1;
     let mvhd = write_mvhd(movie_timescale, movie_duration, next_track_id);
@@ -116,12 +115,7 @@ pub fn write_moov(
     moov_content.extend_from_slice(&mvhd);
     for (i, track) in tracks.iter().enumerate() {
         let track_id = i as u32 + 1;
-        let track_duration_movie = if fragmented || track.timescale == 0 || track.sample_count == 0
-        {
-            0
-        } else {
-            rescale_duration(track.duration_ts, track.timescale, movie_timescale)
-        };
+        let track_duration_movie = duration_in_movie(track);
         let trak = write_trak(
             track,
             track_id,
@@ -402,17 +396,21 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
     full_box(b"tkhd", version, 0x03, &c)
 }
 
+fn edit_duration(seg: &EditSegment, movie_tb: Rational) -> u64 {
+    if seg.time_base.is_valid() {
+        rescale_q(seg.duration, seg.time_base, movie_tb).max(0) as u64
+    } else {
+        seg.duration.max(0) as u64
+    }
+}
+
 fn write_edts(edits: &[EditSegment], movie_timescale: u32) -> Vec<u8> {
     let movie_tb = Rational::new(1, movie_timescale.max(1) as i32);
     let mut use_v1 = false;
     let mut entries = Vec::with_capacity(edits.len());
 
     for seg in edits {
-        let dur = if seg.time_base.is_valid() {
-            rescale_q(seg.duration, seg.time_base, movie_tb).max(0) as u64
-        } else {
-            seg.duration.max(0) as u64
-        };
+        let dur = edit_duration(seg, movie_tb);
         let mt = seg.media_time.get().unwrap_or(-1);
         if dur > u64::from(u32::MAX) || mt > i64::from(i32::MAX) || mt < i64::from(i32::MIN) {
             use_v1 = true;

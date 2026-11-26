@@ -34,6 +34,7 @@ pub struct TrackState {
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     aac_frame_samples: u32,
+    first_aac_dts: Option<i64>,
     last_aac_dts: Option<i64>,
 
     pub extradata: Vec<u8>,
@@ -305,6 +306,7 @@ impl Muxer for Mp4Muxer {
                     .audio()
                     .filter(|a| desc.codec_id == CodecId::Aac && a.sample_rate == timescale)
                     .map_or(0, |a| a.frame_size),
+                first_aac_dts: None,
                 last_aac_dts: None,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
@@ -420,6 +422,7 @@ impl Muxer for Mp4Muxer {
                     }
                 }
             }
+            track.first_aac_dts.get_or_insert(dts);
             track.last_aac_dts = Some(dts);
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
@@ -474,6 +477,32 @@ impl Muxer for Mp4Muxer {
             self.flush_fragment()?;
             self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
             return Ok(());
+        }
+
+        for track in &mut self.tracks {
+            if let Some(start) = track.first_aac_dts
+                && start != 0
+                && track.edit_list.is_empty()
+            {
+                let media_tb = Rational::new(1, track.timescale as i32);
+                let movie_tb = Rational::new(1, self.movie_timescale as i32);
+                let delay = rescale_q_rnd(start, media_tb, movie_tb, Rounding::Down, false);
+                if delay > 0 {
+                    track.edit_list.push(EditSegment {
+                        media_time: wedeo_core::Timestamp::NONE,
+                        duration: delay,
+                        time_base: movie_tb,
+                        rate: Rational::new(1, 1),
+                    });
+                }
+                let skip = start.saturating_neg().max(0);
+                track.edit_list.push(EditSegment {
+                    media_time: wedeo_core::Timestamp::new(skip),
+                    duration: (track.duration_ts as i64).saturating_sub(skip).max(0),
+                    time_base: media_tb,
+                    rate: Rational::new(1, 1),
+                });
+            }
         }
 
         let payload_len = self.mdat_buf.len() as u64;

@@ -38,7 +38,7 @@ def main():
     print(run("ffmpeg", "-version").splitlines()[0], run(*cli, "--version").strip(), sep="\n")
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "input.mp4"
-        run("ffmpeg", "-v", "error", "-i", sample, "-f", "lavfi", "-i",
+        run("ffmpeg", "-v", "error", "-i", sample, "-itsoffset", "0.25", "-f", "lavfi", "-i",
             "sine=frequency=880:duration=2:sample_rate=48000", "-map", "0:v:0",
             "-map", "0:a:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", src)
         original = streams(src)
