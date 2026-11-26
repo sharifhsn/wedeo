@@ -4,6 +4,7 @@ import random
 import struct
 import subprocess
 import tempfile
+import wave
 from pathlib import Path
 
 
@@ -24,6 +25,25 @@ def compare(wedeo, oracle, source, output, channels, fmt="s16le"):
     actual = run(oracle, "-v", "error", "-i", output, "-f", fmt, "-")
     assert expected and actual == expected, f"{source.stem} to {fmt}, {channels} channels differs"
     return len(actual) // WIDTH[fmt]
+
+
+def check_short_streams(wedeo, oracle, directory):
+    src = directory / "short.wav"
+    dst = directory / "short-out.wav"
+    lengths = [1, 3, 8, 15, 16, 17, 24, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129, 257, 1023]
+    for source_rate, target_rate in [(48000, 16000), (16000, 48000), (22050, 16000), (48000, 44100)]:
+        for count in lengths:
+            with wave.open(str(src), "wb") as wav:
+                wav.setparams((1, 2, source_rate, 0, "NONE", "not compressed"))
+                wav.writeframes(b"".join(struct.pack("<h", i * 1213 % 32768 - 16384) for i in range(count)))
+            run(wedeo, "transcode", "-y", "-i", src, "--no-video", "--audio", "pcm_s16le",
+                "--sample-rate", str(target_rate), "-o", dst)
+            flags = ["-ar", str(target_rate), "-f", "s16le", "-"]
+            expected = run(oracle, "-v", "error", "-cpuflags", "0", "-i", src, *flags)
+            native = run(oracle, "-v", "error", "-i", src, *flags)
+            actual = run(oracle, "-v", "error", "-i", dst, "-f", "s16le", "-")
+            assert actual == expected and len(actual) == len(native), (count, source_rate, target_rate)
+    print("84 short resamples matched scalar FFmpeg byte-for-byte and its native frame counts")
 
 
 def main():
@@ -63,6 +83,7 @@ def main():
                 "-i", "pipe:0", "-c:a", "pcm_" + fmt, source, data=raw)
             for target in WIDTH:
                 assert compare(args.wedeo, args.oracle, source, output, 1, target) == 8193
+        check_short_streams(args.wedeo, args.oracle, directory)
         print(f"36 PCM format conversions, 36 integer mixes, {total:,} output values and {len(ties):,} F32 midpoint ties matched FFmpeg")
 
 

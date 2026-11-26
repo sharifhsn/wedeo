@@ -550,7 +550,7 @@ impl PolyphaseResampler {
             }
         }
         self.in_len += nb_samples;
-        self.try_invert_initial(false);
+        self.try_invert_initial();
         Ok(())
     }
 
@@ -586,7 +586,7 @@ impl PolyphaseResampler {
             }
         }
         self.in_len += nb_samples;
-        self.try_invert_initial(false);
+        self.try_invert_initial();
         Ok(())
     }
 
@@ -621,7 +621,7 @@ impl PolyphaseResampler {
             }
         }
         self.in_len += nb_samples;
-        self.try_invert_initial(false);
+        self.try_invert_initial();
         Ok(())
     }
 
@@ -656,53 +656,34 @@ impl PolyphaseResampler {
             }
         }
         self.in_len += nb_samples;
-        self.try_invert_initial(false);
+        self.try_invert_initial();
         Ok(())
     }
 
     /// Symmetric boundary reflection for the initial `filter_length` taps (`resample.c`: `invert_initial_buffer`).
-    fn try_invert_initial(&mut self, force: bool) {
+    fn try_invert_initial(&mut self) {
         if self.started || self.index >= 0 {
             self.started = true;
             return;
         }
-        if !force && self.in_len <= self.filter_length {
+        if self.in_len <= self.filter_length {
             return;
         }
-        if self.in_len == 0 {
-            return;
-        }
-
         let origin = self.in_offset;
-        let available = self.in_len;
         let fl = self.filter_length;
 
         match &mut self.storage {
             ResampleStorage::F32 { in_planes, .. } => {
                 for p in in_planes {
                     for n in 1..=fl {
-                        let mirror = if available == 1 {
-                            0
-                        } else {
-                            let period = (available - 1) * 2;
-                            let m = n % period;
-                            if m < available { m } else { period - m }
-                        };
-                        p[origin - n] = p[origin + mirror];
+                        p[origin - n] = p[origin + n];
                     }
                 }
             }
             ResampleStorage::F64 { in_planes, .. } => {
                 for p in in_planes {
                     for n in 1..=fl {
-                        let mirror = if available == 1 {
-                            0
-                        } else {
-                            let period = (available - 1) * 2;
-                            let m = n % period;
-                            if m < available { m } else { period - m }
-                        };
-                        p[origin - n] = p[origin + mirror];
+                        p[origin - n] = p[origin + n];
                     }
                 }
             }
@@ -723,10 +704,9 @@ impl PolyphaseResampler {
         if self.flushed {
             return;
         }
-        if !self.started {
-            self.try_invert_initial(true);
-        }
-        if self.started && self.in_len > 0 && self.filter_length > 1 {
+        // swr_convert(NULL) appends the end reflection before attempting
+        // invert_initial_buffer. A very short input may still lack enough taps.
+        if self.in_len > 0 && self.filter_length > 1 {
             let reflection = self.in_len.min(self.filter_length).div_ceil(2);
             self.ensure_append_capacity(reflection);
             let end = self.in_offset + self.in_len;
@@ -750,6 +730,7 @@ impl PolyphaseResampler {
             }
             self.in_len += reflection;
         }
+        self.try_invert_initial();
         self.flushed = true;
     }
 

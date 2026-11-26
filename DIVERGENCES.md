@@ -58,6 +58,11 @@ and 169 S16 values, respectively, each by one unit. In the stereo-to-mono
 cases a reference check that resamples each channel before mixing also
 matched the scalar FFmpeg output at 32, 16 and 8 kHz.
 
+At EOS, Wedeo reflects the buffered tail before initializing the leading
+filter taps. The 84 short-stream cases span 1 to 1,023 input samples, four
+rate pairs and the thresholds where FFmpeg emits zero frames. All lengths
+match the native reference and every sample matches its scalar build.
+
 ### MP3 gapless trimming
 
 Symphonia applies the LAME/Xing gapless information. The MP3 oracle checks
