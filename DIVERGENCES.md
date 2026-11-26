@@ -91,6 +91,15 @@ The same samples measure 19.45 dB SNR against FFmpeg's native Opus decoder.
 FFmpeg's native SILK path uses libswresample. Native hybrid decoding on the
 mixed fixture measures 31.15 dB SNR.
 
+Family-1 surround output follows native speaker order for one through eight
+channels. Wedeo applies the signed OpusHead output gain through the decoder.
+A six-channel Matroska copy preserved every packet and decoded byte with
+FFmpeg, including CodecDelay and final DiscardPadding.
+
+A forward-only Ogg source without an EOS index still lacks reliable terminal
+granule trimming. For example, the 3 ms test stream emits 648 mono frames
+through the forward-only library reader and 144 through the indexed reader.
+
 ### Vorbis floating-point precision
 
 **FFmpeg**: Internal Vorbis decoder compiled with platform-specific float

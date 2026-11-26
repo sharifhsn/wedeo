@@ -320,7 +320,17 @@ fn opus_eos_granule_and_preskip_survive_full_decode_and_seek() {
 
         let mut reader = wedeo::audio::AudioReader::open(&reg, &opus).unwrap();
         let frames = actual.len() / 2;
-        for at in [frames / 2, 0] {
+        assert!(
+            reader
+                .seek(SeekTarget {
+                    track: None,
+                    timestamp: Timestamp::new(frames as i64 + 1),
+                    time_base: Rational::new(1, 48000),
+                    backward: true
+                })
+                .is_err()
+        );
+        for at in [frames / 2, frames, 0] {
             reader
                 .seek(SeekTarget {
                     track: None,

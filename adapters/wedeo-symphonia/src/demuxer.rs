@@ -541,6 +541,15 @@ impl Demuxer for SymphoniaDemuxer {
         };
 
         let ts = rescaled_ts.max(0) as u64;
+        if let Some(clock) = &track_state.ogg_opus
+            && (ts < clock.origin
+                || ts > clock.end.saturating_sub(clock.pre_skip).max(clock.origin))
+        {
+            return Err(Error::invalid_argument(
+                COMPONENT,
+                "seek outside Opus presentation",
+            ));
+        }
         let seek_to = SeekTo::TimeStamp {
             ts: track_state
                 .ogg_opus
