@@ -2,7 +2,7 @@ use std::fmt;
 
 use bitflags::bitflags;
 
-use crate::audio::{AudioBlock, AudioStreamParams};
+use crate::audio::{AudioBlock, AudioStreamParams, SampleFormat};
 use crate::buffer::{BorderedPlane, Buffer};
 use crate::time::{Rational, Timestamp};
 use crate::video::{PixelLayout, VideoFrame, VideoStreamParams};
@@ -95,13 +95,43 @@ pub enum CodecId {
     SubPgs,
     SubDvd,
     SubDvb,
+    PcmVidc,
 }
 
 impl CodecId {
+    /// Native decoded sample representation for linear and companded PCM.
+    pub const fn pcm_sample_format(self) -> Option<SampleFormat> {
+        match self {
+            CodecId::PcmS8 | CodecId::PcmU8 => Some(SampleFormat::U8),
+            CodecId::PcmS16le
+            | CodecId::PcmS16be
+            | CodecId::PcmU16le
+            | CodecId::PcmU16be
+            | CodecId::PcmAlaw
+            | CodecId::PcmMulaw
+            | CodecId::PcmVidc => Some(SampleFormat::S16),
+            CodecId::PcmS24le
+            | CodecId::PcmS24be
+            | CodecId::PcmU24le
+            | CodecId::PcmU24be
+            | CodecId::PcmS32le
+            | CodecId::PcmS32be
+            | CodecId::PcmU32le
+            | CodecId::PcmU32be => Some(SampleFormat::S32),
+            CodecId::PcmF32le | CodecId::PcmF32be => Some(SampleFormat::F32),
+            CodecId::PcmF64le | CodecId::PcmF64be => Some(SampleFormat::F64),
+            _ => None,
+        }
+    }
+
     /// Bytes per coded PCM sample per channel, including G.711.
     pub const fn pcm_coded_bytes(self) -> Option<usize> {
         match self {
-            CodecId::PcmS8 | CodecId::PcmU8 | CodecId::PcmAlaw | CodecId::PcmMulaw => Some(1),
+            CodecId::PcmS8
+            | CodecId::PcmU8
+            | CodecId::PcmAlaw
+            | CodecId::PcmMulaw
+            | CodecId::PcmVidc => Some(1),
             CodecId::PcmS16le | CodecId::PcmS16be | CodecId::PcmU16le | CodecId::PcmU16be => {
                 Some(2)
             }
@@ -152,6 +182,7 @@ impl CodecId {
             Self::PcmF32be => "pcm_f32be",
             Self::PcmF64le => "pcm_f64le",
             Self::PcmF64be => "pcm_f64be",
+            Self::PcmVidc => "pcm_vidc",
             Self::PcmMulaw => "pcm_mulaw",
             Self::PcmAlaw => "pcm_alaw",
             Self::AdpcmImaQt => "adpcm_ima_qt",
@@ -212,6 +243,7 @@ impl CodecId {
             "pcm_f32be" => Self::PcmF32be,
             "pcm_f64le" => Self::PcmF64le,
             "pcm_f64be" => Self::PcmF64be,
+            "pcm_vidc" => Self::PcmVidc,
             "pcm_mulaw" => Self::PcmMulaw,
             "pcm_alaw" => Self::PcmAlaw,
             "adpcm_ima_qt" => Self::AdpcmImaQt,
@@ -274,6 +306,7 @@ impl CodecId {
             | Self::PcmF32be
             | Self::PcmF64le
             | Self::PcmF64be
+            | Self::PcmVidc
             | Self::PcmMulaw
             | Self::PcmAlaw
             | Self::AdpcmImaQt

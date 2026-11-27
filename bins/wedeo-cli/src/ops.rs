@@ -473,6 +473,7 @@ impl InspectLevel {
 
 #[derive(Debug, Clone)]
 pub struct InspectReq {
+    pub(crate) input_clock: Option<crate::input_clock::InputClock>,
     pub input: String,
     pub level: InspectLevel,
     pub verify: bool,
@@ -483,6 +484,7 @@ pub struct InspectReq {
 impl InspectReq {
     pub fn new(input: impl Into<String>) -> Self {
         Self {
+            input_clock: None,
             input: input.into(),
             level: InspectLevel::Container,
             verify: false,
@@ -510,6 +512,7 @@ impl InspectReq {
             .and_then(JsonValue::as_u64)
             .map(|n| n as usize);
         Ok(Self {
+            input_clock: None,
             input,
             level,
             verify,
@@ -1161,7 +1164,17 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
     } else {
         ErrorPolicy::Resilient
     };
-    let mut demuxer = open_demuxer_path(reg, &req.input, policy)?;
+    let mut demuxer = if let Some(clock) = &req.input_clock {
+        crate::input_clock::open_input(
+            clock.raw.as_ref(),
+            reg,
+            &req.input,
+            crate::input_clock::stdin_source(&req.input),
+            policy,
+        )?
+    } else {
+        open_demuxer_path(reg, &req.input, policy)?
+    };
     let hdr = demuxer.header().clone();
 
     let duration_sec = hdr.duration.and_then(|d| {
@@ -1673,6 +1686,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
+    pub(crate) pcm_errors: Option<crate::pcm_errors::PcmErrors>,
     pub(crate) ffmpeg_input_clock: Option<crate::input_clock::InputClock>,
     pub ffmpeg_input_layouts: Option<crate::audio_layout::LayoutOptions>,
     pub output_layouts: crate::audio_layout::LayoutOptions,
@@ -1763,6 +1777,7 @@ impl TranscodeReq {
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
             ffmpeg_input_layouts: None,
+            pcm_errors: None,
             ffmpeg_input_clock: None,
             output_layouts: Default::default(),
             input_graph: None,
@@ -1967,10 +1982,7 @@ pub fn run_explain(reg: &Registry, req: &ExplainReq) -> Result<ExecutionPlan> {
 }
 
 pub fn run_cli_transcode(reg: &Registry, req: &TranscodeReq) -> Result<RunReport> {
-    let source = match req.input.as_str() {
-        "-" | "pipe:0" | "pipe:" => Some(Box::new(std::io::stdin()) as Box<dyn ByteSource>),
-        _ => None,
-    };
+    let source = crate::input_clock::stdin_source(&req.input);
     transcode_with_source(
         reg,
         req,
@@ -2092,14 +2104,10 @@ fn build_transcode_graph(
     let (in_hdr, sources) = if let Some(spec) = &req.input_graph {
         crate::complex_audio::build(req, spec, reg, policy, &mut builder)?
     } else {
-        let demuxer = match source {
-            Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
-            None => open_demuxer_path(reg, &req.input, policy)?,
-        };
-        let demuxer = if let Some(clock) = req.ffmpeg_input_clock {
-            clock.apply(demuxer)?
-        } else {
-            demuxer
+        let demuxer = match (&req.ffmpeg_input_clock, source) {
+            (Some(clock), input) => clock.open_source(reg, &req.input, input, policy)?,
+            (None, Some(input)) => wedeo::open_demuxer(reg, input, None, policy)?,
+            (None, None) => open_demuxer_path(reg, &req.input, policy)?,
         };
         let mut hdr = demuxer.header().clone();
         if let Some(layouts) = &req.ffmpeg_input_layouts {
@@ -2148,7 +2156,9 @@ fn build_transcode_graph(
             .as_ref()
             .is_none_or(|g| g.graph.is_none() && g.physical.is_empty());
     let selected = explicit.unwrap_or_else(|| {
-        if automatic && out_fmt == "wav" {
+        if automatic
+            && (out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(&out_fmt).is_some())
+        {
             // FFmpeg's auto-audio choice first honors the default disposition,
             // then channel count. An earlier stream wins a tie.
             in_hdr
@@ -2531,7 +2541,11 @@ fn build_transcode_graph(
                     })?;
                     let mut ctx = CodecContext::new(Arc::clone(&pool));
                     ctx.error_policy = policy;
-                    let decoder = dec_factory.open(in_track, ctx)?;
+                    let decoder = crate::pcm_errors::for_decoder(
+                        dec_factory.open(in_track, ctx)?,
+                        in_track.codec_id,
+                        req.pcm_errors,
+                    );
                     let n_dec = builder.add_sample_clocked_decoder(
                         decoder,
                         in_pkt_contract,

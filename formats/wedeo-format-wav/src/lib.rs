@@ -13,6 +13,7 @@ use wedeo_core::{
 };
 
 pub mod au;
+pub mod raw_pcm;
 
 const COMPONENT: &str = "wav";
 

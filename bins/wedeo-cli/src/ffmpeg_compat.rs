@@ -10,7 +10,9 @@
 //! `-bsf:*`, `-metadata`, `-sn`/`-dn`/`-ignore_unknown`, `-to`, etc.).
 
 use crate::audio_layout::LayoutOptions;
+use crate::input_clock::{InputClock, RawInput};
 use crate::stream_map::Rule;
+use wedeo::formats::wav::raw_pcm::RawPcm;
 
 use wedeo::core::Chapter;
 use wedeo::{Error, Metadata, Rational, Registry, Result, Timestamp};
@@ -79,6 +81,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     // Input-scoped pending options (before -i)
     let mut layouts = LayoutOptions::default();
     let mut offset_us = None;
+    let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
     let mut start_at_zero = false;
     let mut pending_in_ss: Option<f64> = None;
@@ -138,6 +141,16 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 let (name, selector) = key.split_once(':').unwrap_or((key, ""));
                 layouts.set(name, selector, &next_arg(args, &mut i, flag)?)?;
             }
+            "-xerror" => pcm_errors.exit_on_error = true,
+            "-max_error_rate" => {
+                pcm_errors.max_rate = next_arg(args, &mut i, arg)?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|x| x.is_finite())
+                    .ok_or_else(|| {
+                        Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
+                    })?;
+            }
             "-copyts" => copy_ts = true,
             "-start_at_zero" => start_at_zero = true,
             "-itsoffset" => {
@@ -168,13 +181,41 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 let input_layouts = std::mem::take(&mut layouts);
                 let offset = offset_us.take().unwrap_or(0);
                 let path = strip_file_proto(&raw);
-                if let Some(meta) = try_parse_ffmetadata1(&path) {
+                // ffmpeg_demux.c takes the last -ar/-ac entry in this input group
+                // when opening its demuxer, including stream-qualified entries.
+                for (key, value) in &codec_options {
+                    match key.split_once(':').map(|(key, _)| key) {
+                        Some("ar") => {
+                            sample_rate = Some(value.parse().map_err(|_| {
+                                Error::invalid_argument("ffmpeg", "invalid input sample rate")
+                            })?)
+                        }
+                        Some("ac") => {
+                            channels = Some(value.parse().map_err(|_| {
+                                Error::invalid_argument("ffmpeg", "invalid input channel count")
+                            })?)
+                        }
+                        _ => {}
+                    }
+                }
+                codec_options.retain(|(k, _)| !k.starts_with("ar:") && !k.starts_with("ac:"));
+                let raw = RawInput::resolve(
+                    format.take().as_deref(),
+                    &path,
+                    sample_rate.take(),
+                    channels.take(),
+                    input_layouts.last_declared(),
+                );
+                if raw.is_none()
+                    && let Some(meta) = try_parse_ffmetadata1(&path)
+                {
                     tags.extend(meta.tags);
                     chapters.extend(meta.chapters);
                 } else {
                     inputs.push(FfmpegInputSpec {
                         layouts: input_layouts,
-                        clock: crate::input_clock::InputClock {
+                        clock: InputClock {
+                            raw,
                             keep_origin: false,
                             offset_us: offset,
                         },
@@ -221,9 +262,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-f" => {
                 let val = next_arg(args, &mut i, "-f")?;
-                if !inputs.is_empty() {
-                    format = Some(normalize_format_alias(&val));
-                }
+                format = Some(normalize_format_alias(&val));
             }
             "-filter_complex" => {
                 if graph.replace(next_arg(args, &mut i, arg)?).is_some() {
@@ -328,21 +367,21 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     Error::invalid_argument("ffmpeg", format!("unknown pixel format '{val}'"))
                 })?);
             }
-            "-ar" => {
+            "-ar" | "-ar:a" | "-sample_rate" => {
                 let val = next_arg(args, &mut i, "-ar")?;
                 let sr = val.parse::<u32>().map_err(|_| {
                     Error::invalid_argument("ffmpeg", format!("invalid sample rate '{val}'"))
                 })?;
                 sample_rate = Some(sr);
-                codec_options.retain(|(k, _)| !k.starts_with("ar:a:"));
+                codec_options.retain(|(k, _)| !k.starts_with("ar:"));
             }
-            "-ac" => {
+            "-ac" | "-ac:a" => {
                 let val = next_arg(args, &mut i, "-ac")?;
                 let ch = val.parse::<u32>().map_err(|_| {
                     Error::invalid_argument("ffmpeg", format!("invalid channel count '{val}'"))
                 })?;
                 channels = Some(ch);
-                codec_options.retain(|(k, _)| !k.starts_with("ac:a:"));
+                codec_options.retain(|(k, _)| !k.starts_with("ac:"));
             }
             "-v" | "-loglevel" => {
                 let _ = next_arg(args, &mut i, arg)?;
@@ -395,7 +434,11 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let Some(out_path) = output else {
         let reqs = inputs
             .into_iter()
-            .map(|inp| InspectReq::new(inp.path))
+            .map(|inp| {
+                let mut req = InspectReq::new(inp.path);
+                req.input_clock = Some(inp.clock);
+                req
+            })
             .collect();
         return Ok(FfmpegAction::Inspect(reqs));
     };
@@ -427,6 +470,16 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         .any(|(k, _)| k == "filter_complex_script")
     {
         return Err(Error::unsupported("ffmpeg", "filtergraph scripts"));
+    }
+    let raw_output = match format.as_deref() {
+        Some(name) => RawPcm::named(name),
+        None => std::path::Path::new(&out_path)
+            .extension()
+            .and_then(|e| RawPcm::extension(e.to_str()?)),
+    };
+    if let Some(raw) = raw_output {
+        video_disabled = true;
+        audio_codec.get_or_insert_with(|| raw.codec().name().to_owned());
     }
     let mut complex = if let Some(text) = graph {
         if audio_disabled {
@@ -469,7 +522,11 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k.starts_with("q:a")
                     || k.split(':').next() == Some("aac_rc")
             });
-        if transform || layouts.specified() || inputs.iter().any(|i| i.layouts.specified()) {
+        if raw_output.is_some()
+            || transform
+            || layouts.specified()
+            || inputs.iter().any(|i| i.layouts.specified())
+        {
             complex = Some(Box::new(crate::complex_audio::Request {
                 inputs: inputs.clone(),
                 graph: None,
@@ -486,7 +543,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         mux.strict = strict;
         mux.overwrite = overwrite;
 
-        mux.input_clocks = inputs.iter().map(|i| i.clock).collect();
+        mux.input_clocks = inputs.iter().map(|i| i.clock.clone()).collect();
         mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
         mux.stream_maps = maps;
         mux.no_video = video_disabled;
@@ -525,6 +582,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.ffmpeg_input_layouts = Some(inp.layouts);
     tr.ffmpeg_input_clock = Some(inp.clock);
+    tr.pcm_errors = Some(pcm_errors);
     tr.output_layouts = layouts;
     tr.stream_maps = maps;
     tr.input_graph = complex;
@@ -651,6 +709,9 @@ pub fn execute_ffprobe(reg: &Registry, args: &[String]) -> Result<String> {
     }
 
     let mut input: Option<String> = None;
+    let mut format = None;
+    let mut rate = None;
+    let mut layout = LayoutOptions::default();
     let mut show_format = false;
     let mut show_streams = false;
     let mut show_chapters = false;
@@ -669,6 +730,17 @@ pub fn execute_ffprobe(reg: &Registry, args: &[String]) -> Result<String> {
                     "Usage: ffprobe [-show_format] [-show_streams] [-of json] <input>\n"
                         .to_string(),
                 );
+            }
+            "-f" => format = Some(next_arg(args, &mut i, arg)?),
+            "-ar" | "-sample_rate" => {
+                rate = Some(
+                    next_arg(args, &mut i, arg)?
+                        .parse()
+                        .map_err(|_| Error::invalid_argument("ffprobe", "invalid sample rate"))?,
+                )
+            }
+            "-ch_layout" | "-channel_layout" => {
+                layout.set("ch_layout", "", &next_arg(args, &mut i, arg)?)?
             }
             "-show_format" => show_format = true,
             "-show_streams" => show_streams = true,
@@ -707,7 +779,13 @@ pub fn execute_ffprobe(reg: &Registry, args: &[String]) -> Result<String> {
         Error::invalid_argument("ffprobe", "an input media file path is required")
     })?;
 
-    let req = InspectReq::new(path);
+    let raw = RawInput::resolve(format.as_deref(), &path, rate, None, layout.selected(0, 0));
+    let mut req = InspectReq::new(path);
+    req.input_clock = Some(InputClock {
+        raw,
+        keep_origin: true,
+        offset_us: 0,
+    });
     let rep = run_inspect(reg, &req)?;
 
     // Default to showing both format and streams if JSON requested without explicit flags.
@@ -983,7 +1061,26 @@ fn try_parse_ffmetadata1(path: &str) -> Option<FfMetadata> {
     if !std::path::Path::new(path).is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    // Binary inputs can be arbitrarily large. Only read the complete sidecar
+    // when its first buffered bytes could be the metadata signature.
+    use std::io::{BufRead, BufReader, Read};
+    let mut reader = BufReader::new(std::fs::File::open(path).ok()?);
+    let prefix = reader.fill_buf().ok()?;
+    let valid = match std::str::from_utf8(prefix) {
+        Ok(s) => s,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&prefix[..e.valid_up_to()]).ok()?
+        }
+        Err(_) => return None,
+    };
+    let line = valid.split('\n').next()?.trim_start();
+    if !line.starts_with(";FFMETADATA")
+        && (valid.contains('\n') || !";FFMETADATA".starts_with(line))
+    {
+        return None;
+    }
+    let mut text = String::new();
+    reader.read_to_string(&mut text).ok()?;
     let first_line = text.lines().next()?.trim();
     if !first_line.starts_with(";FFMETADATA") {
         return None;

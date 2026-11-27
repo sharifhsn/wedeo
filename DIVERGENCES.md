@@ -3,6 +3,14 @@
 This document tracks known differences between wedeo and FFmpeg's behavior.
 The audio comparisons below identify their reference build and the scope of each check.
 
+## Headerless PCM
+
+The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `libavformat/pcmdec.c` and `pcmenc.c`. The input-only `sln` format defaults to 8 kHz mono. The other formats default to 44.1 kHz mono. Use explicit `-f` for generic filenames and pipes. Raw sample data alone cannot identify its encoding.
+
+`scripts/check_raw_pcm.py` compares the full signed 16-bit input ramp, arbitrary coded bytes, full-width decoded samples, file and pipe paths, and partial-frame process exits with FFmpeg. The VIDC encoder matches FFmpeg's table, which uses only five output byte values across that ramp. Stream copy preserves all 256 possible source codewords.
+
+The FFprobe-compatible CLI reports raw stream metadata. Its packet-reporting and codec-side `-ar` timestamp behavior still differ from FFprobe. Use the demuxer option `-sample_rate` for raw stream metadata comparisons.
+
 ## Channel Detection
 
 ### AAC channel configuration

@@ -1,9 +1,10 @@
 //! Native bit-exact FFmpeg `n9.1` PCM audio decoders and encoders (`libavcodec/pcm.c`).
 //!
-//! Supports all 20 PCM codec IDs in `wedeo_core::CodecId`:
+//! Supported PCM codecs:
 //! - Signed integer: `PcmS8`, `PcmS16le`, `PcmS16be`, `PcmS24le`, `PcmS24be`, `PcmS32le`, `PcmS32be`
 //! - Unsigned integer: `PcmU8`, `PcmU16le`, `PcmU16be`, `PcmU24le`, `PcmU24be`, `PcmU32le`, `PcmU32be`
 //! - IEEE 754 floating-point: `PcmF32le`, `PcmF32be`, `PcmF64le`, `PcmF64be`
+//! - Acorn Archimedes VIDC companded: `PcmVidc`
 //! - ITU-T G.711 companded: `PcmAlaw`, `PcmMulaw` (exact FFmpeg `pcm_tablegen.h` lookup tables)
 
 #![forbid(unsafe_code)]
@@ -63,36 +64,40 @@ pub const fn ulaw2linear(mut u_val: u8) -> i16 {
     }
 }
 
-const fn build_alaw_decode_lut() -> [i16; 256] {
-    let mut table = [0i16; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        table[i] = alaw2linear(i as u8);
-        i += 1;
+/// Acorn VIDC uses bit zero for sign and the upper three bits for the segment.
+const fn vidc2linear(code: u8) -> i16 {
+    let magnitude = (((((code >> 1) & 15) as i32) * 8 + BIAS) << (code >> 5)) - BIAS;
+    if code & 1 != 0 {
+        -magnitude as i16
+    } else {
+        magnitude as i16
     }
-    table
 }
 
-const fn build_ulaw_decode_lut() -> [i16; 256] {
+const fn decode_lut(law: CodecId) -> [i16; 256] {
     let mut table = [0i16; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        table[i] = ulaw2linear(i as u8);
+    let mut i = 0;
+    while i < table.len() {
+        table[i] = match law {
+            CodecId::PcmAlaw => alaw2linear(i as u8),
+            CodecId::PcmMulaw => ulaw2linear(i as u8),
+            CodecId::PcmVidc => vidc2linear(i as u8),
+            _ => panic!("expected companded PCM"),
+        };
         i += 1;
     }
     table
 }
 
 /// Build the 16384-entry linear-to-xlaw encode lookup table (`libavcodec/pcm_tablegen.h:build_xlaw_table`).
-const fn build_alaw_encode_lut() -> [u8; 16384] {
-    let mask: i32 = 0xd5;
+const fn encode_lut(decode: &[i16; 256], mask: i32) -> [u8; 16384] {
     let mut linear_to_xlaw = [0u8; 16384];
     let mut j: i32 = 1;
     linear_to_xlaw[8192] = mask as u8;
     let mut i: i32 = 0;
     while i < 127 {
-        let v1 = alaw2linear((i ^ mask) as u8) as i32;
-        let v2 = alaw2linear(((i + 1) ^ mask) as u8) as i32;
+        let v1 = decode[(i ^ mask) as usize] as i32;
+        let v2 = decode[((i + 1) ^ mask) as usize] as i32;
         let v = (v1 + v2 + 4) >> 3;
         while j < v {
             linear_to_xlaw[(8192 - j) as usize] = (i ^ (mask ^ 0x80)) as u8;
@@ -110,37 +115,13 @@ const fn build_alaw_encode_lut() -> [u8; 16384] {
     linear_to_xlaw
 }
 
-/// Build the 16384-entry linear-to-ulaw encode lookup table (`libavcodec/pcm_tablegen.h:build_xlaw_table`).
-const fn build_ulaw_encode_lut() -> [u8; 16384] {
-    let mask: i32 = 0xff;
-    let mut linear_to_xlaw = [0u8; 16384];
-    let mut j: i32 = 1;
-    linear_to_xlaw[8192] = mask as u8;
-    let mut i: i32 = 0;
-    while i < 127 {
-        let v1 = ulaw2linear((i ^ mask) as u8) as i32;
-        let v2 = ulaw2linear(((i + 1) ^ mask) as u8) as i32;
-        let v = (v1 + v2 + 4) >> 3;
-        while j < v {
-            linear_to_xlaw[(8192 - j) as usize] = (i ^ (mask ^ 0x80)) as u8;
-            linear_to_xlaw[(8192 + j) as usize] = (i ^ mask) as u8;
-            j += 1;
-        }
-        i += 1;
-    }
-    while j < 8192 {
-        linear_to_xlaw[(8192 - j) as usize] = (127 ^ (mask ^ 0x80)) as u8;
-        linear_to_xlaw[(8192 + j) as usize] = (127 ^ mask) as u8;
-        j += 1;
-    }
-    linear_to_xlaw[0] = linear_to_xlaw[1];
-    linear_to_xlaw
-}
-
-static ALAW_TO_LINEAR: [i16; 256] = build_alaw_decode_lut();
-static ULAW_TO_LINEAR: [i16; 256] = build_ulaw_decode_lut();
-static LINEAR_TO_ALAW: [u8; 16384] = build_alaw_encode_lut();
-static LINEAR_TO_ULAW: [u8; 16384] = build_ulaw_encode_lut();
+static ALAW_TO_LINEAR: [i16; 256] = decode_lut(CodecId::PcmAlaw);
+static ULAW_TO_LINEAR: [i16; 256] = decode_lut(CodecId::PcmMulaw);
+static VIDC_TO_LINEAR: [i16; 256] = decode_lut(CodecId::PcmVidc);
+static LINEAR_TO_ALAW: [u8; 16384] = encode_lut(&ALAW_TO_LINEAR, 0xd5);
+static LINEAR_TO_ULAW: [u8; 16384] = encode_lut(&ULAW_TO_LINEAR, 0xff);
+// Match libavcodec/pcm_tablegen.h, including its VIDC encoder's mask.
+static LINEAR_TO_VIDC: [u8; 16384] = encode_lut(&VIDC_TO_LINEAR, 0xff);
 
 /// Encode a 16-bit linear PCM sample to A-law (`libavcodec/pcm.c:233`).
 #[inline]
@@ -163,26 +144,7 @@ pub fn linear2ulaw(sample: i16) -> u8 {
 /// Map a PCM `CodecId` to FFmpeg's decoded `SampleFormat` (`libavcodec/pcm.c:pcm_decode_init`).
 #[inline]
 pub const fn codec_id_to_sample_format(id: CodecId) -> Option<SampleFormat> {
-    match id {
-        CodecId::PcmS8 | CodecId::PcmU8 => Some(SampleFormat::U8),
-        CodecId::PcmS16le
-        | CodecId::PcmS16be
-        | CodecId::PcmU16le
-        | CodecId::PcmU16be
-        | CodecId::PcmAlaw
-        | CodecId::PcmMulaw => Some(SampleFormat::S16),
-        CodecId::PcmS24le
-        | CodecId::PcmS24be
-        | CodecId::PcmU24le
-        | CodecId::PcmU24be
-        | CodecId::PcmS32le
-        | CodecId::PcmS32be
-        | CodecId::PcmU32le
-        | CodecId::PcmU32be => Some(SampleFormat::S32),
-        CodecId::PcmF32le | CodecId::PcmF32be => Some(SampleFormat::F32),
-        CodecId::PcmF64le | CodecId::PcmF64be => Some(SampleFormat::F64),
-        _ => None,
-    }
+    id.pcm_sample_format()
 }
 
 /// Coded byte size of a single channel sample in the compressed PCM bitstream.
@@ -236,6 +198,9 @@ fn decode_samples_into(codec_id: CodecId, src: &[u8], dst: &mut [u8]) {
     match codec_id {
         CodecId::PcmU8 => dst.copy_from_slice(src),
         CodecId::PcmS8 => map_chunks::<1, 1>(src, dst, |s| [s[0].wrapping_add(128)]),
+        CodecId::PcmVidc => {
+            map_chunks::<1, 2>(src, dst, |s| VIDC_TO_LINEAR[s[0] as usize].to_ne_bytes())
+        }
         CodecId::PcmAlaw => {
             map_chunks::<1, 2>(src, dst, |s| ALAW_TO_LINEAR[s[0] as usize].to_ne_bytes())
         }
@@ -289,6 +254,9 @@ fn encode_samples_into(codec_id: CodecId, src: &[u8], dst: &mut [u8]) {
     match codec_id {
         CodecId::PcmU8 => dst.copy_from_slice(src),
         CodecId::PcmS8 => map_chunks::<1, 1>(src, dst, |s| [s[0].wrapping_sub(128)]),
+        CodecId::PcmVidc => map_chunks::<2, 1>(src, dst, |s| {
+            [LINEAR_TO_VIDC[((i32::from(i16::from_ne_bytes(s)) + 32768) >> 2) as usize]]
+        }),
         CodecId::PcmAlaw => map_chunks::<2, 1>(src, dst, |s| [linear2alaw(i16::from_ne_bytes(s))]),
         CodecId::PcmMulaw => map_chunks::<2, 1>(src, dst, |s| [linear2ulaw(i16::from_ne_bytes(s))]),
         CodecId::PcmS16le => copy_or_swap::<2>(src, dst, true),
@@ -963,9 +931,18 @@ define_pcm_codec!(
     "PCM mu-law / G.711 mu-law"
 );
 
-/// Register all 20 native PCM decoders and 20 native PCM encoders into `reg`.
+define_pcm_codec!(
+    PcmVidcDecoderFactory,
+    PcmVidcEncoderFactory,
+    CodecId::PcmVidc,
+    "pcm_vidc",
+    "PCM Archimedes VIDC"
+);
+
+/// Register all native PCM decoders and encoders into `reg`.
 pub fn register_pcm(reg: &mut Registry) {
     // Decoders
+    reg.register_decoder(Arc::new(PcmVidcDecoderFactory));
     reg.register_decoder(Arc::new(PcmS8DecoderFactory));
     reg.register_decoder(Arc::new(PcmU8DecoderFactory));
     reg.register_decoder(Arc::new(PcmS16leDecoderFactory));
@@ -988,6 +965,7 @@ pub fn register_pcm(reg: &mut Registry) {
     reg.register_decoder(Arc::new(PcmMulawDecoderFactory));
 
     // Encoders
+    reg.register_encoder(Arc::new(PcmVidcEncoderFactory));
     reg.register_encoder(Arc::new(PcmS8EncoderFactory));
     reg.register_encoder(Arc::new(PcmU8EncoderFactory));
     reg.register_encoder(Arc::new(PcmS16leEncoderFactory));
@@ -1015,7 +993,7 @@ mod tests {
     use super::*;
     use wedeo_core::{AudioStreamParams, Buffer, ErrorKind, SideData, StreamParams, Timestamp};
 
-    const ALL_PCM_CODECS: [CodecId; 20] = [
+    const LINEAR_AND_G711: [CodecId; 20] = [
         CodecId::PcmS8,
         CodecId::PcmU8,
         CodecId::PcmS16le,
@@ -1053,14 +1031,14 @@ mod tests {
     }
 
     #[test]
-    fn register_pcm_registers_all_20_decoders_and_encoders() {
+    fn register_pcm_registers_all_decoders_and_encoders() {
         let mut reg = Registry::new();
         register_pcm(&mut reg);
 
-        assert_eq!(reg.decoders().count(), 20);
-        assert_eq!(reg.encoders().count(), 20);
+        assert_eq!(reg.decoders().count(), LINEAR_AND_G711.len() + 1);
+        assert_eq!(reg.encoders().count(), LINEAR_AND_G711.len() + 1);
 
-        for &id in &ALL_PCM_CODECS {
+        for id in LINEAR_AND_G711.into_iter().chain([CodecId::PcmVidc]) {
             let dec = reg.find_decoder(id).expect("missing decoder");
             assert_eq!(dec.descriptor().codec_id, id);
             assert_eq!(dec.descriptor().name, id.name());
@@ -1103,7 +1081,7 @@ mod tests {
         let mut reg = Registry::new();
         register_pcm(&mut reg);
 
-        for &codec_id in &ALL_PCM_CODECS {
+        for &codec_id in &LINEAR_AND_G711 {
             let track = make_track(codec_id, 48_000, ChannelLayout::stereo());
             let dec_factory = reg.find_decoder(codec_id).unwrap();
             let enc_factory = reg.find_encoder(codec_id).unwrap();

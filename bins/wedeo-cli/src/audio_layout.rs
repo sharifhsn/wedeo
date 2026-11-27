@@ -69,6 +69,9 @@ impl LayoutOptions {
     pub fn has_guess_limit(&self) -> bool {
         !self.guess_limits.is_empty()
     }
+    pub fn last_declared(&self) -> Option<&ChannelLayout> {
+        self.labels.last().map(|(_, layout)| layout)
+    }
     pub fn selected(&self, stream: usize, audio: usize) -> Option<&ChannelLayout> {
         self.labels
             .iter()

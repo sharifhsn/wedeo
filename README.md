@@ -71,6 +71,16 @@ For an average bitrate over the recording, give AAC a bitrate and select
 wedeo ffmpeg -i input.wav -c:a aac -b:a 160k -aac_rc abr output.m4a
 ```
 
+### Convert headerless PCM
+
+This reads 22,050 Hz stereo signed 16-bit little-endian samples from stdin and writes 16 kHz mono samples to stdout.
+
+```sh
+wedeo ffmpeg -f s16le -ar 22050 -ac 2 -i pipe:0 -ar 16000 -ac 1 -f s16le pipe:1 < stereo.raw > mono.raw
+```
+
+Use a file path in place of either pipe. Each input takes its own format, rate and channel options before `-i`. Raw output carries only interleaved sample bytes. Use `-c:a copy` with matching input and output formats to preserve the coded bytes.
+
 ### Produce two soundtracks from one pipe
 
 The source-built CLI can decode a WAV from stdin once and send the same samples to two filters.

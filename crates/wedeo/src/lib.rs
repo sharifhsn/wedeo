@@ -202,6 +202,8 @@ pub fn native_registry() -> Registry {
     // Native container formats first (highest probe priority).
     #[cfg(feature = "wav")]
     wedeo_format_wav::register_wav(&mut reg);
+    #[cfg(feature = "wav")]
+    wedeo_format_wav::raw_pcm::register(&mut reg);
     #[cfg(feature = "au")]
     wedeo_format_wav::au::register_au(&mut reg);
     #[cfg(feature = "mp4")]

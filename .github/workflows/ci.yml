@@ -52,6 +52,7 @@ jobs:
           python3 scripts/check_audio_conversion.py --wedeo target/debug/wedeo
           python3 scripts/check_audio_edits.py --wedeo target/debug/wedeo
           python3 scripts/check_audio_composition.py --wedeo target/debug/wedeo
+          python3 scripts/check_raw_pcm.py --wedeo target/debug/wedeo
           python3 scripts/check_au.py --wedeo target/debug/wedeo
           python3 scripts/check_wavpack.py --wedeo target/debug/wedeo
           python3 scripts/check_adpcm_encode.py --wedeo target/debug/wedeo

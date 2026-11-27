@@ -15,6 +15,7 @@ mod input_clock;
 mod json;
 mod mcp;
 mod ops;
+mod pcm_errors;
 mod stream_map;
 
 use std::env;
@@ -50,7 +51,7 @@ fn main() {
 
     if let Err(err) = res {
         eprintln!("Error: {err}");
-        process::exit(1);
+        process::exit(pcm_errors::exit_code(&err));
     }
 }
 
@@ -234,6 +235,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
     let path =
         input.ok_or_else(|| Error::invalid_argument("inspect", "missing input file path"))?;
     let req = InspectReq {
+        input_clock: None,
         input: path,
         level,
         verify,
@@ -895,6 +897,7 @@ mod tests {
         let inspect_out = run_inspect(
             &reg,
             &InspectReq {
+                input_clock: None,
                 input: audio_only_mkv.to_string_lossy().to_string(),
                 level: InspectLevel::Container,
                 verify: true,
@@ -1028,6 +1031,7 @@ mod tests {
         let ins = run_inspect(
             &reg,
             &InspectReq {
+                input_clock: None,
                 input: out_smart.to_string_lossy().to_string(),
                 level: InspectLevel::Packets,
                 verify: true,

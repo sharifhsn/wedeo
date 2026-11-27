@@ -159,6 +159,7 @@ fn port(label: &str, opened: &[OpenInput]) -> Result<(usize, usize)> {
         .ok_or_else(|| bad(format!("no audio track matches [{label}]")))
 }
 struct Compiler<'a> {
+    pcm_errors: Option<crate::pcm_errors::PcmErrors>,
     reg: &'a Registry,
     inputs: &'a [FfmpegInputSpec],
     plan: Plan,
@@ -184,6 +185,7 @@ impl Compiler<'_> {
             .find_decoder(t.codec_id)
             .ok_or_else(|| bad(format!("no decoder for {}", t.codec_id.name())))?
             .open(t, ctx)?;
+        let dec = crate::pcm_errors::for_decoder(dec, t.codec_id, self.pcm_errors);
         let pkt = ops::packet_contract_from_track(t);
         let c = AudioContract::new(
             params.format,
@@ -422,6 +424,7 @@ pub fn build(
     let mut hdr = opened[0].header.clone();
     hdr.tracks.clear();
     let mut compiler = Compiler {
+        pcm_errors: req.pcm_errors,
         reg,
         inputs: &spec.inputs,
         plan,

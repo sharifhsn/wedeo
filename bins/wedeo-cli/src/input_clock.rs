@@ -1,23 +1,99 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
 use wedeo::core::*;
 
-#[derive(Clone, Copy, Debug, Default)]
+use wedeo::formats::wav::raw_pcm::RawPcm;
+
+#[derive(Clone, Debug, Default)]
 pub(crate) struct InputClock {
+    pub raw: Option<RawInput>,
     pub keep_origin: bool,
     pub offset_us: i64,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct RawInput {
+    pub format: RawPcm,
+    pub rate: Option<u32>,
+    pub layout: ChannelLayout,
+}
+
+impl RawInput {
+    pub fn resolve(
+        name: Option<&str>,
+        path: &str,
+        rate: Option<u32>,
+        channels: Option<u32>,
+        layout: Option<&ChannelLayout>,
+    ) -> Option<Self> {
+        let format = match name {
+            Some(name) => RawPcm::named(name)?,
+            None if rate.is_some() || channels.is_some() || layout.is_some() => {
+                RawPcm::extension(std::path::Path::new(path).extension()?.to_str()?)?
+            }
+            None => return None,
+        };
+        Some(Self {
+            format,
+            rate,
+            layout: if name.is_some() {
+                layout
+                    .cloned()
+                    .unwrap_or_else(|| ChannelLayout::default_for_count(channels.unwrap_or(1)))
+            } else {
+                // FFmpeg passes layout options to a raw demuxer only for an explicit -f.
+                ChannelLayout::mono()
+            },
+        })
+    }
+}
+
+pub(crate) fn stdin_source(path: &str) -> Option<Box<dyn ByteSource>> {
+    matches!(path, "-" | "pipe:0" | "pipe:")
+        .then(|| Box::new(std::io::stdin()) as Box<dyn ByteSource>)
+}
+
+pub(crate) fn open_input(
+    raw: Option<&RawInput>,
+    reg: &Registry,
+    path: &str,
+    source: Option<Box<dyn ByteSource>>,
+    policy: ErrorPolicy,
+) -> Result<Box<dyn Demuxer>> {
+    if let Some(raw) = raw {
+        let source = match source {
+            Some(input) => input,
+            None => Box::new(FileSource::open(path)?),
+        };
+        raw.format
+            .open(source, raw.rate, raw.layout.clone(), policy)
+    } else if let Some(input) = source {
+        wedeo::open_demuxer(reg, input, None, policy)
+    } else {
+        crate::ops::open_demuxer_path(reg, path, policy)
+    }
+}
+
 impl InputClock {
-    pub fn open(self, reg: &Registry, path: &str, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        let demux = if matches!(path, "-" | "pipe:0" | "pipe:") {
-            wedeo::open_demuxer(reg, Box::new(std::io::stdin()), None, policy)
-        } else {
-            crate::ops::open_demuxer_path(reg, path, policy)
-        }?;
-        self.apply(demux)
+    pub fn open(
+        &self,
+        reg: &Registry,
+        path: &str,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open_source(reg, path, stdin_source(path), policy)
     }
 
-    pub fn apply(self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
+    pub fn open_source(
+        &self,
+        reg: &Registry,
+        path: &str,
+        source: Option<Box<dyn ByteSource>>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.apply(open_input(self.raw.as_ref(), reg, path, source, policy)?)
+    }
+
+    fn apply(&self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
         let source = demux.header();
         let origin = source
             .start_time
