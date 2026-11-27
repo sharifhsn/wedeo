@@ -1,11 +1,16 @@
 //! Streaming AAC-LC encoder. Packet timestamps include the MDCT overlap (aacenc.c).
+mod bands;
+mod high_rate;
 mod lfe;
 mod program;
+mod quant;
 use program::{Added, Config};
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
+#[derive(Clone, Copy)]
 pub struct Factory {
+    cutoff: Option<u32>,
     force_pce: bool,
     pns: bool,
 }
@@ -13,6 +18,7 @@ pub struct Factory {
 impl Default for Factory {
     fn default() -> Self {
         Self {
+            cutoff: None,
             force_pce: false,
             pns: true,
         }
@@ -21,11 +27,20 @@ impl Default for Factory {
 
 impl Factory {
     pub fn from_options(options: &[(String, String)], ordinal: usize) -> Result<Self> {
+        Self::from_stream_options(options, ordinal, ordinal)
+    }
+
+    pub fn from_stream_options(
+        options: &[(String, String)],
+        stream: usize,
+        ordinal: usize,
+    ) -> Result<Self> {
         // FFmpeg applies the last matching output-stream option.
         let option = |key: &str| {
             options.iter().rev().find_map(|(name, value)| {
                 let (base, selector) = name.split_once(':').unwrap_or((name, ""));
                 let matches = matches!(selector, "" | "a")
+                    || selector.parse::<usize>().ok() == Some(stream)
                     || selector
                         .strip_prefix("a:")
                         .and_then(|s| s.parse::<usize>().ok())
@@ -58,7 +73,12 @@ impl Factory {
                 ));
             }
         };
+        let cutoff = option("cutoff")
+            .map(parse_cutoff)
+            .transpose()?
+            .filter(|&hz| hz != 0);
         Ok(Self {
+            cutoff,
             force_pce: boolean("aac_pce", false)?,
             pns: boolean("aac_pns", true)? && !mpeg2,
         })
@@ -104,8 +124,8 @@ impl EncoderFactory for Factory {
         let rate = a.sample_rate;
         let config = Config::new(rate, &a.channel_layout, a.bit_rate, self.force_pce)?;
         Ok(Box::new(Stream {
-            backend: Elements::new(&config, self.pns, channels as usize, rate),
-            pns: self.pns,
+            backend: Elements::new(&config, *self, channels as usize, rate),
+            factory: *self,
             channels: channels as u16,
             rate,
             id: track.id,
@@ -118,25 +138,111 @@ impl EncoderFactory for Factory {
     }
 }
 
-fn streaming_encoder(bitrate_bps: u32, pns: bool) -> AacEncoder {
+fn parse_cutoff(s: &str) -> Result<u32> {
+    let (value, unit) = s.strip_suffix(['k', 'K']).map_or((s, 1.), |v| (v, 1000.));
+    let hz = value
+        .parse::<f64>()
+        .ok()
+        .map(|v| v * unit)
+        .filter(|v| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(v))
+        .ok_or_else(|| Error::invalid_argument("aac", format!("invalid cutoff frequency {s}")))?;
+    Ok(hz.round_ties_even().max(0.) as u32)
+}
+
+/// Interpolate FFmpeg's AAC NMR bandwidth table using the complete program rate.
+fn high_bandwidth(bitrate: u32, channels: usize, rate: u32) -> u32 {
+    let share = bitrate / channels as u32;
+    let points = [
+        (24000, 14000),
+        (32000, 14000),
+        (48000, 15000),
+        (64000, 16000),
+        (96000, 19500),
+        (192000, 22000),
+    ];
+    let hz = points
+        .windows(2)
+        .find(|p| share <= p[1].0)
+        .map_or(22000, |p| {
+            let ((a, x), (b, y)) = (p[0], p[1]);
+            x + ((u64::from(share.saturating_sub(a)) * u64::from(y - x)) / u64::from(b - a)) as u32
+        });
+    hz.min(rate / 2)
+}
+
+fn long_sine() -> &'static [f32; rusty_aac::encode::LONG_N] {
+    use std::sync::OnceLock;
+    const N: usize = rusty_aac::encode::LONG_N;
+    static WINDOW: OnceLock<[f32; N]> = OnceLock::new();
+    WINDOW.get_or_init(|| {
+        std::array::from_fn(|n| ((n as f64 + 0.5) * std::f64::consts::PI / N as f64).sin() as f32)
+    })
+}
+
+enum Full {
+    Default(Box<AacEncoder>),
+    High(Box<high_rate::Encoder>),
+}
+impl Full {
+    fn push_pcm(&mut self, pcm: &[f32], channels: u16, rate: u32) -> rusty_aac::Result<()> {
+        match self {
+            Self::Default(backend) => backend.push_pcm(pcm, channels, rate),
+            Self::High(backend) => {
+                backend.push(pcm);
+                Ok(())
+            }
+        }
+    }
+    fn finish(&mut self) {
+        match self {
+            Self::Default(backend) => backend.finish(),
+            Self::High(backend) => backend.finish(),
+        }
+    }
+    fn next_packet(&mut self) -> rusty_aac::Result<rusty_aac::encode::EncodedPacket> {
+        match self {
+            Self::Default(backend) => backend.next_packet(),
+            Self::High(backend) => backend.next(),
+        }
+    }
+}
+fn streaming_encoder(
+    bitrate_bps: u32,
+    factory: Factory,
+    channels: usize,
+    rate: u32,
+    high_cutoff: u32,
+) -> Full {
+    // rusty_aac switches to its fixed 18 dB mask at 96 kb/s per channel.
+    // With that many bits, allocate quantizer steps against coded error directly.
+    if bitrate_bps / channels as u32 >= 96_000 {
+        return Full::High(Box::new(high_rate::Encoder::new(
+            rate,
+            channels,
+            bitrate_bps,
+            high_cutoff,
+        )));
+    }
     // Preserve precision in loud tonal bands when the frame budget is tight.
     // The backend applies this target only below 96 kb/s/channel in mono/stereo.
     let mut tuning = AacTuning::default();
     tuning.mask_smr_db = 36.0;
+    if let Some(hz) = factory.cutoff {
+        tuning.bandwidth = rusty_aac::Bandwidth::Hz(hz);
+    }
     let config = AacEncoderConfig {
         bitrate_bps,
-        pns,
+        pns: factory.pns,
         ..Default::default()
     };
     let mut encoder = AacEncoder::with_tuning(config, tuning);
     encoder.set_streaming(true);
-    encoder
+    Full::Default(Box::new(encoder))
 }
 
-// All elements use the same 1024-sample hop. A bed remains on the ordinary
-// streaming encoder; each added element owns its channel state and overlap.
+// All elements use the same 1024-sample hop and own their channel state and overlap.
 enum Coder {
-    Full(Box<AacEncoder>),
+    Full(Full),
     Lfe(lfe::Lfe),
 }
 
@@ -147,14 +253,17 @@ struct Lane {
 }
 
 struct Elements {
-    bed: AacEncoder,
+    bed: Full,
     bed_channels: Vec<usize>,
     bed_pcm: Vec<f32>,
     lanes: Vec<Lane>,
 }
 impl Elements {
-    fn new(config: &Config, pns: bool, channels: usize, rate: u32) -> Self {
+    fn new(config: &Config, factory: Factory, channels: usize, rate: u32) -> Self {
         let mut budget = config.bitrate;
+        let high_cutoff = factory
+            .cutoff
+            .unwrap_or_else(|| high_bandwidth(config.bitrate, channels, rate));
         let lanes: Vec<_> = config
             .added
             .iter()
@@ -162,7 +271,13 @@ impl Elements {
                 budget -= share;
                 let coder = match part {
                     Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share)),
-                    _ => Coder::Full(Box::new(streaming_encoder(share.max(1), pns))),
+                    _ => Coder::Full(streaming_encoder(
+                        share.max(1),
+                        factory,
+                        part.inputs().len(),
+                        rate,
+                        high_cutoff,
+                    )),
                 };
                 Lane {
                     coder,
@@ -171,11 +286,17 @@ impl Elements {
                 }
             })
             .collect();
-        let bed_channels = (0..channels)
+        let bed_channels: Vec<_> = (0..channels)
             .filter(|c| !lanes.iter().any(|lane| lane.part.inputs().contains(c)))
             .collect();
         Self {
-            bed: streaming_encoder(budget.max(1), pns),
+            bed: streaming_encoder(
+                budget.max(1),
+                factory,
+                bed_channels.len(),
+                rate,
+                high_cutoff,
+            ),
             bed_channels,
             bed_pcm: Vec::new(),
             lanes,
@@ -316,7 +437,7 @@ fn copy_elements(
 }
 struct Stream {
     backend: Elements,
-    pns: bool,
+    factory: Factory,
     channels: u16,
     rate: u32,
     id: TrackId,
@@ -377,7 +498,7 @@ impl Encoder for Stream {
             }
             RecvStatus::Eof => return Ok(RecvStatus::Eof),
         };
-        let delay = self.backend.bed.priming_samples();
+        let delay = rusty_aac::encode::FRAME_LEN as u32;
         let offset = coded.pts - i64::from(delay);
         let tb = Rational::new(1, self.rate as i32);
         let mut p = Packet::new(Buffer::from_slice(&coded.data), self.id, tb);
@@ -402,7 +523,7 @@ impl Encoder for Stream {
     fn flush(&mut self) {
         self.backend = Elements::new(
             &self.config,
-            self.pns,
+            self.factory,
             usize::from(self.channels),
             self.rate,
         );

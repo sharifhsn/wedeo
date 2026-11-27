@@ -1,12 +1,11 @@
 //! AAC-LC low-frequency element. As in FFmpeg's aacenc.c, use a
 //! sine-windowed long MDCT and code only the lowest scalefactor bands.
 use super::*;
-use rusty_aac::encode::{self, FRAME_LEN, LONG_N};
+use rusty_aac::encode::{self, FRAME_LEN};
 use std::collections::VecDeque;
 
 pub(super) struct Lfe {
     previous: Box<[f32; FRAME_LEN]>,
-    window: Vec<f32>,
     pending: VecDeque<f32>,
     bands: usize,
     lines: usize,
@@ -23,12 +22,8 @@ impl Lfe {
         } else {
             (1, 12)
         };
-        let window = (0..LONG_N)
-            .map(|n| ((n as f64 + 0.5) * std::f64::consts::PI / LONG_N as f64).sin() as f32)
-            .collect();
         Self {
             previous: Box::new([0.; FRAME_LEN]),
-            window,
             pending: VecDeque::new(),
             bands,
             lines,
@@ -67,7 +62,7 @@ impl Lfe {
         {
             *dst = value;
         }
-        let spectrum = encode::analyze_long(&self.previous, &current, &self.window);
+        let spectrum = encode::analyze_long(&self.previous, &current, super::long_sine());
         *self.previous = current;
 
         // abs(q) = floor((abs(X)/2^((gain-100)/4))^(3/4) + 0.4054).

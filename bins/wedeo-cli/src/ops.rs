@@ -2587,10 +2587,12 @@ fn build_transcode_graph(
                     opus_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &opus_config
                 } else if out_codec_id == CodecId::Aac {
-                    aac_config = wedeo::codecs::symphonia::aac_encoder::Factory::from_options(
-                        &req.codec_options,
-                        ordinal,
-                    )?;
+                    aac_config =
+                        wedeo::codecs::symphonia::aac_encoder::Factory::from_stream_options(
+                            &req.codec_options,
+                            out_id.0 as usize,
+                            ordinal,
+                        )?;
                     aac_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &aac_config
                 } else if out_codec_id == CodecId::Mp3 {

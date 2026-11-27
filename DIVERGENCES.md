@@ -11,7 +11,7 @@ The native MP4 reader parses the MPEG-4 AudioSpecificConfig in `esds`.
 For ordinary AAC-LC this supplies the actual channel layout even when
 the `mp4a` entry declares two channels for a mono track.
 
-The AAC-LC encoder uses rusty_aac 2.3.0 in streaming mode. The runtime
+The AAC-LC encoder uses the MDCT and spectral Huffman writer from rusty_aac 2.3.0. The runtime
 regression encodes 34 speaker layouts into MP4, Matroska and ADTS, then
 checks each decoded speaker against its own source signal. Coverage includes
 2.1, 3.1, 4.1, quad, front and back 6.1, 7.0, octagonal, standard 7.1, and both 7.1 wide layouts. Wedeo uses a
@@ -21,7 +21,7 @@ same side-surround inputs. Its default boxed 7.1 uses configuration 12, which
 exceeds the three-bit ADTS field, so the 7.1 ADTS reference uses
 `-aac_pce 1`.
 
-The FFmpeg interface accepts stream-specific `-aac_pce`, `-aac_pns` and
+The FFmpeg interface accepts stream-specific `-cutoff`, `-aac_pce`, `-aac_pns` and
 `-profile:a`. MPEG-2 LC disables perceptual noise substitution. Selecting
 an unsupported encoder profile returns an error before writing the output.
 
@@ -31,9 +31,14 @@ ADTS stream copy checks include reference-authored program configs through
 7.1, file-to-stdout and stdin-to-stdout. An encoder request for an unsupported
 speaker layout fails. ADTS with multiple raw data blocks or a midstream config
 change also fails. Encoding is qualified for AAC-LC. Full-range mono and paired elements use separate budgets in surround streams.
-Below 96 kb/s per channel the backend applies a 36 dB signal-to-mask target. Actual
+Below 96 kb/s per full-range element channel, the streaming backend applies a
+36 dB signal-to-mask target. At higher rates Wedeo brackets the quantizer gain
+against the measured Huffman cost, then refines individual bands by distortion
+reduction per added bit. It switches between long and short windows for attacks.
+The high-rate default bandwidth uses FFmpeg 9.1’s NMR cutoff table and the whole
+program bitrate. A positive `-cutoff` sets the requested bandwidth in Hz. Actual
 bitrate, unshifted sample-domain error and presentation lengths are measured
-separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height layouts through 7.1.6 and 9.1.4 use the CRC-protected PCE height extension. Nonadjacent top pairs use two single-channel elements to keep the intervening top center in the correct output position. Reference-authored 7.2.3 and 9.1.6 AAC can also be decoded and re-encoded from their complete PCEs, including the second LFE and elevated sides. For WAVE input with no stored speaker mask, the FFmpeg interface accepts `-ch_layout` before `-i`. Its `-guess_layout_max` option limits count-based guessing. ISO PCM sample entries carry the declared speaker order in the `chnl` box. MOV, AIFF and CAF retain representable assignments through Core Audio layout tags, bitmaps or ordered descriptions. An AAC decoder derives its final speaker order from the coded program. High-bitrate fidelity remains open.
+separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height layouts through 7.1.6 and 9.1.4 use the CRC-protected PCE height extension. Nonadjacent top pairs use two single-channel elements to keep the intervening top center in the correct output position. Reference-authored 7.2.3 and 9.1.6 AAC can also be decoded and re-encoded from their complete PCEs, including the second LFE and elevated sides. For WAVE input with no stored speaker mask, the FFmpeg interface accepts `-ch_layout` before `-i`. Its `-guess_layout_max` option limits count-based guessing. ISO PCM sample entries carry the declared speaker order in the `chnl` box. MOV, AIFF and CAF retain representable assignments through Core Audio layout tags, bitmaps or ordered descriptions. An AAC decoder derives its final speaker order from the coded program. The high-rate regression checks complete decoded signals, packet clocks, energy before a sudden onset and independent stream cutoffs. Perceptual equivalence remains unmeasured.
 
 The decoder also supports AAC Main, LTP, HE-AAC, HE-AACv2, LD and ELD without
 low-delay SBR. The CLI regression opens independent bitstreams, including
