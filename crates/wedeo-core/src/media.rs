@@ -755,6 +755,23 @@ bitflags! {
     }
 }
 
+/// Gapless counts for a complete contiguous AAC copy, taken from its sample
+/// index or an explicit gapless declaration consistent with the media duration.
+/// Clear this when clipping, filtering, or encoding the indexed packets.
+#[derive(Debug, Clone, Copy)]
+pub struct AacGapless {
+    pub priming: u32,
+    pub padding: u32,
+    pub presentation: u64,
+}
+impl AacGapless {
+    pub fn coded(self) -> Option<u64> {
+        self.presentation
+            .checked_add(u64::from(self.priming))?
+            .checked_add(u64::from(self.padding))
+    }
+}
+
 /// Complete description of one logical track within a container.
 #[derive(Debug, Clone)]
 pub struct TrackDescriptor {
@@ -766,6 +783,7 @@ pub struct TrackDescriptor {
     pub start_time: Timestamp,
     /// Complete interleaved sample frames in the first PCM packet, when known.
     pub first_pcm_packet_samples: Option<u32>,
+    pub indexed_aac_gapless: Option<AacGapless>,
     pub duration: i64,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
@@ -833,6 +851,7 @@ impl TrackDescriptor {
             duration: 0,
             start_time: Timestamp::NONE,
             first_pcm_packet_samples: None,
+            indexed_aac_gapless: None,
             nb_frames: None,
             language: None,
             disposition: TrackDisposition::empty(),

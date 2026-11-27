@@ -3002,31 +3002,25 @@ fn build_transcode_graph(
         ));
     }
 
+    let complete_copy = req.start_sec.is_none()
+        && req.duration_sec.is_none()
+        && req.input_audio_clip.is_none()
+        && req.input_graph.is_none()
+        && req.audio_encoder(0) == Some("copy")
+        && (copy_video || out_header.tracks.iter().all(|t| t.params.video().is_none()));
+    retain_gapless_copy(
+        &mut out_header,
+        complete_copy,
+        req.ffmpeg_input_clock.iter(),
+        &req.codec_options,
+    );
     apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     let sink: Box<dyn ByteSink> = match destination {
         Destination::File => Box::new(FileSink::create(&req.output)?),
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let muxer = if out_fmt == "latm" {
-        let interval = req
-            .codec_options
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "smc-interval")
-            .map(|(_, v)| {
-                v.parse::<u16>().map_err(|_| {
-                    Error::invalid_argument("latm", "smc-interval must be between 1 and 65535")
-                })
-            })
-            .transpose()?
-            .unwrap_or(20);
-        wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)?
-    } else if out_fmt == "mp3" {
-        wedeo::codecs::symphonia::mp3::create_muxer(sink, &req.codec_options)?
-    } else {
-        muxer_factory.create(sink)?
-    };
+    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink)?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
@@ -3546,6 +3540,7 @@ fn run_mixed_smart_cut(
 
 #[derive(Debug, Clone)]
 pub struct MuxReq {
+    pub(crate) codec_options: Vec<(String, String)>,
     pub(crate) input_clocks: Vec<crate::input_clock::InputClock>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
     pub no_video: bool,
@@ -3567,6 +3562,7 @@ impl MuxReq {
     pub fn new(output: impl Into<String>) -> Self {
         Self {
             input_clocks: Vec::new(),
+            codec_options: Vec::new(),
             stream_maps: Vec::new(),
             no_video: false,
             no_audio: false,
@@ -3640,6 +3636,110 @@ impl MuxReq {
             .and_then(JsonValue::as_bool)
             .unwrap_or(true);
         Ok(req)
+    }
+}
+
+fn retain_gapless_copy<'a>(
+    header: &mut ContainerHeader,
+    complete: bool,
+    clocks: impl Iterator<Item = &'a crate::input_clock::InputClock>,
+    options: &[(String, String)],
+) {
+    let mut keep_origin = options
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "avoid_negative_ts")
+        .is_some_and(|(_, v)| matches!(v.as_str(), "disabled" | "0"));
+    let mut shifted = false;
+    for c in clocks {
+        keep_origin |= c.keep_origin;
+        shifted |= c.offset_us != 0;
+    }
+    for track in &mut header.tracks {
+        if let Some(g) = track.indexed_aac_gapless {
+            let already_aligned = track.single_media_edit().is_some_and(|(delay, _)| {
+                track.params.audio().is_some_and(|a| {
+                    rescale_q(
+                        delay,
+                        track.time_base,
+                        Rational::new(1, a.sample_rate as i32),
+                    ) == i64::from(g.priming)
+                })
+            }) || g.priming == 0;
+            if !complete || shifted || (keep_origin && !already_aligned) {
+                track.indexed_aac_gapless = None;
+            }
+        }
+    }
+}
+
+fn mp4_fragmentation(options: &[(String, String)]) -> Option<bool> {
+    let mut flags = 0u8;
+    for (_, value) in options.iter().filter(|(k, _)| k == "movflags") {
+        let mut text = value.as_str();
+        if !text.starts_with(['+', '-']) {
+            flags = 0;
+        }
+        while !text.is_empty() {
+            let remove = text.starts_with('-');
+            text = text.strip_prefix(['+', '-']).unwrap_or(text);
+            let n = text.find(['+', '-']).unwrap_or(text.len());
+            let bit = match &text[..n] {
+                "faststart" => 1,
+                "empty_moov" => 2,
+                "frag_keyframe" => 4,
+                _ => 0,
+            };
+            if remove {
+                flags &= !bit;
+            } else {
+                flags |= bit;
+            }
+            text = &text[n..];
+        }
+    }
+    if flags & 6 != 0 {
+        Some(true)
+    } else if flags & 1 != 0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn configured_muxer(
+    factory: &dyn wedeo::core::MuxerFactory,
+    out_fmt: &str,
+    options: &[(String, String)],
+    sink: Box<dyn ByteSink>,
+) -> Result<Box<dyn wedeo::core::Muxer>> {
+    if out_fmt == "latm" {
+        let interval = options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "smc-interval")
+            .map(|(_, v)| {
+                v.parse::<u16>().map_err(|_| {
+                    Error::invalid_argument("latm", "smc-interval must be between 1 and 65535")
+                })
+            })
+            .transpose()?
+            .unwrap_or(20);
+        wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)
+    } else if out_fmt == "mp3" {
+        wedeo::codecs::symphonia::mp3::create_muxer(sink, options)
+    } else if matches!(out_fmt, "mp4" | "mov")
+        && let Some(fragmented) = mp4_fragmentation(options)
+    {
+        Ok(Box::new(
+            wedeo::formats::mp4::muxer::Mp4Muxer::with_fragmentation(
+                sink,
+                out_fmt == "mov",
+                fragmented,
+            ),
+        ))
+    } else {
+        factory.create(sink)
     }
 }
 
@@ -3783,6 +3883,12 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         out_header.tracks.push(out_track);
     }
 
+    retain_gapless_copy(
+        &mut out_header,
+        true,
+        req.input_clocks.iter(),
+        &req.codec_options,
+    );
     apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     for (k, v) in &req.tags {
         out_header.metadata.set(k, v);
@@ -3792,7 +3898,7 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
     }
 
     let sink = Box::new(FileSink::create(&req.output)?);
-    let muxer = muxer_factory.create(sink)?;
+    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
     for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {

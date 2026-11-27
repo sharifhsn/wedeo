@@ -43,7 +43,7 @@ pub use io::{
     MemorySource,
 };
 pub use media::{
-    Attachment, Chapter, CodecId, ContainerHeader, DataStreamParams, EditSegment,
+    AacGapless, Attachment, Chapter, CodecId, ContainerHeader, DataStreamParams, EditSegment,
     MasteringDisplayMeta, MediaType, MediaUnit, Metadata, Packet, PacketFlags, PositionedPlane,
     ReplayGain, SeekTarget, SideData, StreamParams, SubtitleEvent, SubtitleFormat, SubtitlePayload,
     SubtitleStreamParams, TimedData, TrackDescriptor, TrackDisposition, TrackId,

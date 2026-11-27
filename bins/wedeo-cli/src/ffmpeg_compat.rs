@@ -303,13 +303,11 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             {
                 let _ = next_arg(args, &mut i, s)?;
             }
-            "-movflags"
-            | "-max_muxing_queue_size"
+            "-max_muxing_queue_size"
             | "-threads"
             | "-progress"
             | "-fflags"
             | "-flags"
-            | "-avoid_negative_ts"
             | "-muxpreload"
             | "-muxdelay"
             | "-probesize"
@@ -534,7 +532,8 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k == "smc-interval"
                     || k.split(':').next() == Some("aac_rc")
             });
-        if raw_output.is_some()
+        if crate::ops::is_stdout_path(&out_path)
+            || raw_output.is_some()
             || transform
             || layouts.specified()
             || inputs.iter().any(|i| i.layouts.specified())
@@ -550,6 +549,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     if inputs.len() > 1 && complex.is_none() {
         let mut mux = MuxReq::new(out_path);
         mux.format = format;
+        mux.codec_options = codec_options;
         mux.tags = tags;
         mux.stream_tags = stream_tags;
         mux.chapters = chapters;

@@ -45,6 +45,8 @@ impl ProbeClock {
                     i64::from(a.block_align) * i64::from(a.sample_rate),
                 ))
             })
+        } else if t.indexed_aac_gapless.is_some() {
+            Some(t.duration)
         } else if let Some((d, e)) = edit {
             Some(t.duration.min(d.saturating_add(e.duration)))
         } else if format == "matroska" || t.duration <= 0 {

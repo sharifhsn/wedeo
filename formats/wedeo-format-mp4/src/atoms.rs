@@ -95,7 +95,9 @@ pub fn write_moov(
     chapters: &[Chapter],
 ) -> Vec<u8> {
     let duration_in_movie = |t: &TrackState| {
-        if fragmented || t.sample_count == 0 {
+        if (fragmented || t.sample_count == 0)
+            && (tracks.len() != 1 || t.indexed_aac_gapless.is_none())
+        {
             return 0;
         }
         if t.edit_list.is_empty() {
@@ -125,14 +127,25 @@ pub fn write_moov(
             fragmented,
         );
         moov_content.extend_from_slice(&trak);
+        // The freeform tag applies to the immediately preceding soundtrack in
+        // the MOV reader. Keep the original track order and a single movie udta.
+        if track.indexed_aac_gapless.is_some() {
+            moov_content.extend_from_slice(&write_udta(
+                metadata,
+                chapters,
+                track.indexed_aac_gapless,
+            ));
+        }
     }
 
     if fragmented {
         moov_content.extend_from_slice(&write_mvex(tracks));
     }
 
-    if !metadata.is_empty() || !chapters.is_empty() {
-        let udta = write_udta(metadata, chapters);
+    if (!metadata.is_empty() || !chapters.is_empty())
+        && tracks.iter().all(|t| t.indexed_aac_gapless.is_none())
+    {
+        let udta = write_udta(metadata, chapters, None);
         if !udta.is_empty() {
             moov_content.extend_from_slice(&udta);
         }
@@ -142,9 +155,13 @@ pub fn write_moov(
 }
 
 /// Build `udta` box containing iTunes `meta`/`ilst` tags and/or Nero `chpl` chapters.
-fn write_udta(metadata: &[(String, String)], chapters: &[Chapter]) -> Vec<u8> {
+fn write_udta(
+    metadata: &[(String, String)],
+    chapters: &[Chapter],
+    gap: Option<wedeo_core::AacGapless>,
+) -> Vec<u8> {
     let mut udta_content = Vec::new();
-    let meta = write_itunes_meta(metadata);
+    let meta = write_itunes_meta(metadata, gap);
     if !meta.is_empty() {
         udta_content.extend_from_slice(&meta);
     }
@@ -197,7 +214,10 @@ fn write_nero_chpl(chapters: &[Chapter]) -> Vec<u8> {
 }
 
 /// Build standard iTunes/MP4 `meta` -> `hdlr("mdir")` + `ilst` box.
-fn write_itunes_meta(metadata: &[(String, String)]) -> Vec<u8> {
+fn write_itunes_meta(
+    metadata: &[(String, String)],
+    gap: Option<wedeo_core::AacGapless>,
+) -> Vec<u8> {
     let mut ilst_content = Vec::new();
     for (k, v) in metadata {
         if v.is_empty() {
@@ -229,6 +249,18 @@ fn write_itunes_meta(metadata: &[(String, String)]) -> Vec<u8> {
             let data_box = mp4_box(b"data", &data_payload);
             ilst_content.extend_from_slice(&mp4_box(&tag_id, &data_box));
         }
+    }
+    if let Some(g) = gap {
+        let mut custom = full_box(b"mean", 0, 0, b"com.apple.iTunes");
+        custom.extend_from_slice(&full_box(b"name", 0, 0, b"iTunSMPB"));
+        let mut data = vec![0; 4]; // locale
+        let value = format!(
+            " 00000000 {:08X} {:08X} {:016X} 00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000",
+            g.priming, g.padding, g.presentation
+        );
+        data.extend_from_slice(value.as_bytes());
+        custom.extend_from_slice(&full_box(b"data", 0, 1, &data));
+        ilst_content.extend_from_slice(&mp4_box(b"----", &custom));
     }
     if ilst_content.is_empty() {
         return Vec::new();
@@ -473,7 +505,14 @@ fn write_mdia(track: &TrackState, fragmented: bool) -> Vec<u8> {
 }
 
 fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
-    let dur = if fragmented { 0 } else { track.duration_ts };
+    let dur = if fragmented {
+        track
+            .indexed_aac_gapless
+            .and_then(|g| g.coded())
+            .unwrap_or(0)
+    } else {
+        track.duration_ts
+    };
     let version = u8::from(dur > u64::from(u32::MAX));
     let mut c = Vec::with_capacity(32);
     if version == 1 {

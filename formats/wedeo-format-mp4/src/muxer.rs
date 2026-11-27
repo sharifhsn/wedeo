@@ -4,6 +4,7 @@
 //! - **Seekable sinks**: classic faststart `moov`-first MP4 (`ftyp` + `moov` + `mdat`).
 //! - **Non-seekable sinks** (pipes/streams): CMAF-ready fragmented MP4 (`ftyp` + `moov` [`mvex`/`trex`] + `moof`/`mdat` fragments).
 
+use std::io::{Seek, Write};
 use wedeo_core::{
     ByteSink, Chapter, CodecId, ColorDesc, ContainerHeader, EditSegment, Error, MediaType, Muxer,
     MuxerDescriptor, MuxerFactory, Packet, PacketFlags, Rational, Result, Rounding, StreamParams,
@@ -59,6 +60,8 @@ pub struct TrackState {
     pub cts_offsets: Vec<i32>,
     pub has_cts: bool,
     pub duration_ts: u64,
+    pub indexed_aac_gapless: Option<wedeo_core::AacGapless>,
+    fragment_delay: i64,
 
     // Fragmented MP4 tracking
     pub next_dts: i64,
@@ -82,6 +85,13 @@ pub struct FragmentTrackData {
     pub payload: Vec<u8>,
 }
 
+// Native faststart keeps at most 8 MiB of media payload in memory.
+// The sample index stays resident; WebAssembly has no local spill file.
+#[cfg(not(target_arch = "wasm32"))]
+type MediaSpool = tempfile::SpooledTempFile;
+#[cfg(target_arch = "wasm32")]
+type MediaSpool = std::io::Cursor<Vec<u8>>;
+
 /// Native ISOBMFF / MP4 / M4A muxer owning a `Box<dyn ByteSink>`.
 pub struct Mp4Muxer {
     quicktime: bool,
@@ -93,7 +103,8 @@ pub struct Mp4Muxer {
     fragmented: bool,
     ftyp_len: u64,
     // Seekable faststart buffer
-    mdat_buf: Vec<u8>,
+    mdat_buf: MediaSpool,
+    mdat_bytes: u64,
     // Fragmented MP4 state
     frag_seq: u32,
     fragment_origin: Option<(i64, Rational)>,
@@ -104,6 +115,7 @@ pub struct Mp4Muxer {
 impl Mp4Muxer {
     /// Create a new `Mp4Muxer` owning `sink`.
     pub fn new(sink: Box<dyn ByteSink>) -> Self {
+        let fragmented = !sink.is_seekable();
         Self {
             sink,
             quicktime: false,
@@ -111,14 +123,26 @@ impl Mp4Muxer {
             metadata: Vec::new(),
             chapters: Vec::new(),
             movie_timescale: 1000,
-            fragmented: false,
+            fragmented,
             ftyp_len: 0,
-            mdat_buf: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            mdat_buf: tempfile::spooled_tempfile(8 * 1024 * 1024),
+            #[cfg(target_arch = "wasm32")]
+            mdat_buf: MediaSpool::default(),
+            mdat_bytes: 0,
             frag_seq: 0,
             fragment_origin: None,
             frag_tracks: Vec::new(),
             frag_total_bytes: 0,
         }
+    }
+
+    /// Override the default layout selected from sink seekability.
+    pub fn with_fragmentation(sink: Box<dyn ByteSink>, quicktime: bool, fragmented: bool) -> Self {
+        let mut muxer = Self::new(sink);
+        muxer.quicktime = quicktime;
+        muxer.fragmented = fragmented;
+        muxer
     }
 
     fn find_track(&self, track_id: TrackId) -> Option<usize> {
@@ -276,14 +300,14 @@ impl Mp4Muxer {
             ));
         }
 
-        self.fragmented = !self.sink.is_seekable();
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if matches!(
-                track.codec_id,
-                CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
-            ) {
+            let den = if (self.fragmented && track.indexed_aac_gapless.is_some())
+                || matches!(
+                    track.codec_id,
+                    CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
+                ) {
                 u64::from(compute_timescale(track))
             } else if track.time_base.is_valid() {
                 track.time_base.den as u64
@@ -493,6 +517,8 @@ impl Mp4Muxer {
                 cts_offsets: Vec::new(),
                 has_cts: false,
                 duration_ts: 0,
+                indexed_aac_gapless: None,
+                fragment_delay: 0,
                 next_dts: 0,
             });
 
@@ -515,6 +541,9 @@ impl Mp4Muxer {
             .write_all(&ftyp)
             .map_err(|e| Error::io("mp4/muxer", &e))?;
 
+        if self.fragmented && !self.quicktime {
+            self.prepare_gapless_copy(header);
+        }
         if self.fragmented {
             let moov = atoms::write_moov(
                 &self.tracks,
@@ -530,6 +559,110 @@ impl Mp4Muxer {
 
         self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
         Ok(())
+    }
+
+    fn prepare_gapless_copy(&mut self, header: &ContainerHeader) {
+        // The iTunes tag belongs to one soundtrack. Keep independent audio
+        // tracks on their standard edit lists when the tag would be ambiguous.
+        let mut audio = header
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.params.audio().is_some());
+        let Some((index, desc)) = audio.next() else {
+            return;
+        };
+        if audio.next().is_some() {
+            return;
+        }
+        let Some(gap) = desc.indexed_aac_gapless else {
+            return;
+        };
+        let (delay, mut edit) = if desc.edit_list.is_empty() {
+            (
+                0,
+                EditSegment {
+                    media_time: wedeo_core::Timestamp::new(0),
+                    duration: desc.duration,
+                    time_base: desc.time_base,
+                    rate: Rational::new(1, 1),
+                },
+            )
+        } else if let Some(edit) = desc.single_media_edit() {
+            edit
+        } else {
+            return;
+        };
+        let Ok(presented) = i64::try_from(gap.presentation) else {
+            return;
+        };
+        let frame = self.tracks[index].audio_frame_samples;
+        let priming = i64::from(gap.priming);
+        let sample_tb = Rational::new(1, self.tracks[index].timescale as i32);
+        let delay = rescale_q(delay, desc.time_base, sample_tb);
+        edit.media_time = edit
+            .media_time
+            .rescale(edit.time_base, sample_tb, Rounding::NearInf);
+        edit.duration = rescale_q(edit.duration, edit.time_base, sample_tb);
+        edit.time_base = sample_tb;
+        if desc.codec_id != CodecId::Aac
+            || !(0..=priming).contains(&delay)
+            || edit.media_time.get() != Some(priming)
+            || presented <= 0
+            || edit.duration < presented
+            || gap.priming >= 16384
+            || gap.padding == 0
+            || gap.padding >= frame
+            || !gap
+                .coded()
+                .is_some_and(|n| n <= i64::MAX as u64 && n.is_multiple_of(u64::from(frame)))
+            || !desc
+                .params
+                .audio()
+                .is_some_and(|a| a.sample_rate == self.tracks[index].timescale)
+        {
+            return;
+        }
+
+        // iTunSMPB uses unsigned coded-sample time. Keep the original edit
+        // and shift the whole movie to the same nonnegative decode origin.
+        let empty = |duration| EditSegment {
+            media_time: wedeo_core::Timestamp::NONE,
+            duration,
+            time_base: sample_tb,
+            rate: Rational::new(1, 1),
+        };
+        for (i, track) in self.tracks.iter_mut().enumerate() {
+            if i == index {
+                track.indexed_aac_gapless = Some(gap);
+                track.edit_list.clear();
+                if priming > 0 {
+                    track.edit_list.push(empty(priming));
+                }
+                edit.duration = presented;
+                track.edit_list.push(edit);
+            } else if priming != delay {
+                if track.edit_list.is_empty() {
+                    track.fragment_delay = rescale_q(
+                        priming - delay,
+                        sample_tb,
+                        Rational::new(1, track.timescale as i32),
+                    );
+                } else if let Some(e) = track
+                    .edit_list
+                    .first_mut()
+                    .filter(|e| e.media_time.is_none())
+                {
+                    e.duration = e.duration.saturating_add(rescale_q(
+                        priming - delay,
+                        sample_tb,
+                        e.time_base,
+                    ));
+                } else {
+                    track.edit_list.insert(0, empty(priming - delay));
+                }
+            }
+        }
     }
 
     fn write_media_packet(&mut self, pkt: &Packet) -> Result<()> {
@@ -868,7 +1001,30 @@ impl Mp4Muxer {
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
+        let duration = if let Some(gap) = self.tracks[track_idx].indexed_aac_gapless {
+            let t = &mut self.tracks[track_idx];
+            let frame = t.audio_frame_samples;
+            let d = u64::try_from(dts).ok();
+            if frame == 0
+                || d != Some(t.duration_ts)
+                || t.duration_ts
+                    .checked_add(u64::from(frame))
+                    .is_none_or(|v| gap.coded().is_none_or(|n| v > n))
+            {
+                return Err(Error::invalid_data(
+                    "mp4/gapless",
+                    "packet differs from complete AAC copy index",
+                ));
+            }
+            t.duration_ts += u64::from(frame);
+            frame
+        } else {
+            duration
+        };
         if self.fragmented {
+            let dts = dts
+                .checked_add(self.tracks[track_idx].fragment_delay)
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment clock overflow"))?;
             // tfdt is unsigned. Preserve the relative A/V presentation clock
             // by shifting every track by the same negative decoder preroll.
             if dts < 0
@@ -904,8 +1060,14 @@ impl Mp4Muxer {
             self.frag_total_bytes += data.len();
             self.tracks[track_idx].next_dts = dts + i64::from(duration);
         } else {
-            let offset_in_mdat = self.mdat_buf.len() as u64;
-            self.mdat_buf.extend_from_slice(data);
+            let offset_in_mdat = self.mdat_bytes;
+            self.mdat_buf
+                .write_all(data)
+                .map_err(|e| Error::io("mp4/spool", &e))?;
+            self.mdat_bytes = self
+                .mdat_bytes
+                .checked_add(data.len() as u64)
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "media size overflow"))?;
 
             let track = &mut self.tracks[track_idx];
             track.sample_count += 1;
@@ -934,6 +1096,16 @@ impl Mp4Muxer {
         }
 
         if self.fragmented {
+            for t in &self.tracks {
+                if let Some(gap) = t.indexed_aac_gapless
+                    && Some(t.duration_ts) != gap.coded()
+                {
+                    return Err(Error::invalid_data(
+                        "mp4/gapless",
+                        "incomplete indexed AAC copy",
+                    ));
+                }
+            }
             self.flush_fragment()?;
             self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
             return Ok(());
@@ -1033,7 +1205,7 @@ impl Mp4Muxer {
             }
         }
 
-        let payload_len = self.mdat_buf.len() as u64;
+        let payload_len = self.mdat_bytes;
         let use_largesize = payload_len + 8 > u64::from(u32::MAX);
         let mdat_header_size = if use_largesize { 16u64 } else { 8u64 };
 
@@ -1063,8 +1235,10 @@ impl Mp4Muxer {
                 .map_err(|e| Error::io("mp4/muxer", &e))?;
         }
 
-        self.sink
-            .write_all(&self.mdat_buf)
+        self.mdat_buf
+            .rewind()
+            .map_err(|e| Error::io("mp4/spool", &e))?;
+        std::io::copy(&mut self.mdat_buf, &mut self.sink)
             .map_err(|e| Error::io("mp4/muxer", &e))?;
         self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
         Ok(())

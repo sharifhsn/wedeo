@@ -9,15 +9,18 @@ use std::{collections::VecDeque, io};
 
 use wedeo_core::{
     AudioStreamParams, BufByteSource, Buffer, ByteSource, ChannelLayout, Chapter, CodecId,
-    ColorDesc, ContainerHeader, DemuxPurpose, Demuxer, DemuxerDescriptor, DemuxerFactory, Error,
-    ErrorPolicy, HealthEvent, HealthIssue, Metadata, Packet, PacketFlags, PixelLayout, Rational,
-    RecvStatus, Result, SampleFormat, SeekTarget, SideData, StreamHealth, StreamParams, Timestamp,
-    TrackDescriptor, TrackDisposition, TrackId, VideoStreamParams, reduce, rescale_q,
+    ColorDesc, ContainerHeader, DemuxPurpose, Demuxer, DemuxerDescriptor, DemuxerFactory,
+    EditSegment, Error, ErrorPolicy, HealthEvent, HealthIssue, Metadata, Packet, PacketFlags,
+    PixelLayout, Rational, RecvStatus, Result, SampleFormat, SeekTarget, SideData, StreamHealth,
+    StreamParams, Timestamp, TrackDescriptor, TrackDisposition, TrackId, VideoStreamParams, reduce,
+    rescale_q,
 };
 
 #[path = "audio_sequence.rs"]
 mod audio_sequence;
 use audio_sequence::AudioSequence;
+#[path = "gapless.rs"]
+mod gapless;
 
 use crate::boxes::{self, ElstEntry, StsdEntry, Trex};
 
@@ -145,11 +148,15 @@ fn apply_audio_edit(
 ) -> Option<usize> {
     let edit = track.single_media_edit();
     let mut verify_end = None;
-    if let Some((_, media)) = edit.filter(|(_, m)| m.duration > 0) {
+    if let Some((_, media)) =
+        edit.filter(|(_, m)| m.duration > 0 || track.codec_id == CodecId::Aac && m.duration == 0)
+    {
         // mov_fix_index includes the entire packet crossing the out-point.
         let start = media.media_time.raw();
         let end = start.saturating_add(media.duration);
-        let stop = samples.partition_point(|s| s.dts < end);
+        let stop = samples
+            .partition_point(|s| s.dts < end)
+            .max(usize::from(media.duration == 0 && !samples.is_empty()));
         if purpose == DemuxPurpose::Verify {
             verify_end = Some(stop);
         } else {
@@ -685,9 +692,52 @@ impl Mp4Demuxer {
             desc.edit_list = tps
                 .elst
                 .iter()
-                .map(|e| e.to_edit_segment(timescale, movie_timescale, tps.duration))
+                .map(|e| {
+                    e.to_edit_segment(
+                        timescale,
+                        movie_timescale,
+                        if codec_id == CodecId::Aac && !is_fragmented {
+                            0
+                        } else {
+                            tps.duration
+                        },
+                    )
+                })
                 .collect();
 
+            if is_fragmented
+                && track_states.iter().filter(|t| t.is_audio()).count() == 1
+                && let Some(gap) = parsed_metadata
+                    .get("iTunSMPB")
+                    .and_then(|v| gapless::declared(v, &desc))
+            {
+                let start = i64::from(gap.priming);
+                if desc.edit_list.is_empty() {
+                    // With tag-only gapless signaling, packet timestamps start at
+                    // zero and the first audible sample is at the priming offset.
+                    if start > 0 {
+                        desc.edit_list.push(EditSegment {
+                            media_time: Timestamp::NONE,
+                            duration: start,
+                            time_base,
+                            rate: Rational::new(1, 1),
+                        });
+                    }
+                    desc.edit_list.push(EditSegment {
+                        media_time: Timestamp::new(start),
+                        duration: gap.presentation as i64,
+                        time_base,
+                        rate: Rational::new(1, 1),
+                    });
+                }
+                if let Some((delay, edit)) = desc.single_media_edit()
+                    && delay == start
+                    && edit.media_time.get() == Some(start)
+                    && edit.duration == gap.presentation as i64
+                {
+                    desc.indexed_aac_gapless = Some(gap);
+                }
+            }
             let sequence = if tps.is_audio() && !is_fragmented && tps.ctts.is_empty() {
                 AudioSequence::compile(&desc, &samples, pcm_indexed || linear_pcm_width.is_some())?
             } else {
@@ -1124,6 +1174,13 @@ impl Mp4Demuxer {
                 if self.is_fragmented && self.load_next_fragment()? {
                     continue;
                 }
+                if self.is_fragmented {
+                    for (desc, track) in self.header.tracks.iter().zip(&self.tracks) {
+                        if let Some(gap) = desc.indexed_aac_gapless {
+                            gapless::check_extent(gap, desc, &track.samples)?;
+                        }
+                    }
+                }
                 self.eof = true;
                 return Ok(RecvStatus::Eof);
             };
@@ -1258,6 +1315,9 @@ impl Mp4Demuxer {
                     }
                 }
             }
+            if self.is_fragmented {
+                gapless::trim_fragment(&self.header.tracks[track_idx], &mut pkt, self.probe_order);
+            }
             if !self.is_fragmented && last_presented {
                 let desc = &self.header.tracks[track_idx];
                 if (matches!(
@@ -1311,9 +1371,23 @@ impl Mp4Demuxer {
                     });
                 }
             }
+            if !self.is_fragmented
+                && let Some(last) = track.samples.last()
+            {
+                gapless::zero_span(
+                    &self.header.tracks[track_idx],
+                    last,
+                    &mut pkt,
+                    self.probe_order,
+                );
+            }
             if self.probe_order {
                 let desc = &self.header.tracks[track_idx];
-                if let Some((_, edit)) = desc.single_media_edit() {
+                // mov_fix_index marks preroll entries DISCARD only in the
+                // classic sample table. Fragment packets carry skip side data.
+                if !self.is_fragmented
+                    && let Some((_, edit)) = desc.single_media_edit()
+                {
                     let start = edit.media_time.raw();
                     if pts_val < start
                         && (desc.params.audio().is_none()
@@ -1429,6 +1503,23 @@ impl Demuxer for Mp4Demuxer {
             // Header probing may have read ahead on a fragmented or ambiguous
             // stream. Edit sequences only apply to nonfragmented indexed input.
             t.set_position(0, i64::MIN);
+        }
+        if !self.is_fragmented {
+            let desc = &mut self.header.tracks[id.0 as usize];
+            desc.indexed_aac_gapless = gapless::indexed(desc, &t.samples);
+            // The input movie timescale can round the edit past the last
+            // presented sample. Keep its actual end when the output stts
+            // expands the final AU to its full coded length.
+            if let Some(gap) = desc.indexed_aac_gapless
+                && let Some(a) = desc.params.audio()
+            {
+                let tb = Rational::new(1, a.sample_rate as i32);
+                if let Some(edit) = desc.edit_list.last_mut() {
+                    edit.time_base = tb;
+                    edit.media_time = Timestamp::new(i64::from(gap.priming));
+                    edit.duration = gap.presentation as i64;
+                }
+            }
         }
         Ok(())
     }
@@ -1912,6 +2003,7 @@ fn parse_meta_bytes(buf: &[u8], metadata: &mut Metadata) {
     }
 }
 
+// Read the iTunes freeform item only when both the namespace and name match.
 fn parse_ilst_bytes(buf: &[u8], metadata: &mut Metadata) {
     let mut off = 0usize;
     while off + 8 <= buf.len() {
@@ -1920,6 +2012,11 @@ fn parse_ilst_bytes(buf: &[u8], metadata: &mut Metadata) {
         let btype = &buf[off + 4..off + 8];
         if size < 8 || off + size > buf.len() {
             break;
+        }
+        if btype == b"----"
+            && let Some(value) = gapless::tag_value(&buf[off + 8..off + size])
+        {
+            metadata.set("iTunSMPB", value);
         }
         let key: Option<&str> = match btype {
             b"\xA9nam" => Some("title"),
