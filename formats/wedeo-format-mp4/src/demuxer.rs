@@ -711,6 +711,14 @@ impl Mp4Demuxer {
             {
                 gapless::apply_declared(&mut desc, value);
             }
+            if is_fragmented
+                && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
+                && desc
+                    .single_media_edit()
+                    .is_some_and(|(_, edit)| edit.duration == 0)
+            {
+                desc.audio_extent = Some(wedeo_core::AudioExtent::OpenEdit);
+            }
             let sequence = if tps.is_audio() && !is_fragmented && tps.ctts.is_empty() {
                 AudioSequence::compile(&desc, &samples, pcm_indexed || linear_pcm_width.is_some())?
             } else {
@@ -1292,7 +1300,10 @@ impl Mp4Demuxer {
                             .saturating_sub(edit.media_time.raw())
                             .saturating_add(delay);
                         let total = desc.duration.min(delay.saturating_add(edit.duration));
-                        if pts >= total && matches!(desc.codec_id, CodecId::Mp3 | CodecId::Mp2) {
+                        if pts >= total
+                            && matches!(desc.codec_id, CodecId::Mp3 | CodecId::Mp2)
+                            && (delay == 0 || pts >= delay.saturating_add(edit.duration))
+                        {
                             keep_ticks = 0;
                         } else if pts >= total {
                             keep_ticks = rescale_q(

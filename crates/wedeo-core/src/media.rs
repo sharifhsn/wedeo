@@ -772,7 +772,34 @@ pub struct AudioGapless {
 }
 pub type AacGapless = AudioGapless;
 
+/// Provenance of a track’s audio presentation extent.
+#[derive(Debug, Clone, Copy)]
+pub enum AudioExtent {
+    Pcm(u64),
+    Encoded(AudioGapless),
+    /// A fragmented track has an open edit whose duration is finalized at EOS.
+    OpenEdit,
+}
+
 impl AudioGapless {
+    /// Extent of fixed coded windows for an encoder with a known input count.
+    /// The muxer verifies this prediction against the emitted packets at EOS.
+    pub fn for_encode(input: u64, frame: u32, priming: u32, drain: u32) -> Option<Self> {
+        if input == 0 || frame == 0 {
+            return None;
+        }
+        let coded = input
+            .checked_add(u64::from(drain))?
+            .checked_next_multiple_of(u64::from(frame))?;
+        let after_priming = coded.checked_sub(u64::from(priming))?;
+        let presentation = input.min(after_priming);
+        Some(Self {
+            priming,
+            presentation,
+            padding: u32::try_from(after_priming - presentation).ok()?,
+        })
+    }
+
     pub fn coded(self) -> Option<u64> {
         self.presentation
             .checked_add(u64::from(self.priming))?
@@ -793,6 +820,7 @@ pub struct TrackDescriptor {
     pub first_pcm_packet_samples: Option<u32>,
     pub indexed_aac_gapless: Option<AacGapless>,
     pub indexed_mpeg_audio_gapless: Option<AudioGapless>,
+    pub audio_extent: Option<AudioExtent>,
     pub duration: i64,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
@@ -877,6 +905,7 @@ impl TrackDescriptor {
             first_pcm_packet_samples: None,
             indexed_aac_gapless: None,
             indexed_mpeg_audio_gapless: None,
+            audio_extent: None,
             nb_frames: None,
             language: None,
             disposition: TrackDisposition::empty(),

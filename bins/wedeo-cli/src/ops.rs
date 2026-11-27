@@ -2960,6 +2960,21 @@ fn build_transcode_graph(
                         .map_err(|_| Error::invalid_argument("adpcm", "invalid trellis depth"))?;
                     encoder.set_trellis(depth)?;
                 }
+                // Filters, clips and resampling can change the submitted sample count.
+                if out_fmt == "mp4"
+                    && !src.decoded
+                    && ap.sample_rate == dst_sr
+                    && req.input_graph.is_none()
+                    && src.input_clip.is_none()
+                    && req.output_audio_clip.is_none()
+                    && trim_clip.is_none()
+                    && filter.is_none()
+                    && let Some(wedeo::core::AudioExtent::Pcm(samples)) = in_track.audio_extent
+                {
+                    out_track.audio_extent = encoder
+                        .gapless_for_input(samples)
+                        .map(wedeo::core::AudioExtent::Encoded);
+                }
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Audio(ref mut ap_mut) = out_track.params {
                     if out_codec_id == CodecId::Vorbis {

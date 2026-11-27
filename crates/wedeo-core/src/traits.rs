@@ -259,6 +259,10 @@ pub struct EncoderDescriptor {
 pub trait Encoder: Send {
     /// Codec configuration record (`avcC`, `hvcC`, `av1C`, `AudioSpecificConfig`), ready after `open`.
     fn extradata(&self) -> &[u8];
+    /// Predicted coded extent for exactly this many submitted PCM sample frames.
+    fn gapless_for_input(&self, _samples: u64) -> Option<crate::AudioGapless> {
+        None
+    }
     /// Set the trellis depth for subsequently encoded ADPCM blocks (zero selects the ordinary encoder).
     fn set_trellis(&mut self, depth: u8) -> Result<()> {
         if depth == 0 {

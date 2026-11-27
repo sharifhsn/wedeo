@@ -679,6 +679,17 @@ impl WavDemuxer {
         let nb_channels = u64::from(audio.channel_layout.nb_channels);
         let adpcm = wedeo_syntax::adpcm::WavBlock::from_audio(track.codec_id, audio)?;
 
+        if let Some(width) = track.codec_id.pcm_coded_bytes()
+            && data_size != u64::MAX
+            && block_align > 0
+            && block_align as u64 == width as u64 * nb_channels
+            && data_size.is_multiple_of(block_align as u64)
+        {
+            // Like wavdec, prefer exact linear payload geometry to a fact
+            // count, which can describe channel samples instead of frames.
+            sample_count = data_size / block_align as u64;
+            track.audio_extent = Some(wedeo_core::AudioExtent::Pcm(sample_count));
+        }
         if sample_count == 0 && data_size != u64::MAX && block_align > 0 && nb_channels > 0 {
             sample_count = adpcm.map_or(data_size / block_align as u64, |block| {
                 block.packet_frames(data_size)

@@ -320,6 +320,14 @@ impl Stream {
     }
 }
 impl Encoder for Stream {
+    fn gapless_for_input(&self, samples: u64) -> Option<AudioGapless> {
+        AudioGapless::for_encode(
+            samples,
+            self.head.version.samples_per_frame() as u32,
+            DELAY as u32,
+            2 * GRANULE as u32,
+        )
+    }
     fn extradata(&self) -> &[u8] {
         &[]
     }

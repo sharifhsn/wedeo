@@ -48,7 +48,11 @@ impl PcmReader {
         let offset = source.tell();
         header.start_time = Timestamp::new(0);
         if let Some(bytes) = declared.or_else(|| source.size_hint()?.checked_sub(offset)) {
-            track.duration = i64::try_from(bytes / u64::from(align)).unwrap_or(i64::MAX);
+            let samples = bytes / u64::from(align);
+            track.duration = i64::try_from(samples).unwrap_or(i64::MAX);
+            if bytes.is_multiple_of(u64::from(align)) {
+                track.audio_extent = Some(AudioExtent::Pcm(samples));
+            }
             header.duration = Some(rescale_q(track.duration, tb, TIME_BASE_Q));
         }
         header.tracks.push(track);

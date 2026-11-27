@@ -164,7 +164,19 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
     let Some(audio) = desc.params.audio() else {
         return;
     };
-    if edit.duration <= 0 || audio.sample_rate == 0 || audio.frame_size == 0 {
+    if audio.sample_rate == 0 || audio.frame_size == 0 {
+        return;
+    }
+    if edit.duration == 0 {
+        if !report
+            && pkt.time_base == Rational::new(1, audio.sample_rate as i32)
+            && (0..i64::from(audio.frame_size)).contains(&pkt.duration)
+        {
+            pkt.side_data.push(SideData::SampleTrim {
+                skip_start: 0,
+                skip_end: audio.frame_size - pkt.duration as u32,
+            });
+        }
         return;
     }
     let remaining = edit

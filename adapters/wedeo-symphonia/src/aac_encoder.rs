@@ -529,6 +529,9 @@ struct Stream {
 }
 
 impl Encoder for Stream {
+    fn gapless_for_input(&self, samples: u64) -> Option<AudioGapless> {
+        AudioGapless::for_encode(samples, rusty_aac::encode::FRAME_LEN as u32, 1024, 1024)
+    }
     fn extradata(&self) -> &[u8] {
         &self.config.header
     }
