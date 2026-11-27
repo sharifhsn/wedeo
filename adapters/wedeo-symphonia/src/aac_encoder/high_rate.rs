@@ -163,6 +163,14 @@ impl Encoder {
         }));
     }
 
+    pub fn apply_abr(&mut self, setting: super::abr::Setting) {
+        if let Some(model) = &mut self.quality {
+            model.abr = Some(setting);
+        }
+    }
+    pub fn short_window(&self) -> bool {
+        self.seq == Window::Short
+    }
     pub fn finish(&mut self) {
         self.finished = true;
     }

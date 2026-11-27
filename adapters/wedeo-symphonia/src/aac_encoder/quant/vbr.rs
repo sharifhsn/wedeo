@@ -71,6 +71,21 @@ impl Trellis {
             simd: fearless_simd::Level::new().as_avx2(),
         }
     }
+    fn bits(&self, gains: &[u8]) -> usize {
+        let mut bits = 0;
+        let mut previous = None;
+        for (row, &gain) in self.rows.iter().zip(gains).filter(|(r, _)| !r.is_empty()) {
+            let choice = &row[row
+                .binary_search_by_key(&gain, |p| p.gain)
+                .expect("solved gain is on the grid")];
+            if let Some(last) = previous {
+                bits += usize::from(SF_BITS[(60 + i16::from(gain) - i16::from(last)) as usize]);
+            }
+            bits += choice.bits as usize;
+            previous = Some(gain);
+        }
+        bits
+    }
     fn solve(&mut self, lambda: f64, gains: &mut [u8]) -> (f64, usize) {
         let mut previous: &[Choice] = &[];
         for (i, row) in self.rows.iter().enumerate().filter(|(_, r)| !r.is_empty()) {
@@ -197,6 +212,37 @@ fn search(
     result
 }
 
+fn coded_bits(slots: &[Trellis], gains: &[u8], bands: usize) -> usize {
+    slots
+        .iter()
+        .zip(gains.chunks_exact(bands))
+        .map(|(s, g)| s.bits(g))
+        .sum()
+}
+
+/// Search toward a finer point only. The upper bound is already known
+/// to fit, including when a discrete scalefactor step overshoots the fill.
+fn fill_bits(
+    slots: &mut [Trellis],
+    gains: &mut [u8],
+    bands: usize,
+    fill: usize,
+    mut lo: f64,
+    mut hi: f64,
+) -> f64 {
+    for _ in 0..7 {
+        let mid = f64::midpoint(lo, hi);
+        evaluate(slots, gains, bands, mid.exp2());
+        if coded_bits(slots, gains, bands) > fill {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    evaluate(slots, gains, bands, hi.exp2());
+    hi.exp2()
+}
+
 /// Solve against the actual reconstructed noise in each active band. The
 /// coarse grid locates the operating point; the unit-step pass includes
 /// the exact differential scalefactor costs around that solution.
@@ -209,6 +255,9 @@ pub(in crate::aac_encoder) fn encode_quality(
     model: &mut crate::aac_encoder::quality::Model,
     last_gain: &mut u8,
 ) -> BitWriter {
+    let cap = model.abr.map_or(cap, |setting| {
+        cap.min(setting.headroom_per_channel.saturating_mul(input.len()))
+    });
     let tables = Tables::get();
     let bands = offsets.len() - 1;
     let spectra: Vec<_> = input.iter().map(|s| Spectrum::new(s, offsets)).collect();
@@ -268,8 +317,28 @@ pub(in crate::aac_encoder) fn encode_quality(
             iterations = 6;
         }
     }
-    let (seed, _, n) = search(&mut coarse, &mut gains, bands, target, bounds, iterations);
+    let (mut seed, _, n) = search(&mut coarse, &mut gains, bands, target, bounds, iterations);
     if n > 0 {
+        let wide_fill = model
+            .abr
+            .is_some_and(|setting| setting.widen_grid && setting.deficit > 0.);
+        let fill = if wide_fill {
+            let demand = coded_bits(&coarse, &gains, bands);
+            let fill = model.fill_budget(demand, input.len()).min(cap);
+            if demand < fill {
+                seed = fill_bits(
+                    &mut coarse,
+                    &mut gains,
+                    bands,
+                    fill,
+                    seed.log2() - 6.,
+                    seed.log2(),
+                );
+            }
+            fill
+        } else {
+            0
+        };
         let mut fine = make_rows(Some(&gains));
         let center = seed.log2();
         let (lambda, stat, count) = search(
@@ -280,13 +349,35 @@ pub(in crate::aac_encoder) fn encode_quality(
             (center - 5., center + 5.),
             8,
         );
-        let smoothed = model.operating_lambda(seq, lambda, stat, count);
+        let mut smoothed = model.operating_lambda(seq, lambda, stat, count);
         if smoothed != lambda {
             let (achieved, _) = evaluate(&mut fine, &mut gains, bands, smoothed);
             // A previous loud frame must not force current transient detail
             // above its mask. Retain the finer point when the slew would do so.
             if smoothed > lambda && achieved > target + 0.5 {
+                smoothed = lambda;
                 evaluate(&mut fine, &mut gains, bands, lambda);
+            }
+        }
+        let fill = if !wide_fill && model.abr.is_some() {
+            model
+                .fill_budget(coded_bits(&fine, &gains, bands), input.len())
+                .min(cap)
+        } else {
+            fill
+        };
+        if fill > 0 && coded_bits(&fine, &gains, bands) < fill {
+            let hi = smoothed.log2();
+            let lo = (hi - 6.)
+                .max(
+                    model
+                        .last_lambda
+                        .map_or(f64::NEG_INFINITY, |l| (l / 1.6).log2()),
+                )
+                .min(hi);
+            let chosen = fill_bits(&mut fine, &mut gains, bands, fill, lo, hi);
+            if seq != Window::Short {
+                model.last_lambda = Some(chosen);
             }
         }
     }

@@ -64,6 +64,14 @@ pub(super) struct Quality {
 }
 
 impl Quality {
+    pub fn average(target: f64) -> Self {
+        Self {
+            ratio: target.exp2(),
+            bandwidth_rate: 0,
+            psy_rate_factor: 1.,
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Option<Self>> {
         let q = number(text)
             .ok_or_else(|| Error::invalid_argument("aac", format!("invalid AAC quality {text}")))?;
@@ -161,6 +169,8 @@ struct History {
     quiet: Vec<f64>,
 }
 pub(super) struct Model {
+    pub abr: Option<super::abr::Setting>,
+    average_demand: f64,
     quality: Quality,
     long: Grid,
     short: Grid,
@@ -272,6 +282,8 @@ impl Model {
     ) -> Self {
         Self {
             quality,
+            abr: None,
+            average_demand: 0.,
             long: Grid::new(
                 bands::long(rate),
                 rate,
@@ -379,7 +391,23 @@ impl Model {
             .collect()
     }
     pub fn target(&self) -> f64 {
-        self.quality.ratio.log2()
+        self.abr
+            .map_or_else(|| self.quality.ratio.log2(), |setting| setting.target)
+    }
+    pub fn fill_budget(&mut self, demand: usize, channels: usize) -> usize {
+        let Some(setting) = self.abr else {
+            return 0;
+        };
+        if self.average_demand == 0. {
+            self.average_demand = demand as f64;
+        }
+        self.average_demand += 0.01 * (demand as f64 - self.average_demand);
+        if setting.deficit == 0. || demand == 0 {
+            return 0;
+        }
+        let shape = (demand as f64 / self.average_demand).clamp(0.6, 1.7);
+        (setting.mean_per_channel * channels as f64 * ((1. + setting.deficit) * shape).min(1.5))
+            as usize
     }
     pub fn operating_lambda(&mut self, w: Window, lambda: f64, stat: f64, bands: usize) -> f64 {
         let mut result = lambda;

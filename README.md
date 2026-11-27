@@ -64,6 +64,13 @@ The source-built CLI varies the AAC bitrate with the audio. A higher
 wedeo ffmpeg -i input.wav -c:a aac -q:a 2 output.m4a
 ```
 
+For an average bitrate over the recording, give AAC a bitrate and select
+`abr`. The encoder uses more bits on demanding passages.
+
+```sh
+wedeo ffmpeg -i input.wav -c:a aac -b:a 160k -aac_rc abr output.m4a
+```
+
 ### Produce two soundtracks from one pipe
 
 The source-built CLI can decode a WAV from stdin once and send the same samples to two filters.

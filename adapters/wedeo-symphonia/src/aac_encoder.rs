@@ -1,4 +1,5 @@
 //! Streaming AAC-LC encoder. Packet timestamps include the MDCT overlap (aacenc.c).
+mod abr;
 mod bands;
 mod high_rate;
 mod lfe;
@@ -14,6 +15,7 @@ pub struct Factory {
     cutoff: Option<u32>,
     quality: Option<quality::Quality>,
     adts: bool,
+    average_rate: bool,
     force_pce: bool,
     pns: bool,
 }
@@ -24,6 +26,7 @@ impl Default for Factory {
             cutoff: None,
             quality: None,
             adts: false,
+            average_rate: false,
             force_pce: false,
             pns: true,
         }
@@ -86,8 +89,22 @@ impl Factory {
             .map(quality::Quality::parse)
             .transpose()?
             .flatten();
+        let average_rate = match option("aac_rc") {
+            None | Some("0" | "cbr") => false,
+            Some("1" | "abr") => true,
+            Some(value) => {
+                quality::number(value)
+                    .filter(|n| (0.0..=1.0).contains(n))
+                    .ok_or_else(|| {
+                        Error::invalid_argument("aac", format!("invalid aac_rc value {value}"))
+                    })?
+                    .round_ties_even()
+                    == 1.0
+            }
+        };
         Ok(Self {
             cutoff,
+            average_rate,
             quality,
             adts: false,
             force_pce: boolean("aac_pce", false)?,
@@ -196,6 +213,9 @@ enum Full {
     High(Box<high_rate::Encoder>),
 }
 impl Full {
+    fn short_window(&self) -> bool {
+        matches!(self,Self::High(enc) if enc.short_window())
+    }
     fn push_pcm(&mut self, pcm: &[f32], channels: u16, rate: u32) -> rusty_aac::Result<()> {
         match self {
             Self::Default(backend) => backend.push_pcm(pcm, channels, rate),
@@ -211,10 +231,18 @@ impl Full {
             Self::High(backend) => backend.finish(),
         }
     }
-    fn next_packet(&mut self) -> rusty_aac::Result<rusty_aac::encode::EncodedPacket> {
+    fn next_packet(
+        &mut self,
+        setting: Option<abr::Setting>,
+    ) -> rusty_aac::Result<rusty_aac::encode::EncodedPacket> {
         match self {
             Self::Default(backend) => backend.next_packet(),
-            Self::High(backend) => backend.next(),
+            Self::High(backend) => {
+                if let Some(setting) = setting {
+                    backend.apply_abr(setting);
+                }
+                backend.next()
+            }
         }
     }
 }
@@ -269,6 +297,7 @@ struct Lane {
 }
 
 struct Elements {
+    abr: Option<abr::Controller>,
     bed: Full,
     bed_channels: Vec<usize>,
     bed_pcm: Vec<f32>,
@@ -277,6 +306,25 @@ struct Elements {
 impl Elements {
     fn new(config: &Config, factory: Factory, channels: usize, rate: u32) -> Self {
         let high_cutoff = factory.cutoff.unwrap_or_else(|| {
+            let share = config.bitrate / channels as u32;
+            if factory.average_rate && factory.quality.is_none() && share < 24000 {
+                // The NMR table starts at 24 kb/s/channel. Below it aacenc.c
+                // falls back to AAC_CUTOFF_FROM_BITRATE from psymodel.h.
+                let b = if factory.pns {
+                    share * 115 / 100
+                } else {
+                    share
+                };
+                if b == 0 {
+                    return rate / 2;
+                }
+                return (b / 5)
+                    .max((b * 15 / 32).saturating_sub(5500))
+                    .min(3000 + b / 4)
+                    .min(12000 + b / 16)
+                    .max(8000)
+                    .min(rate / 2);
+            }
             high_bandwidth(
                 factory.quality.map_or(config.bitrate, |q| {
                     q.bandwidth_rate.saturating_mul(channels as u32)
@@ -285,12 +333,20 @@ impl Elements {
                 rate,
             )
         });
+        let abr = (factory.average_rate && factory.quality.is_none())
+            .then(|| abr::Controller::new(config.bitrate, rate, channels));
+        let operating_quality = factory
+            .quality
+            .or_else(|| abr.as_ref().map(abr::Controller::quality));
         // In QSCALE mode aacpsy.c uses half the complete program's nominal
         // bitrate as the reference for its band masking parameters.
         let model = |ch| {
-            factory
-                .quality
-                .map(|q| quality::Model::new(q, rate, config.bitrate / 2, high_cutoff, ch))
+            let reference_rate = if abr.is_some() {
+                config.bitrate / channels as u32
+            } else {
+                config.bitrate / 2
+            };
+            operating_quality.map(|q| quality::Model::new(q, rate, reference_rate, high_cutoff, ch))
         };
         let full =
             |budget, ch| streaming_encoder(budget, factory, ch, rate, high_cutoff, model(ch));
@@ -299,7 +355,14 @@ impl Elements {
             .iter()
             .map(|&(part, share)| {
                 let coder = match part {
-                    Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share, model(1))),
+                    // A 1–3-band LFE is too small to estimate the program's
+                    // mean noise-to-mask statistic. Keep its dedicated spectral
+                    // budget in ABR, and charge its actual bits to the controller.
+                    Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(
+                        rate,
+                        share,
+                        if abr.is_some() { None } else { model(1) },
+                    )),
                     _ => Coder::Full(full(share, part.inputs().len())),
                 };
                 Lane {
@@ -314,6 +377,7 @@ impl Elements {
             .collect();
         Self {
             bed: full(config.bed, bed_channels.len()),
+            abr,
             bed_channels,
             bed_pcm: Vec::new(),
             lanes,
@@ -368,13 +432,16 @@ impl Elements {
         }
     }
     fn next(&mut self) -> Result<RecvStatus<rusty_aac::encode::EncodedPacket>> {
-        let mut bed = match self.bed.next_packet() {
+        let setting = self.abr.as_ref().map(abr::Controller::setting);
+        let mut bed = match self.bed.next_packet(setting) {
             Ok(p) => p,
             Err(rusty_aac::Error::Again) => return Ok(RecvStatus::NeedMore),
             Err(rusty_aac::Error::Eof) => {
                 for lane in &mut self.lanes {
                     let drained = match &mut lane.coder {
-                        Coder::Full(enc) => matches!(enc.next_packet(), Err(rusty_aac::Error::Eof)),
+                        Coder::Full(enc) => {
+                            matches!(enc.next_packet(None), Err(rusty_aac::Error::Eof))
+                        }
                         Coder::Lfe(enc) => enc.is_drained(),
                     };
                     if !drained {
@@ -394,7 +461,7 @@ impl Elements {
                     Coder::Lfe(enc) => enc.element(tag, &mut out)?,
                     Coder::Full(enc) => {
                         let other = enc
-                            .next_packet()
+                            .next_packet(setting)
                             .map_err(|e| Error::internal("aac", e.to_string()))?;
                         if other.pts != bed.pts || other.duration != bed.duration {
                             return Err(Error::internal(
@@ -412,6 +479,14 @@ impl Elements {
             }
             out.write(7, 3);
             bed.data = out.into_bytes();
+        }
+        if let Some(abr) = &mut self.abr {
+            let short = self.bed.short_window()
+                || self
+                    .lanes
+                    .iter()
+                    .any(|lane| matches!(&lane.coder,Coder::Full(f) if f.short_window()));
+            abr.observe(bed.data.len() * 8, short);
         }
         Ok(RecvStatus::Ready(bed))
     }

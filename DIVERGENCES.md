@@ -43,6 +43,13 @@ reduction per added bit. It switches between long and short windows for attacks.
 The high-rate default bandwidth uses FFmpeg 9.1’s NMR cutoff table and the whole
 program bitrate. A positive `-cutoff` sets the requested bandwidth in Hz.
 
+With `-aac_rc abr`, the AAC-LC encoder adjusts its noise target using the
+actual size of each complete access unit across all channels. Quieter sections
+can save bits for harder sections. The controller limits debt and corrects
+the target gradually, so a short interval can differ from the requested mean.
+`-aac_rc cbr` selects the ordinary bitrate path. A nonnegative `-q:a` selects
+quality mode in either setting.
+
 For AAC, `-q:a`, `-aq` and `-qscale:a` request variable-rate quality encoding.
 Higher positive values lower the target noise relative to the masking threshold.
 A coarse and fine scalefactor trellis compares reconstructed spectral error,

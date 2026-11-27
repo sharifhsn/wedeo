@@ -155,7 +155,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 if let Some((key, _)) = codec_options.iter().find(|(k, _)| {
                     matches!(
                         k.split(':').next(),
-                        Some("bits_per_raw_sample" | "frame_size" | "q")
+                        Some("bits_per_raw_sample" | "frame_size" | "q" | "aac_rc")
                     )
                 }) {
                     return Err(Error::invalid_argument(
@@ -467,6 +467,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k.starts_with("c:a:")
                     || k == "q"
                     || k.starts_with("q:a")
+                    || k.split(':').next() == Some("aac_rc")
             });
         if transform || layouts.specified() || inputs.iter().any(|i| i.layouts.specified()) {
             complex = Some(Box::new(crate::complex_audio::Request {
