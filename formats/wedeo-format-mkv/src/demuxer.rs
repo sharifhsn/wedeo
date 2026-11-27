@@ -196,7 +196,9 @@ impl MkvDemuxer {
                     t.time_base,
                     Rounding::NearInf,
                 );
-                self.header.tracks[packet.track_id.0 as usize].start_time = first;
+                let t = &mut self.header.tracks[packet.track_id.0 as usize];
+                t.start_time = first;
+                t.observe_first_pcm_packet(packet.len() as u64);
                 origins.swap_remove(i);
             }
             bytes += packet.len();

@@ -98,6 +98,27 @@ pub enum CodecId {
 }
 
 impl CodecId {
+    /// Bytes per coded PCM sample per channel, including G.711.
+    pub const fn pcm_coded_bytes(self) -> Option<usize> {
+        match self {
+            CodecId::PcmS8 | CodecId::PcmU8 | CodecId::PcmAlaw | CodecId::PcmMulaw => Some(1),
+            CodecId::PcmS16le | CodecId::PcmS16be | CodecId::PcmU16le | CodecId::PcmU16be => {
+                Some(2)
+            }
+            CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmU24le | CodecId::PcmU24be => {
+                Some(3)
+            }
+            CodecId::PcmS32le
+            | CodecId::PcmS32be
+            | CodecId::PcmU32le
+            | CodecId::PcmU32be
+            | CodecId::PcmF32le
+            | CodecId::PcmF32be => Some(4),
+            CodecId::PcmF64le | CodecId::PcmF64be => Some(8),
+            _ => None,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -659,6 +680,8 @@ pub struct TrackDescriptor {
     pub time_base: Rational,
     /// First presentation timestamp in the track time base, when known.
     pub start_time: Timestamp,
+    /// Complete interleaved sample frames in the first PCM packet, when known.
+    pub first_pcm_packet_samples: Option<u32>,
     pub duration: i64,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
@@ -669,6 +692,18 @@ pub struct TrackDescriptor {
 }
 
 impl TrackDescriptor {
+    /// Record packet geometry independently of a codec's fixed frame size.
+    pub fn observe_first_pcm_packet(&mut self, bytes: u64) {
+        if let Some(width) = self.codec_id.pcm_coded_bytes()
+            && let Some(a) = self.params.audio()
+        {
+            let stride = width as u64 * u64::from(a.channel_layout.nb_channels);
+            if stride != 0 && bytes.is_multiple_of(stride) && bytes != 0 {
+                self.first_pcm_packet_samples = u32::try_from(bytes / stride).ok();
+            }
+        }
+    }
+
     /// One normal-rate media segment preceded by optional empty edits.
     /// Return presentation delay and the segment, all in track time-base ticks.
     pub fn single_media_edit(&self) -> Option<(i64, EditSegment)> {
@@ -713,6 +748,7 @@ impl TrackDescriptor {
             time_base,
             duration: 0,
             start_time: Timestamp::NONE,
+            first_pcm_packet_samples: None,
             nb_frames: None,
             language: None,
             disposition: TrackDisposition::empty(),

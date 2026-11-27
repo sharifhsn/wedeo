@@ -188,19 +188,7 @@ pub const fn codec_id_to_sample_format(id: CodecId) -> Option<SampleFormat> {
 /// Coded byte size of a single channel sample in the compressed PCM bitstream.
 #[inline]
 pub const fn coded_bytes_per_sample(id: CodecId) -> Option<usize> {
-    match id {
-        CodecId::PcmS8 | CodecId::PcmU8 | CodecId::PcmAlaw | CodecId::PcmMulaw => Some(1),
-        CodecId::PcmS16le | CodecId::PcmS16be | CodecId::PcmU16le | CodecId::PcmU16be => Some(2),
-        CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmU24le | CodecId::PcmU24be => Some(3),
-        CodecId::PcmS32le
-        | CodecId::PcmS32be
-        | CodecId::PcmU32le
-        | CodecId::PcmU32be
-        | CodecId::PcmF32le
-        | CodecId::PcmF32be => Some(4),
-        CodecId::PcmF64le | CodecId::PcmF64be => Some(8),
-        _ => None,
-    }
+    id.pcm_coded_bytes()
 }
 
 /// Exact bits per coded sample for a PCM `CodecId` (`av_get_bits_per_sample`).

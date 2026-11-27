@@ -38,6 +38,10 @@ def main():
         assert len(info) == 34
         return stream, info, report["packets"]
 
+    def timing(path):
+        _, info, packets = inspect_file(path)
+        return (int.from_bytes(info[:2], "big"), [(p["pts"], p["dts"], p["duration"]) for p in packets])
+
     def native_proof(path, pcm_hash, n, rate, ch, packets):
         report = json.loads(run(wd, "inspect", path, "--decoded-proof", "--max-packets", "1", "--json"))
         audio = [t for t in report["decoded_tracks"] if t["codec"] == "flac"]
@@ -174,8 +178,27 @@ def main():
             run(wd,"ffmpeg","-y","-i",wav,"-c:a","flac",copied)
             header = copied.read_bytes()[:42]
             assert header[26:42] == hashlib.md5(data).digest() and decode(copied,"s16le")==data
+        # FLAC frame geometry in fftools follows the first decoded block.
+        # A wrong block size can move or erase a real timestamp gap even
+        # when the entire decoded PCM stream still compares equal.
+        for ext, block in [("mkv", 256), ("mkv", 1000), ("mkv", 4096),
+                           ("wav", 4096), ("mp4", 1024)]:
+            source = d / ("timed." + ext)
+            raw = random.Random(block).randbytes((4 * block + 37) * 2)
+            options = ["-af", f"asetnsamples=n={block}:p=0,asetpts=PTS+0.025/TB*gte(N\\,{2*block})"] if ext == "mkv" else []
+            run("ffmpeg", "-v", "error", "-y", "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0",
+                *options, "-c:a", "pcm_s16le", *(["-movflags", "+faststart"] if ext == "mp4" else []),
+                source, data=raw)
+            reference = d / "clock-ref.mp4"
+            run(ff, "-v", "error", "-y", "-i", source, "-c:a", "flac", reference)
+            expected = timing(reference)
+            assert expected[0] == block and decode(reference, "s16le") == raw
+            for pipe in (False, True):
+                run(wd, "ffmpeg", "-y", "-i", "pipe:0" if pipe else source, "-c:a", "flac", out,
+                    data=source.read_bytes() if pipe else None)
+                assert timing(out) == expected and decode(out, "s16le") == raw, (ext, block, pipe)
         print(f"{count} lossless codec/container combinations matched full PCM, STREAMINFO MD5, "
-              "decoded S32 proof and CRC coverage. File/pipe, copy and one-sample tail checks passed.")
+              "decoded S32 proof and CRC coverage. File/pipe, copy, one-sample tail and 10 FLAC timing checks passed.")
 
 
 if __name__ == "__main__":

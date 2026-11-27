@@ -2634,10 +2634,23 @@ fn build_transcode_graph(
                     out_ap.frame_size = wedeo::syntax::flac::encoder_block_size(
                         dst_sr,
                         out_ap.bits_per_coded_sample,
-                        if dst_sr == ap.sample_rate {
-                            ap.frame_size
-                        } else {
+                        if dst_sr != ap.sample_rate {
                             0
+                        } else if !src.decoded
+                            && filter.is_none()
+                            && src.input_clip.is_none()
+                            && req.output_audio_clip.is_none()
+                            && trim_clip.is_none()
+                            && in_track
+                                .edit_list
+                                .iter()
+                                .all(|e| e.media_time.get().unwrap_or(0) == 0)
+                        {
+                            // fftools seeds a fixed-frame encoder from the first
+                            // filtered frame. Untrimmed PCM has one block per packet.
+                            in_track.first_pcm_packet_samples.unwrap_or(ap.frame_size)
+                        } else {
+                            ap.frame_size
                         },
                     );
                 }

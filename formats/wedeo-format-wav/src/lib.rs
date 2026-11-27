@@ -699,6 +699,9 @@ impl WavDemuxer {
             audio.bit_rate.max(0) as u64
         };
         let max_size = pcm_packet_size(bitrate, block_align);
+        if data_size != u64::MAX {
+            track.observe_first_pcm_packet(data_size.min(max_size as u64));
+        }
 
         header.tracks.push(track);
 

@@ -566,6 +566,9 @@ impl Mp4Demuxer {
             } else {
                 0
             };
+            if let Some(s) = samples.first() {
+                desc.observe_first_pcm_packet(u64::from(s.size));
+            }
             desc.nb_frames = nb_frames;
             desc.language = tps.language.clone();
             if tracks.is_empty() {
