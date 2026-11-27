@@ -522,13 +522,11 @@ impl Muxer for MkvMuxer {
                     let core_rate = if track.codec_id == CodecId::Aac {
                         wedeo_syntax::aac::parse_audio_specific_config(&a.extradata)
                             .map_or(a.sample_rate, |asc| asc.sample_rate)
-                    } else if track.codec_id == CodecId::Opus {
-                        48000
                     } else {
                         a.sample_rate
                     };
                     write_float64_element(&mut audio_el, SAMPLING_FREQUENCY, f64::from(core_rate));
-                    if core_rate != a.sample_rate && track.codec_id != CodecId::Opus {
+                    if core_rate != a.sample_rate {
                         write_float64_element(
                             &mut audio_el,
                             crate::ebml::OUTPUT_SAMPLING_FREQUENCY,

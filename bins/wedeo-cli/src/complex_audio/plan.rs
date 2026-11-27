@@ -15,7 +15,7 @@ pub(super) struct Hint {
 }
 
 impl Hint {
-    pub fn output(req: &TranscodeReq, ordinal: usize) -> Result<Self> {
+    pub fn output(req: &TranscodeReq, ordinal: usize) -> Result<Vec<Self>> {
         let codec = req.audio_encoder(ordinal);
         if codec == Some("copy") || audio_filters::expression(&req.codec_options, ordinal).is_some()
         {
@@ -23,13 +23,33 @@ impl Hint {
                 "a filtered output requires an encoder and cannot use a separate simple filter",
             ));
         }
-        Ok(Self {
-            format: codec
-                .and_then(CodecId::from_name)
-                .and_then(wedeo::codecs::pcm::codec_id_to_sample_format),
+        let base = Self {
+            format: None,
             rate: req.audio_rate(ordinal)?,
             channels: req.audio_channels(ordinal)?,
-        })
+        };
+        let Some(codec) = codec.and_then(CodecId::from_name) else {
+            return Ok(vec![base]);
+        };
+        // Offer every packed format the native encoder path can select. A float
+        // filter may then satisfy the encoder's rate before the shared output.
+        let mut hints = Vec::new();
+        for source in [
+            SampleFormat::F32,
+            SampleFormat::F64,
+            SampleFormat::S32,
+            SampleFormat::S16,
+            SampleFormat::U8,
+            SampleFormat::S64,
+        ] {
+            let format = ops::compatible_audio_encoder_format(codec, source);
+            Self {
+                format: Some(format),
+                ..base
+            }
+            .merge(&mut hints);
+        }
+        Ok(hints)
     }
     fn merge(self, choices: &mut Vec<Self>) {
         if let Some(other) = choices.iter_mut().find(|h| {

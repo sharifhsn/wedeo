@@ -1,10 +1,13 @@
 """Compare every decoded soundtrack after a shared audio filter, including non-seekable input."""
+from array import array
 import argparse
 import hashlib
 import json
+import math
 import struct
 import subprocess
 import tempfile
+import sys
 import wave
 from pathlib import Path
 
@@ -71,6 +74,28 @@ def main():
             actual = tracks(dest)
             assert actual == reference, (name, actual, reference)
             print(json.dumps({"case":name, "tracks":actual}))
+        # One float-consuming encoder can determine the mix rate for both
+        # outputs. Compare the lossless sibling exactly and decode the lossy one.
+        for codec, rate in [("aac", 32000), ("libopus", 24000)]:
+            graph = "[0:a][1:a]amix=normalize=0,asplit[master][encoded]"
+            opts = ["-i","pipe:0","-i",b,"-filter_complex",graph,"-map","[master]","-map","[encoded]",
+                    "-c:a:0","pcm_s16le","-c:a:1",codec,"-ar:a:1",str(rate),"-b:a:1","96000"]
+            observed = []
+            for name, exe in [("ref",ff), ("actual",wd)]:
+                dest = root / f"{name}.mkv"
+                run(*exe,*opts,dest,data=a.read_bytes())
+                metadata = tracks(dest)
+                pcm = array("h",run(*ff,"-i",dest,"-map","0:a:1","-f","s16le","pipe:1"))
+                if sys.byteorder == "big":
+                    pcm.byteswap()
+                observed.append((metadata,pcm))
+            (reference, x), (actual, y) = observed
+            assert actual[0] == reference[0] and actual[0]["sample_rate"] == str(rate)
+            geometry = ("codec_name","sample_rate","channels","start_time","samples")
+            assert all(actual[1][k] == reference[1][k] for k in geometry) and len(x) == len(y)
+            correlation = sum(a*b for a,b in zip(x,y)) / math.sqrt(sum(v*v for v in x)*sum(v*v for v in y))
+            assert correlation > 0.8, (codec,correlation)
+            print(json.dumps({"case":codec+" split sibling","tracks":actual,"correlation":correlation}))
         # One non-seekable container feeds two original FLAC streams and two
         # decoded products. Compare coded payloads, clocks, and decoded samples.
         source = root / "tracks.mkv"

@@ -3710,7 +3710,7 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
     }
 }
 
-fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
+pub(crate) fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
     if codec == CodecId::Vorbis {
         return SampleFormat::F32;
     }

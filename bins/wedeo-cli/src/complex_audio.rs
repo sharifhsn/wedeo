@@ -453,7 +453,7 @@ pub fn build(
         while let Some(&(_, i, p)) = mapped.next_if(|(pos, _, _)| *pos < position) {
             ordinal += usize::from(compiler.opened[i].header.tracks[p].params.audio().is_some());
         }
-        sinks.push((pad, vec![Hint::output(req, ordinal)?]));
+        sinks.push((pad, Hint::output(req, ordinal)?));
         ordinal += 1;
     }
     compiler.compile_stages(sinks)?;
