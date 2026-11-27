@@ -57,8 +57,9 @@ def main():
                 "-c:a", "pcm_s16le", wav, data=pcm.tobytes() if sys.byteorder == "little" else swapped(pcm))
             return pcm
 
-        def read(path):
-            return sample_array("h",run(*ref, "-i", path, "-map", "0:a:0", "-f", "s16le", "-"))
+        def read(path, input_format=None):
+            demux = ["-f", input_format] if input_format else []
+            return sample_array("h",run(*ref, *demux, "-i", path, "-map", "0:a:0", "-f", "s16le", "-"))
 
         def clocks(path):
             result = json.loads(run(ff.with_name("ffprobe"), "-v", "error", "-show_entries",
@@ -72,14 +73,17 @@ def main():
 
         cases = [(16000,1,"mono"),(44100,2,"stereo"),(48000,3,"3.0"),(48000,4,"4.0"),
                  (44100,5,"5.0"),(48000,6,"5.1"),(48000,5,"5.0(side)"),
-                 (48000,6,"5.1(side)"),(44100,3,"3.0(back)")]
+                 (48000,6,"5.1(side)"),(44100,3,"3.0(back)"),(48000,7,"7.0"),(48000,8,"7.1")]
         for rate,ch,layout in cases:
             n = rate//4 + 37
-            pcm = source(n,rate,ch,layout,3 if ch == 6 else None)
+            pcm = source(n,rate,ch,layout,3 if ch in (6,8) else None)
             for fmt in ("mp4","matroska","adts"):
                 opts = ["-i",wav,"-c:a","aac","-f",fmt]
                 run(native,"ffmpeg","-y",*opts,out)
-                run(*ref,*opts,reference)
+                # FFmpeg uses channel configuration 12 for standard boxed 7.1.
+                # ADTS has a three-bit field; request its explicit speaker map.
+                pce_opts = ["-aac_pce","1"] if layout == "7.1" and fmt == "adts" else []
+                run(*ref,*opts,*pce_opts,reference)
                 actual = read(out)
                 oracle = read(reference)
                 assert len(actual) == len(oracle), (layout,fmt,len(actual),len(oracle))
@@ -122,17 +126,19 @@ def main():
             assert min(scores)>75, (layout,scores)
             print(layout, "ADTS copy bytes", len(got), "decoder SNR",round(min(scores),1),flush=True)
 
-        for n in (1,1023,1024,1025,2048,2049):
-            source(n,48000,1,"mono")
-            for fmt in ("adts","matroska","mp4"):
-                opts = ["-i",wav,"-c:a","aac","-f",fmt]
-                run(native,"ffmpeg","-y",*opts,out)
-                run(*ref,*opts,reference)
-                actual = read(out)
-                oracle = read(reference)
-                run(native,"ffmpeg","-y","-i",out,"-c:a","pcm_s16le",extracted)
-                assert len(actual)==len(oracle)==len(read(extracted)), (n,fmt,len(actual),len(oracle),len(read(extracted)))
-        print("18 EOS/priming controls passed")
+        for layout, ch in [("mono", 1), ("7.0", 7), ("7.1", 8)]:
+            for n in (1,1023,1024,1025,2048,2049):
+                source(n,48000,ch,layout,3 if ch == 8 else None)
+                for fmt in ("adts","matroska","mp4"):
+                    opts = ["-i",wav,"-c:a","aac","-f",fmt]
+                    run(native,"ffmpeg","-y",*opts,out)
+                    pce = ["-aac_pce","1"] if layout == "7.1" and fmt == "adts" else []
+                    run(*ref,*opts,*pce,reference)
+                    run(native,"ffmpeg","-y","-i",out,"-c:a","pcm_s16le",extracted)
+                    demux = "aac" if fmt == "adts" else None
+                    expected = len(read(reference, demux))
+                    assert len(read(out, demux)) == len(read(extracted)) == expected, (layout,n,fmt,expected)
+        print("54 EOS/priming controls passed")
         pcm = source(48037,48000,2,"stereo")
         for bitrate in (64000,128000,240000):
             run(native,"ffmpeg","-y","-i",wav,"-c:a","aac","-b:a",str(bitrate),"-f","adts",out)

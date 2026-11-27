@@ -109,15 +109,17 @@ fn pce_layout(data: &[u8]) -> Result<ChannelLayout> {
 pub fn encoder_bitrate(rate: u32, channels: u32, requested: i64) -> Result<u32> {
     if rate == 0
         || !MPEG4_AUDIO_SAMPLE_RATES[..13].contains(&rate)
-        || !(1..=6).contains(&channels)
+        || !(1..=8).contains(&channels)
         || requested < 0
     {
         return Err(Error::unsupported(
             "aac",
-            "expected an indexed AAC rate, 1–6 channels and a nonnegative bitrate",
+            "expected an indexed AAC rate, 1–8 channels and a nonnegative bitrate",
         ));
     }
-    let default = [69000, 128000, 197000, 266000, 325000, 341000][channels as usize - 1];
+    let default = [
+        69000, 128000, 197000, 266000, 325000, 341000, 453000, 469000,
+    ][channels as usize - 1];
     Ok(
         (if requested == 0 { default } else { requested }).min(i64::from(6 * rate * channels))
             as u32,
