@@ -12,7 +12,7 @@ For ordinary AAC-LC this supplies the actual channel layout even when
 the `mp4a` entry declares two channels for a mono track.
 
 The AAC-LC encoder uses rusty_aac 2.3.0 in streaming mode. The runtime
-regression encodes 26 speaker layouts into MP4, Matroska and ADTS, then
+regression encodes 34 speaker layouts into MP4, Matroska and ADTS, then
 checks each decoded speaker against its own source signal. Coverage includes
 2.1, 3.1, 4.1, quad, front and back 6.1, 7.0, octagonal, standard 7.1, and both 7.1 wide layouts. Wedeo uses a
 program configuration element (PCE) when an indexed configuration would lose
@@ -33,7 +33,7 @@ speaker layout fails. ADTS with multiple raw data blocks or a midstream config
 change also fails. Encoding is qualified for AAC-LC. For mono/stereo below
 96 kb/s per channel the encoder sets a 36 dB signal-to-mask target. Actual
 bitrate, unshifted sample-domain error and presentation lengths are measured
-separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height-channel layouts and perceptual quality parity remain open.
+separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height layouts through 7.1.6 and 9.1.4 use the CRC-protected PCE height extension. Nonadjacent top pairs use two single-channel elements to keep the intervening top center in the correct output position. Extended speaker masks and fidelity at high AAC bitrates remain open.
 
 The decoder also supports AAC Main, LTP, HE-AAC, HE-AACv2, LD and ELD without
 low-delay SBR. The CLI regression opens independent bitstreams, including

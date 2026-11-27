@@ -142,7 +142,7 @@ enum Coder {
 
 struct Lane {
     coder: Coder,
-    range: std::ops::Range<usize>,
+    part: Added,
     pcm: Vec<f32>,
 }
 
@@ -166,13 +166,13 @@ impl Elements {
                 };
                 Lane {
                     coder,
-                    range: part.range(),
+                    part,
                     pcm: Vec::new(),
                 }
             })
             .collect();
         let bed_channels = (0..channels)
-            .filter(|c| !lanes.iter().any(|lane| lane.range.contains(c)))
+            .filter(|c| !lanes.iter().any(|lane| lane.part.inputs().contains(c)))
             .collect();
         Self {
             bed: streaming_encoder(budget.max(1), pns),
@@ -199,10 +199,10 @@ impl Elements {
                 );
                 for lane in &mut self.lanes {
                     lane.pcm.extend(
-                        frame[lane.range.clone()]
+                        lane.part
+                            .inputs()
                             .iter()
-                            .copied()
-                            .map(f32::from_ne_bytes),
+                            .map(|&i| f32::from_ne_bytes(frame[i])),
                     );
                 }
             }
@@ -213,7 +213,7 @@ impl Elements {
         for lane in &mut self.lanes {
             match &mut lane.coder {
                 Coder::Full(enc) => enc
-                    .push_pcm(&lane.pcm, lane.range.len() as u16, rate)
+                    .push_pcm(&lane.pcm, lane.part.inputs().len() as u16, rate)
                     .map_err(|e| Error::invalid_data("aac", e.to_string()))?,
                 Coder::Lfe(enc) => enc.push(&lane.pcm),
             }
@@ -251,7 +251,7 @@ impl Elements {
             let mut out = rusty_aac::encode::BitWriter::new();
             copy_elements(&mut out, &bed.data, None)?;
             for (i, lane) in self.lanes.iter_mut().enumerate() {
-                let tag = 4 + i as u8;
+                let tag = 1 + i as u8;
                 match &mut lane.coder {
                     Coder::Lfe(enc) => enc.element(tag, &mut out)?,
                     Coder::Full(enc) => {
@@ -264,7 +264,11 @@ impl Elements {
                                 "element encoders lost frame synchronization",
                             ));
                         }
-                        copy_elements(&mut out, &other.data, Some((lane.range.len() == 2, tag)))?;
+                        copy_elements(
+                            &mut out,
+                            &other.data,
+                            Some((lane.part.inputs().len() == 2, tag)),
+                        )?;
                     }
                 }
             }

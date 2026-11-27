@@ -107,23 +107,32 @@ fn pce_layout(data: &[u8]) -> Result<ChannelLayout> {
 
 /// Default element budgets and the 6144-bit/channel ceiling from FFmpeg aacenc.c.
 pub fn encoder_bitrate(rate: u32, channels: u32, requested: i64) -> Result<u32> {
-    if rate == 0
-        || !MPEG4_AUDIO_SAMPLE_RATES[..13].contains(&rate)
-        || !(1..=8).contains(&channels)
-        || requested < 0
+    let conventional = [
+        69000, 128000, 197000, 266000, 325000, 341000, 453000, 469000,
+    ];
+    let target = if requested == 0 {
+        channels
+            .checked_sub(1)
+            .and_then(|n| conventional.get(n as usize))
+            .copied()
+            .ok_or_else(|| {
+                Error::unsupported("aac", "AAC program layout required for default bitrate")
+            })?
+    } else {
+        requested
+    };
+    // Larger programs supply a layout-derived budget. WAVE speaker masks
+    // supported by the native encoder contain at most 18 positions.
+    if !MPEG4_AUDIO_SAMPLE_RATES[..13].contains(&rate)
+        || !(1..=18).contains(&channels)
+        || target < 0
     {
         return Err(Error::unsupported(
             "aac",
-            "expected an indexed AAC rate, 1–8 channels and a nonnegative bitrate",
+            "expected an indexed AAC rate, supported speaker count and a nonnegative bitrate",
         ));
     }
-    let default = [
-        69000, 128000, 197000, 266000, 325000, 341000, 453000, 469000,
-    ][channels as usize - 1];
-    Ok(
-        (if requested == 0 { default } else { requested }).min(i64::from(6 * rate * channels))
-            as u32,
-    )
+    Ok(target.min(i64::from(6 * rate * channels)) as u32)
 }
 
 /// Map an MPEG-4 Audio `channel_configuration` (`1..=7`) to a [`ChannelLayout`].

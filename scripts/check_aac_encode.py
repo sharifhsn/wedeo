@@ -77,7 +77,9 @@ def main():
                  (48000,6,"6.0"),(48000,6,"hexagonal"),(48000,7,"6.1"),
                  (48000,7,"6.1(back)"),(48000,7,"7.0"),(48000,7,"7.0(front)"),
                  (48000,8,"7.1"),(48000,8,"7.1(wide)"),(48000,8,"7.1(wide-side)"),(48000,3,"2.1"),(48000,4,"3.1"),
-                 (48000,5,"4.1"),(48000,6,"6.0(front)"),(48000,7,"6.1(front)"),(48000,8,"octagonal")]
+                 (48000,5,"4.1"),(48000,6,"6.0(front)"),(48000,7,"6.1(front)"),(48000,8,"octagonal"),(48000,8,"5.1.2"),(48000,8,"5.1.2(back)"),
+                 (48000,10,"5.1.4"),(48000,10,"7.1.2"),(48000,12,"7.1.4"),(48000,14,"9.1.4"),
+                 (48000,12,"5.1.6"),(48000,14,"7.1.6")]
         for rate,ch,layout in cases:
             n = rate//4 + 37
             lfe = 2 if layout in ("2.1","6.1(front)") else 3 if ".1" in layout else None
@@ -100,7 +102,10 @@ def main():
                 # aacenc.c declares side-surround pairs as back pairs in its PCE.
                 assert native_clocks[0][0].pop("channel_layout") == layout
                 reference_layout = ref_clocks[0][0].pop("channel_layout")
-                aliases = {"6.0(front)":"6 channels (FL+FR+BL+BR+FLC+FRC)",
+                aliases = {"5.1.2":"5.1.2(back)",
+                           "5.1.4":"10 channels (FL+FR+FC+LFE+BL+BR+TFL+TFR+TBL+TBR)",
+                           "5.1.6":"12 channels (FL+FR+FC+LFE+BL+BR+TC+TFL+TFC+TFR+TBL+TBR)",
+                           "6.0(front)":"6 channels (FL+FR+BL+BR+FLC+FRC)",
                            "6.1(front)":"7 channels (FL+FR+LFE+BL+BR+FLC+FRC)", "6.0":"hexagonal", "6.1":"6.1(back)", "7.1(wide-side)":"7.1(wide)",
                            "7.0(front)":"7 channels (FL+FR+FC+BL+BR+FLC+FRC)"}
                 assert reference_layout in (layout, aliases.get(layout,layout.removesuffix("(side)"))), (layout,fmt,reference_layout)
@@ -243,7 +248,7 @@ def main():
         for profile in ("aac_he","aac_main","bogus"):
             rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-profile:a",profile,"-f","mp4",out],
                      b"unsupported AAC encoder profile")
-        source(10009,48000,6,"3.1.2",3)
+        source(10009,48000,2,"FL+FC")
         rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-f","mp4",out],
                  b"unsupported AAC program configuration")
         source(10007,48000,1,"mono")

@@ -4,17 +4,16 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) enum Added {
     Single(usize),
-    Pair(usize),
+    Pair([usize; 2]),
     Lfe(usize),
 }
 
 impl Added {
-    pub fn range(self) -> std::ops::Range<usize> {
-        let (start, width) = match self {
-            Self::Single(i) | Self::Lfe(i) => (i, 1),
-            Self::Pair(i) => (i, 2),
-        };
-        start..start + width
+    pub fn inputs(&self) -> &[usize] {
+        match self {
+            Self::Single(i) | Self::Lfe(i) => std::slice::from_ref(i),
+            Self::Pair(pair) => pair,
+        }
     }
     fn weight(self) -> u32 {
         match self {
@@ -32,6 +31,7 @@ struct Program {
     back: Vec<u8>,
     lfe: Vec<u8>,
     additional: Vec<Added>,
+    elevated_tags: u16,
 }
 
 impl Program {
@@ -82,35 +82,80 @@ impl Program {
             }
         } else {
             // FL/FR form the bed CPE. Give the other speakers their own
-            // elements, retaining contiguous source pairs in WAVE order.
-            let [FrontLeft, FrontRight, others @ ..] = layout.channels.as_slice() else {
+            // elements, gathering actual source indices for each pair.
+            if !layout.channels.starts_with(&[FrontLeft, FrontRight]) {
                 return Err(unsupported());
-            };
-            let mut i = 0;
-            while i < others.len() {
-                let src = i + 2;
-                let tag = 4 + program.additional.len() as u8;
-                let (element, group) = match others[i..] {
-                    [FrontCenter, ..] => (Added::Single(src), &mut program.front),
-                    [FrontLeftOfCenter, FrontRightOfCenter, ..] => {
-                        (Added::Pair(src), &mut program.front)
-                    }
-                    [SideLeft, SideRight, ..] => (Added::Pair(src), &mut program.side),
-                    [BackLeft, BackRight, ..] => (Added::Pair(src), &mut program.back),
-                    [BackCenter, ..] => (Added::Single(src), &mut program.back),
-                    [LowFrequency, ..] => (Added::Lfe(src), &mut program.lfe),
-                    _ => return Err(unsupported()),
-                };
-                group.push(if matches!(element, Added::Pair(_)) {
-                    tag | 0x10
-                } else {
-                    tag
-                });
-                i += element.range().len();
-                program.additional.push(element);
             }
-            // AAC front order is center, inner pair (if present), outer pair.
-            program.front.push(0x10);
+            // PCE order within each layer is defined by speaker role; WAVE
+            // order instead follows speaker bit positions.
+            for (group, height, left, right) in [
+                (0, false, FrontCenter, None),
+                (0, false, FrontLeftOfCenter, Some(FrontRightOfCenter)),
+                (0, false, FrontLeft, Some(FrontRight)),
+                (0, true, TopFrontCenter, None),
+                (0, true, TopFrontLeft, Some(TopFrontRight)),
+                (1, false, SideLeft, Some(SideRight)),
+                (1, true, TopCenter, None),
+                (2, false, BackLeft, Some(BackRight)),
+                (2, false, BackCenter, None),
+                (2, true, TopBackLeft, Some(TopBackRight)),
+                (2, true, TopBackCenter, None),
+                (3, false, LowFrequency, None),
+            ] {
+                let Some(i) = layout.channels.iter().position(|&ch| ch == left) else {
+                    continue;
+                };
+                let tags = match group {
+                    0 => &mut program.front,
+                    1 => &mut program.side,
+                    2 => &mut program.back,
+                    _ => &mut program.lfe,
+                };
+                if left == FrontLeft {
+                    tags.push(0x10); // bed CPE
+                    continue;
+                }
+                let mut add = |part: Added| {
+                    let tag = 1 + program.additional.len() as u8;
+                    if height {
+                        program.elevated_tags |= 1 << tag;
+                    }
+                    tags.push(if matches!(part, Added::Pair(_)) {
+                        tag | 0x10
+                    } else {
+                        tag
+                    });
+                    program.additional.push(part);
+                };
+                if let Some(right) = right {
+                    let j = layout
+                        .channels
+                        .iter()
+                        .position(|&ch| ch == right)
+                        .ok_or_else(unsupported)?;
+                    if i + 1 == j {
+                        add(Added::Pair([i, j]));
+                    } else {
+                        // A decoder outputs a CPE's two channels consecutively.
+                        // Two SCEs allow a top center speaker between the pair.
+                        add(Added::Single(i));
+                        add(Added::Single(j));
+                    }
+                } else if left == LowFrequency {
+                    add(Added::Lfe(i));
+                } else {
+                    add(Added::Single(i));
+                }
+            }
+            if 2 + program
+                .additional
+                .iter()
+                .map(|p| p.inputs().len())
+                .sum::<usize>()
+                != channels as usize
+            {
+                return Err(unsupported());
+            }
         }
         Ok(Some(program))
     }
@@ -148,7 +193,32 @@ impl Program {
             b.write_bits(u32::from(tag), 4);
         }
         b.write_bits(0, ((8 - b.bit_len() % 8) % 8) as u32);
-        b.write_bits(0, 8); // empty comment
+        if self.elevated_tags == 0 {
+            b.write_bits(0, 8); // empty comment
+        } else {
+            // MPEG-4 PCE height extension: two bits per non-LFE element,
+            // followed by CRC-8/ATM (initial state 0xff) over the aligned bytes.
+            let mut height = BitWriter::new();
+            height.write_bits(0xac, 8);
+            for tag in self.front.iter().chain(&self.side).chain(&self.back) {
+                height.write_bits(u32::from(self.elevated_tags & (1 << (tag & 15)) != 0), 2);
+            }
+            let bytes = height.finish();
+            b.write_bits((bytes.len() + 1) as u32, 8);
+            let mut crc = 0xffu8;
+            for byte in bytes {
+                b.write_bits(u32::from(byte), 8);
+                crc ^= byte;
+                for _ in 0..8 {
+                    crc = if crc & 0x80 != 0 {
+                        (crc << 1) ^ 7
+                    } else {
+                        crc << 1
+                    };
+                }
+            }
+            b.write_bits(u32::from(crc), 8);
+        }
         Ok(b.finish())
     }
 }
