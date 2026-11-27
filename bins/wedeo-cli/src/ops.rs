@@ -1657,6 +1657,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
+    pub complex_audio: Option<Box<crate::complex_audio::Request>>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
     pub input: String,
     pub output: String,
@@ -1688,6 +1689,7 @@ pub struct TranscodeReq {
 impl TranscodeReq {
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
+            complex_audio: None,
             stream_maps: Vec::new(),
             input: input.into(),
             output: output.into(),
@@ -1917,6 +1919,29 @@ fn transcode_with_source(
 ) -> Result<RunReport> {
     if destination == Destination::File {
         check_overwrite(&req.output, req.overwrite)?;
+        if let Ok(output) = std::fs::metadata(&req.output) {
+            let inputs: Vec<_> = req.complex_audio.as_ref().map_or_else(
+                || vec![req.input.as_str()],
+                |g| g.inputs.iter().map(|i| i.path.as_str()).collect(),
+            );
+            for input in inputs {
+                #[cfg(unix)]
+                let same = std::fs::metadata(input).is_ok_and(|m| {
+                    use std::os::unix::fs::MetadataExt;
+                    m.dev() == output.dev() && m.ino() == output.ino()
+                });
+                #[cfg(not(unix))]
+                let same = output.is_file()
+                    && std::fs::canonicalize(input)
+                        .is_ok_and(|p| std::fs::canonicalize(&req.output).is_ok_and(|o| p == o));
+                if same {
+                    return Err(Error::invalid_argument(
+                        "transcode",
+                        "output is also an input file",
+                    ));
+                }
+            }
+        }
     }
     let (mut graph, plan, out_fmt, track_count) =
         build_transcode_graph(reg, req, destination, source)?;
@@ -1924,7 +1949,10 @@ fn transcode_with_source(
     let report = graph.run(&pool)?;
     Ok(RunReport {
         operation: "transcode".to_string(),
-        inputs: vec![req.input.clone()],
+        inputs: req.complex_audio.as_ref().map_or_else(
+            || vec![req.input.clone()],
+            |s| s.inputs.iter().map(|i| i.path.clone()).collect(),
+        ),
         output: req.output.clone(),
         format: out_fmt,
         tracks: track_count,
@@ -1954,11 +1982,6 @@ fn build_transcode_graph(
     } else {
         ErrorPolicy::Resilient
     };
-    let demuxer = match source {
-        Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
-        None => open_demuxer_path(reg, &req.input, policy)?,
-    };
-    let in_hdr = demuxer.header().clone();
     let out_fmt = resolve_muxer_name(reg, &req.output, req.format.as_deref())?;
     let muxer_factory = reg
         .find_muxer_by_name(&out_fmt)
@@ -1991,7 +2014,16 @@ fn build_transcode_graph(
                 Some("using CPU; build with --features gpu-wgpu for GPU video conversion".into());
         }
     }
-    let n_demux = builder.add_demuxer(demuxer);
+    let (in_hdr, n_demux) = if let Some(spec) = &req.complex_audio {
+        let (hdr, node) = crate::complex_audio::build(req, spec, reg, policy)?;
+        (hdr, builder.add_node(node))
+    } else {
+        let demuxer = match source {
+            Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
+            None => open_demuxer_path(reg, &req.input, policy)?,
+        };
+        (demuxer.header().clone(), builder.add_demuxer(demuxer))
+    };
 
     let mut out_header = ContainerHeader::new(muxer_desc.name);
     out_header.time_base = in_hdr.time_base;
@@ -2262,16 +2294,6 @@ fn build_transcode_graph(
                 let ap = in_track.params.audio().ok_or_else(|| {
                     Error::internal("transcode", "audio track missing AudioStreamParams")
                 })?;
-                let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
-                    Error::not_found(
-                        "transcode",
-                        format!("no decoder for '{}'", in_track.codec_id.name()),
-                    )
-                })?;
-                let mut dec_ctx = CodecContext::new(Arc::clone(&pool));
-                dec_ctx.error_policy = policy;
-                let decoder = dec_factory.open(in_track, dec_ctx)?;
-
                 let out_codec_id = match req.audio_codec.as_deref() {
                     Some(name) => CodecId::from_name(name).ok_or_else(|| {
                         Error::invalid_argument(
@@ -2557,14 +2579,26 @@ fn build_transcode_graph(
                 }
                 let enc_pkt_contract = encoded_packet_contract(&out_fmt, out_codec_id, extradata);
 
-                let n_dec = builder.add_decoder(
-                    decoder,
-                    in_pkt_contract,
-                    PortContract::Audio(dec_contract.clone()),
-                );
-                builder.connect(n_demux, in_port, n_dec, 0)?;
-
-                let mut cur_node = n_dec;
+                let mut cur_node = if req.complex_audio.is_some() {
+                    n_demux
+                } else {
+                    let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
+                        Error::not_found(
+                            "transcode",
+                            format!("no decoder for '{}'", in_track.codec_id.name()),
+                        )
+                    })?;
+                    let mut ctx = CodecContext::new(Arc::clone(&pool));
+                    ctx.error_policy = policy;
+                    let decoder = dec_factory.open(in_track, ctx)?;
+                    let n_dec = builder.add_decoder(
+                        decoder,
+                        in_pkt_contract,
+                        PortContract::Audio(dec_contract.clone()),
+                    );
+                    builder.connect(n_demux, in_port, n_dec, 0)?;
+                    n_dec
+                };
                 if let Some(clip) = req.input_audio_clip {
                     let n = builder.add_audio_filter(
                         "trim_audio_input",
@@ -2586,7 +2620,8 @@ fn build_transcode_graph(
                             .filter(|&n| n < i64::MAX / 2)
                             .map(|n| n as f64 / 1_000_000.),
                         &pool,
-                    )?;
+                    )?
+                    .0;
                 }
                 let output_clip =
                     if req.input_audio_clip.is_some() || req.output_audio_clip.is_some() {
@@ -3529,7 +3564,7 @@ pub fn format_encoders_table(reg: &Registry) -> String {
 // Internal Graph Helper Nodes & Contract Helpers
 // ============================================================================
 
-fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
+pub(crate) fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
     let extradata = match &t.params {
         StreamParams::Video(v) => v.extradata.clone(),
         StreamParams::Audio(a) => a.extradata.clone(),

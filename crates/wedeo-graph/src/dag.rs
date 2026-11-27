@@ -2260,6 +2260,52 @@ pub struct CompiledGraph {
     plan: ExecutionPlan,
 }
 
+/// Pull one output item at a time. This lets a multi-input audio filter
+/// request decoded samples from a particular branch without reading the
+/// other branches ahead to EOF.
+pub struct GraphStream {
+    graph: CompiledGraph,
+    sink: NodeId,
+    pool: Arc<BufferPool>,
+    cursor: Cursor,
+}
+impl GraphStream {
+    /// Items emitted by one source pull or one filter-drain batch. A
+    /// converter can split one input frame across several adjacent buffers.
+    pub fn next_batch(&mut self) -> Result<Option<Vec<GraphItem>>> {
+        while self.graph.step(&mut self.cursor, &self.pool)? {
+            let items = self.graph.take_sink_items(self.sink).unwrap_or_default();
+            if !items.is_empty() {
+                return Ok(Some(items));
+            }
+        }
+        Ok(None)
+    }
+    pub fn health(&self) -> StreamHealth {
+        self.graph.health()
+    }
+}
+struct Cursor {
+    sources: VecDeque<NodeId>,
+    flush: usize,
+    finished: bool,
+    packets: u64,
+    units: u64,
+    queue: VecDeque<(NodeId, usize, GraphItem)>,
+}
+impl Cursor {
+    fn new(graph: &CompiledGraph) -> Self {
+        Self {
+            sources: graph.sources.iter().copied().collect(),
+            flush: 0,
+            finished: false,
+            packets: 0,
+            units: 0,
+            queue: VecDeque::new(),
+        }
+    }
+}
+
 impl CompiledGraph {
     /// Total successful writes across the graph's container muxers.
     pub fn packets_written(&self) -> u64 {
@@ -2295,71 +2341,67 @@ impl CompiledGraph {
         self.node_mut(sink_id)?.take_sink_items()
     }
 
-    /// Execute the graph synchronously to completion, collecting packet/unit counts and
-    /// aggregated [`StreamHealth`].
-    pub fn run(&mut self, pool: &BufferPool) -> Result<RunReport> {
-        let mut packets_processed = 0u64;
-        let mut units_processed = 0u64;
-        let mut work_queue: VecDeque<(NodeId, usize, GraphItem)> = VecDeque::new();
-
-        // Phase 1: Pull items from all source nodes in streaming lockstep
-        let mut active_sources = self.sources.clone();
-        while !active_sources.is_empty() {
-            let mut next_sources = Vec::with_capacity(active_sources.len());
-            for src_id in active_sources {
-                match self.nodes[src_id.index()].pull(pool)? {
-                    RecvStatus::Ready((out_port, item)) => {
-                        Self::count_item(&item, &mut packets_processed, &mut units_processed);
-                        self.enqueue_outgoing(src_id, out_port, item, &mut work_queue);
-                        self.drain_work_queue(
-                            pool,
-                            &mut work_queue,
-                            &mut packets_processed,
-                            &mut units_processed,
-                        )?;
-                        next_sources.push(src_id);
-                    }
-                    RecvStatus::NeedMore | RecvStatus::Eof => {}
-                }
-            }
-            active_sources = next_sources;
+    pub fn into_stream(self, sink: NodeId, pool: Arc<BufferPool>) -> Result<GraphStream> {
+        if self.sink_items(sink).is_none() {
+            return Err(Error::invalid_argument(
+                "graph",
+                "expected a collector sink",
+            ));
         }
-
-        // Phase 2: Flush all nodes in topological order and propagate flushed items downstream
-        let order = self.order.clone();
-        for node_id in order {
-            loop {
-                let (flushed, more) = self.nodes[node_id.index()].flush_batch(pool)?;
-                for (out_port, item) in flushed {
-                    Self::count_item(&item, &mut packets_processed, &mut units_processed);
-                    self.enqueue_outgoing(node_id, out_port, item, &mut work_queue);
-                }
-                self.drain_work_queue(
-                    pool,
-                    &mut work_queue,
-                    &mut packets_processed,
-                    &mut units_processed,
-                )?;
-                if !more {
-                    break;
-                }
-            }
-        }
-
-        // Phase 3: Finalize all nodes and aggregate StreamHealth
+        let cursor = Cursor::new(&self);
+        Ok(GraphStream {
+            graph: self,
+            sink,
+            pool,
+            cursor,
+        })
+    }
+    fn health(&self) -> StreamHealth {
         let mut health = StreamHealth::new();
-        for &node_id in &self.order {
-            let node = &mut self.nodes[node_id.index()];
-            node.finalize()?;
-            if let Some(h) = node.health() {
+        for n in &self.order {
+            if let Some(h) = self.nodes[n.index()].health() {
                 health.merge(h);
             }
         }
-
+        health
+    }
+    /// Execute one source pull or one EOS drain before yielding downstream.
+    fn step(&mut self, c: &mut Cursor, pool: &BufferPool) -> Result<bool> {
+        if let Some(id) = c.sources.pop_front() {
+            if let RecvStatus::Ready((port, item)) = self.nodes[id.index()].pull(pool)? {
+                Self::count_item(&item, &mut c.packets, &mut c.units);
+                self.enqueue_outgoing(id, port, item, &mut c.queue);
+                c.sources.push_back(id);
+            }
+        } else if let Some(&id) = self.order.get(c.flush) {
+            let (items, more) = self.nodes[id.index()].flush_batch(pool)?;
+            for (port, item) in items {
+                Self::count_item(&item, &mut c.packets, &mut c.units);
+                self.enqueue_outgoing(id, port, item, &mut c.queue);
+            }
+            if !more {
+                c.flush += 1;
+            }
+        } else {
+            if !c.finished {
+                for &id in &self.order {
+                    self.nodes[id.index()].finalize()?;
+                }
+                c.finished = true;
+            }
+            return Ok(false);
+        }
+        self.drain_work_queue(pool, &mut c.queue, &mut c.packets, &mut c.units)?;
+        Ok(true)
+    }
+    /// Execute the graph synchronously to completion.
+    pub fn run(&mut self, pool: &BufferPool) -> Result<RunReport> {
+        let mut c = Cursor::new(self);
+        while self.step(&mut c, pool)? {}
         Ok(RunReport {
-            packets_processed,
-            units_processed,
-            health,
+            packets_processed: c.packets,
+            units_processed: c.units,
+            health: self.health(),
             plan: self.plan.clone(),
         })
     }

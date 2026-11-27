@@ -44,7 +44,7 @@ fn integer(s: &str) -> Result<i64> {
     s.parse::<i64>()
         .map_err(|_| invalid(format!("invalid sample count {s}")))
 }
-fn options<'a>(
+pub(crate) fn options<'a>(
     s: &'a str,
     positional: &[&'a str],
     allowed: &[&str],
@@ -354,7 +354,7 @@ pub(crate) fn attach(
     text: &str,
     limit: Option<f64>,
     pool: &Arc<BufferPool>,
-) -> Result<NodeId> {
+) -> Result<(NodeId, AudioContract)> {
     let mut c = AudioContract::new(
         source.format,
         source.sample_rate,
@@ -635,5 +635,5 @@ pub(crate) fn attach(
         builder.connect(node, 0, next, 0)?;
         node = next;
     }
-    Ok(node)
+    Ok((node, c))
 }

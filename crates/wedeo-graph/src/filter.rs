@@ -1149,6 +1149,74 @@ impl AmixFilter {
         self.secondary_queue.push_back(block);
     }
 
+    /// Accumulate aligned packed floating-point blocks in their negotiated
+    /// precision, matching libavfilter/amix and its runtime float DSP path.
+    pub fn mix_packed_float(weights: &[f64], blocks: &[AudioBlock]) -> Result<AudioBlock> {
+        let first = blocks
+            .first()
+            .ok_or_else(|| Error::invalid_argument("amix", "empty input"))?;
+        if weights.len() != blocks.len()
+            || !matches!(first.format, SampleFormat::F32 | SampleFormat::F64)
+        {
+            return Err(Error::invalid_argument(
+                "amix",
+                "expected weighted packed float inputs",
+            ));
+        }
+        let size = first.bytes_per_plane();
+        let mut output = Buffer::new(size);
+        let dst = output.try_data_mut().unwrap();
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        let fma = std::is_x86_feature_detected!("fma");
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        let fma = false;
+        for (b, &w) in blocks.iter().zip(weights) {
+            if b.format != first.format
+                || b.channel_layout != first.channel_layout
+                || b.nb_samples != first.nb_samples
+                || b.sample_rate != first.sample_rate
+                || b.planes.len() != 1
+            {
+                return Err(Error::invalid_argument("amix", "incompatible mix block"));
+            }
+            let src = b.planes[0]
+                .data()
+                .get(..size)
+                .ok_or_else(|| Error::invalid_data("amix", "short PCM plane"))?;
+            if b.format == SampleFormat::F32 {
+                for (word, sample) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    let v = f32::from_ne_bytes(*sample);
+                    let a = f32::from_ne_bytes(*word);
+                    *word = if fma {
+                        v.mul_add(w as f32, a)
+                    } else {
+                        v * w as f32 + a
+                    }
+                    .to_ne_bytes();
+                }
+            } else {
+                for (word, sample) in dst
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<8>().0)
+                {
+                    let v = f64::from_ne_bytes(*sample);
+                    let a = f64::from_ne_bytes(*word);
+                    *word = if fma { v.mul_add(w, a) } else { v * w + a }.to_ne_bytes();
+                }
+            }
+        }
+        let mut result = first.clone();
+        result.planes = vec![output];
+        Ok(result)
+    }
+
     /// Mix a slice of compatible [`AudioBlock`]s sample-by-sample in `f64` precision.
     pub fn mix_blocks(&self, blocks: &[AudioBlock]) -> Result<AudioBlock> {
         let Some(first) = blocks.first() else {

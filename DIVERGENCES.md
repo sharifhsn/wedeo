@@ -759,7 +759,7 @@ per-channel `adelay`, finite `apad`, `anull` and `asetpts=PTS-STARTPTS`.
 A bare `apad` can use an explicit output time limit. Padding drains one
 chunk at a time. Unknown simple filters and filtering with explicit audio
 stream copy return errors. General filter expressions, nonlinear fades,
-multi-input mixing and arbitrary labelled filtergraphs remain open.
+general multi-output graphs and arbitrary filter expressions remain open.
 
 ## Explicit soundtrack selection
 
@@ -771,3 +771,22 @@ resolved against the opened inputs. A missing required match fails.
 WAV output requires exactly one audio track. Without an explicit map it
 prefers the default soundtrack, then the one with the most channels. Other
 containers can retain Wedeo's existing preserve-all behavior.
+
+## Labelled audio graphs
+
+The FFmpeg interface can sequence and mix multiple file-fed audio tracks and
+one standard input. Each branch uses Wedeo's demuxer, decoder, resampler and
+simple audio filters. Concatenation reads the active segment; mixing buffers
+enough decoded samples to form an output block. Input streams can have
+different sample rates, layouts or block sizes.
+
+```sh
+wedeo ffmpeg -i first.wav -i second.flac -filter_complex '[0:a][1:a]concat=n=2:v=0:a=1[out]' -map '[out]' sequence.wav
+wedeo ffmpeg -i first.wav -i second.wav -filter_complex '[1:a]adelay=237S:all=1[b];[0:a][b]amix=inputs=2:normalize=0[out]' -map '[out]' mix.wav
+```
+
+`amix` supports weights, normalization, dropout transition and the three
+FFmpeg duration modes. A nonzero dropout transition updates its gain per
+output block; the available FIFO lengths at EOF can affect samples during
+that transition. `dropout_transition=0` requests immediate renormalization.
+Labelled complex graphs currently produce one encoded audio output.

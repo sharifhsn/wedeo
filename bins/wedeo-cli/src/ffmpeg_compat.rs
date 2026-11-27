@@ -88,13 +88,13 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut audio_disabled = false;
     let mut overwrite = false;
     let mut strict = false;
-    let mut out_ss: Option<f64> = None;
-    let mut out_t: Option<f64> = None;
-    let mut out_to: Option<f64> = None;
+
     let mut size: Option<(u32, u32)> = None;
     let mut pixel_layout = None;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u32> = None;
+    let mut graph = None;
+    let mut mapped_label: Option<String> = None;
     let mut maps: Vec<Rule> = Vec::new();
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut chapters: Vec<Chapter> = Vec::new();
@@ -164,9 +164,23 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     format = Some(normalize_format_alias(&val));
                 }
             }
+            "-filter_complex" => {
+                if graph.replace(next_arg(args, &mut i, arg)?).is_some() {
+                    return Err(Error::unsupported("ffmpeg", "multiple filtergraphs"));
+                }
+            }
             "-map" => {
                 let spec = next_arg(args, &mut i, "-map")?;
-                maps.push(Rule::parse(&spec)?);
+                if let Some(label) = spec.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    if mapped_label.replace(label.to_string()).is_some() {
+                        return Err(Error::unsupported(
+                            "ffmpeg",
+                            "multiple labelled graph outputs",
+                        ));
+                    }
+                } else {
+                    maps.push(Rule::parse(&spec)?);
+                }
             }
             "-metadata" => {
                 let kv = next_arg(args, &mut i, "-metadata")?;
@@ -217,29 +231,17 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-ss" => {
                 let val = next_arg(args, &mut i, "-ss")?;
                 let sec = parse_timestamp_sec(&val)?;
-                if inputs.is_empty() {
-                    pending_in_ss = Some(sec);
-                } else {
-                    out_ss = Some(sec);
-                }
+                pending_in_ss = Some(sec);
             }
             "-t" => {
                 let val = next_arg(args, &mut i, "-t")?;
                 let sec = parse_timestamp_sec(&val)?;
-                if inputs.is_empty() {
-                    pending_in_t = Some(sec);
-                } else {
-                    out_t = Some(sec);
-                }
+                pending_in_t = Some(sec);
             }
             "-to" => {
                 let val = next_arg(args, &mut i, "-to")?;
                 let sec = parse_timestamp_sec(&val)?;
-                if inputs.is_empty() {
-                    pending_in_to = Some(sec);
-                } else {
-                    out_to = Some(sec);
-                }
+                pending_in_to = Some(sec);
             }
             "-s" => {
                 let val = next_arg(args, &mut i, "-s")?;
@@ -311,20 +313,40 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
-    if codec_options.iter().any(|(k, v)| {
-        matches!(k.as_str(), "filter_complex" | "filter_complex_script")
-            && (video_disabled
-                || v.contains(":a")
-                || v.contains("amix")
-                || v.contains("volume")
-                || v.contains("adelay"))
-    }) {
-        return Err(Error::unsupported(
+    let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);
+    if mapped_label.is_some() && graph.is_none() {
+        return Err(Error::invalid_argument(
             "ffmpeg",
-            "complex filtergraphs are unsupported",
+            "mapped graph label has no filtergraph",
         ));
     }
-    if inputs.len() > 1 {
+    if codec_options
+        .iter()
+        .any(|(k, _)| k == "filter_complex_script")
+    {
+        return Err(Error::unsupported("ffmpeg", "filtergraph scripts"));
+    }
+    let complex = if let Some(text) = graph {
+        if audio_disabled
+            || audio_codec.as_deref() == Some("copy")
+            || !maps.is_empty()
+            || crate::audio_filters::expression(&codec_options, 0).is_some()
+        {
+            return Err(Error::unsupported(
+                "ffmpeg",
+                "audio graph output requires an encoded audio stream and its own output map",
+            ));
+        }
+        video_disabled = true;
+        Some(Box::new(crate::complex_audio::Request {
+            inputs: inputs.clone(),
+            graph: text,
+            mapped: mapped_label,
+        }))
+    } else {
+        None
+    };
+    if inputs.len() > 1 && complex.is_none() {
         if codec_options
             .iter()
             .any(|(name, _)| name == "af" || name.starts_with("filter:a"))
@@ -345,7 +367,12 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Mux(mux));
     }
 
-    let inp = inputs.remove(0);
+    let mut inp = inputs.remove(0);
+    if complex.is_some() {
+        inp.ss = None;
+        inp.t = None;
+        inp.to = None;
+    }
     let start_sec = out_ss.or(inp.ss);
     let end_to = out_to.or(inp.to);
     let duration_sec = out_t.or(inp.t).or_else(|| {
@@ -368,6 +395,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.stream_maps = maps;
+    tr.complex_audio = complex;
     tr.format = format;
     tr.video_codec = video_codec;
     tr.audio_codec = audio_codec;
