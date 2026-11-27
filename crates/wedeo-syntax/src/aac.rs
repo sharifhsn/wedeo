@@ -12,7 +12,9 @@ use wedeo_core::{
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
 
 mod adts_muxer;
+mod latm;
 pub use adts_muxer::{AdtsMuxerFactory, adts_payload_limit};
+pub use latm::{LatmMuxerFactory, LoasFramer};
 
 /// Reframe the syntax of a program_config_element. Byte alignment before
 /// the comment is relative to the containing ASC or raw_data_block.
@@ -473,9 +475,10 @@ impl ElementaryFramer for AacAdtsFramer {
     }
 
     fn probe(head: &[u8]) -> u8 {
-        let Some(mut pos) = find_adts_sync(head) else {
+        let Some(start) = find_adts_sync(head) else {
             return 0;
         };
+        let mut pos = start;
         let mut frames = 0u32;
         let mut first_sr = 0u32;
         let mut first_ch = 0u8;
@@ -500,6 +503,9 @@ impl ElementaryFramer for AacAdtsFramer {
 
         match frames {
             0 => 0,
+            // A complete single ADTS frame is more specific than the generic
+            // MPEG sync fallback, including when the probe ends in the next header.
+            1 if start == 0 && (pos == head.len() || head.get(pos..) == Some(&[0xff])) => 65,
             1 => 25,
             2 => 60,
             _ => 90,

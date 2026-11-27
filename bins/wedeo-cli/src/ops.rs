@@ -3008,7 +3008,21 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let muxer = if out_fmt == "mp3" {
+    let muxer = if out_fmt == "latm" {
+        let interval = req
+            .codec_options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "smc-interval")
+            .map(|(_, v)| {
+                v.parse::<u16>().map_err(|_| {
+                    Error::invalid_argument("latm", "smc-interval must be between 1 and 65535")
+                })
+            })
+            .transpose()?
+            .unwrap_or(20);
+        wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)?
+    } else if out_fmt == "mp3" {
         wedeo::codecs::symphonia::mp3::create_muxer(sink, &req.codec_options)?
     } else {
         muxer_factory.create(sink)?
@@ -3932,8 +3946,8 @@ pub(crate) fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract 
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff"
-        | "aifc" | "caf" => mt == MediaType::Audio,
+        "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
+        | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {

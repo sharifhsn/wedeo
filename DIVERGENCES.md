@@ -863,3 +863,11 @@ middle segments, independent fade-in/out curves and non-overlap fades.
 `afade` and `acrossfade` use the same sample-domain curve functions as the
 FFmpeg reference. The runtime gate checks actual compressed video packet
 clocks and hashes, channel order, and complete decoded PCM.
+
+## AAC in LOAS/LATM
+
+`wedeo ffmpeg -f loas -i pipe:0 -f s16le pipe:1` decodes a file-fed broadcast transport stream incrementally. `wedeo ffmpeg -i source.m4a -c:a copy -f latm output.loas` wraps AAC access units. Copying a LOAS input to MP4 retains the coded AAC bytes with their sample clock. Raw LOAS has no MP4 edit list, so decoding an extracted stream can include encoder priming and tail padding.
+
+The reader uses the existing rusty_aac LATM parser for a single synchronously framed program, layer and subframe. It accepts configurations with inferred or explicit ASC length and variable or fixed access-unit length. A configuration change requiring a new audio track is rejected. The file format carries an 11-bit sync word and a 13-bit length. The writer checks that limit after adding the transport header fields and payload-length bytes.
+
+For fresh framing the default `-smc-interval 20` inserts a StreamMuxConfig on the first and every twentieth subsequent frame. The supported range is 1–65,535. A compatible LOAS-to-LOAS packet copy can retain the original framing, including ancillary data, configuration cadence and LD/ELD frames. Fresh LD/ELD framing is unsupported. The reference muxer also rejects these object types. FFprobe reports the physical LOAS packets on its 1/28,224,000 clock. A short file can have no reported timestamps while its decoded PCM still has a known length. [Runtime acceptance](scripts/check_latm.py)

@@ -531,6 +531,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k.starts_with("c:a:")
                     || k == "q"
                     || k.starts_with("q:a")
+                    || k == "smc-interval"
                     || k.split(':').next() == Some("aac_rc")
             });
         if raw_output.is_some()

@@ -84,6 +84,7 @@ pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock)
             sd,
             SideData::SampleTrim { .. }
                 | SideData::NewExtradata(_)
+                | SideData::OriginalLoasFrame { .. }
                 | SideData::OriginalAdtsFrame(_)
                 | SideData::OggPage { .. }
                 | SideData::OggLink { .. }

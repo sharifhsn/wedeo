@@ -27,7 +27,7 @@ impl ProbeClock {
         let raw = RawPcm::named(format).is_some();
         let output = if raw && let Some(rate) = raw_clock_rate {
             Rational::new(1, rate as i32)
-        } else if format == "aac" {
+        } else if matches!(format, "aac" | "loas") {
             Rational::new(1, 28_224_000)
         } else {
             t.time_base
@@ -123,6 +123,7 @@ impl ProbeClock {
                     skip = skip.max(*skip_start);
                     discard = discard.max(*skip_end);
                 }
+                SideData::OriginalLoasFrame { wire, .. } => bytes = wire.data(),
                 SideData::OriginalAdtsFrame(original) => {
                     bytes = original.data();
                     pos = pos

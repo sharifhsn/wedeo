@@ -20,7 +20,14 @@ pub(super) fn metadata_json(
             let clock = &clocks[index];
             let mut obj = vec![
                 ("index".into(), JsonValue::Int(index as i64)),
-                ("codec_name".into(), JsonValue::Str(t.codec.clone())),
+                (
+                    "codec_name".into(),
+                    JsonValue::Str(if rep.format_name == "loas" {
+                        "aac_latm".into()
+                    } else {
+                        t.codec.clone()
+                    }),
+                ),
                 ("codec_type".into(), JsonValue::Str(t.media_type.clone())),
                 ("time_base".into(), JsonValue::Str(clock.output.to_string())),
             ];

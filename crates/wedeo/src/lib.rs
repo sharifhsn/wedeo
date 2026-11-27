@@ -174,6 +174,18 @@ mod raw_demuxers {
             extensions: &["av1", "obu"],
             mime_types: &["video/av1"],
         };
+        reg.register_muxer(Arc::new(wedeo_syntax::aac::LatmMuxerFactory));
+        reg.register_demuxer(Arc::new(
+            RawDemuxerFactory::<wedeo_syntax::aac::LoasFramer> {
+                descriptor: &DemuxerDescriptor {
+                    name: "loas",
+                    long_name: "Low Overhead Audio Stream",
+                    extensions: &["loas", "latm"],
+                    mime_types: &["audio/MP4A-LATM"],
+                },
+                _marker: PhantomData,
+            },
+        ));
         static AAC_DESC: DemuxerDescriptor = DemuxerDescriptor {
             name: "aac",
             long_name: "Raw AAC ADTS elementary stream",

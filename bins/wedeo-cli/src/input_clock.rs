@@ -11,10 +11,13 @@ pub(crate) struct InputClock {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RawInput {
-    pub format: RawPcm,
-    pub rate: Option<u32>,
-    pub layout: ChannelLayout,
+pub(crate) enum RawInput {
+    Pcm {
+        format: RawPcm,
+        rate: Option<u32>,
+        layout: ChannelLayout,
+    },
+    Elementary(&'static str),
 }
 
 impl RawInput {
@@ -26,13 +29,15 @@ impl RawInput {
         layout: Option<&ChannelLayout>,
     ) -> Option<Self> {
         let format = match name {
+            Some("loas") => return Some(Self::Elementary("loas")),
+            Some("aac") => return Some(Self::Elementary("aac")),
             Some(name) => RawPcm::named(name)?,
             None if rate.is_some() || channels.is_some() || layout.is_some() => {
                 RawPcm::extension(std::path::Path::new(path).extension()?.to_str()?)?
             }
             None => return None,
         };
-        Some(Self {
+        Some(Self::Pcm {
             format,
             rate,
             layout: if name.is_some() {
@@ -44,6 +49,36 @@ impl RawInput {
                 ChannelLayout::mono()
             },
         })
+    }
+    pub fn open(
+        &self,
+        reg: &Registry,
+        path: &str,
+        source: Option<Box<dyn ByteSource>>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+    ) -> Result<Box<dyn Demuxer>> {
+        let source = match source {
+            Some(s) => s,
+            None => Box::new(FileSource::open(path)?),
+        };
+        match self {
+            Self::Pcm {
+                format,
+                rate,
+                layout,
+            } => format.open(source, *rate, layout.clone(), policy),
+            Self::Elementary(name) => {
+                let factory = reg.find_demuxer_by_name(name).ok_or_else(|| {
+                    Error::not_found("input", format!("missing demuxer '{name}'"))
+                })?;
+                match purpose {
+                    DemuxPurpose::Playback => factory.open(source, policy),
+                    DemuxPurpose::Verify => factory.open_for_verify(source, policy),
+                    DemuxPurpose::PacketReport => factory.open_for_probe(source, policy),
+                }
+            }
+        }
     }
 }
 
@@ -60,12 +95,7 @@ pub(crate) fn open_input(
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
     if let Some(raw) = raw {
-        let source = match source {
-            Some(input) => input,
-            None => Box::new(FileSource::open(path)?),
-        };
-        raw.format
-            .open(source, raw.rate, raw.layout.clone(), policy)
+        raw.open(reg, path, source, policy, DemuxPurpose::Playback)
     } else if let Some(input) = source {
         wedeo::open_demuxer(reg, input, None, policy)
     } else {

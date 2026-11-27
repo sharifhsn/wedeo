@@ -1,7 +1,7 @@
 //! File and pipe packet reporting following fftools/ffprobe.c.
 use crate::audio_layout::LayoutOptions;
 use crate::ffmpeg_compat::{ffmpeg_bsfs_text, ffmpeg_version_text, next_arg, strip_file_proto};
-use crate::input_clock::{RawInput, open_input, stdin_source};
+use crate::input_clock::{RawInput, stdin_source};
 use crate::json::JsonValue;
 use crate::ops::{InspectReport, InspectReq, inspect_open};
 mod metadata;
@@ -308,8 +308,14 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     let ext = std::path::Path::new(&path)
         .extension()
         .and_then(|e| e.to_str());
-    let mut demux = if raw.is_some() {
-        open_input(raw.as_ref(), reg, &path, source, policy)?
+    let mut demux = if let Some(raw) = raw {
+        raw.open(
+            reg,
+            &path,
+            source,
+            policy,
+            wedeo::core::DemuxPurpose::PacketReport,
+        )?
     } else if source.is_none()
         && let Some(sub) = crate::ops::try_open_text_subtitle_demuxer(&path, ext)?
     {

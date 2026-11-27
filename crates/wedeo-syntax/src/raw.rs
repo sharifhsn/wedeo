@@ -264,8 +264,6 @@ impl<F: ElementaryFramer> RawStreamDemuxer<F> {
                     }
 
                     let mut pkt = self.framer.packet(&unread[..consume], range, time_base);
-                    pkt.pts = Timestamp::NONE;
-                    pkt.dts = Timestamp::NONE;
                     pkt.duration = duration;
                     pkt.pos = Some(pkt_pos);
                     if is_key {
