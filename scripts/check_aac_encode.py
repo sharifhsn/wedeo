@@ -159,6 +159,32 @@ def main():
                 ref_scores = [snr(pcm[c::2],ref_pcm[c::2]) for c in range(2)]
                 assert max(r-s for r,s in zip(ref_scores,scores)) < 2.5, (bitrate, ref_scores, scores)
         print("Three requested bitrates produced independently decodable stereo audio")
+        # Scope private AAC options to output audio ordinals, with the last
+        # matching option winning. Inspect the bitstream map after remuxing.
+        source(12037,48000,2,"stereo")
+        maps = ["-i",wav,"-i",wav,"-map","0:a","-map","1:a","-c:a","aac",
+                "-aac_pce","1","-aac_pce:a:0","0","-profile:a","aac_main","-profile:a","aac_low","-f","mp4"]
+        for encoder, target in [([native,"ffmpeg","-y"],out),(ref,reference)]:
+            run(*encoder,*maps,target)
+            for i, channel_config in enumerate([2,0]):
+                data = run(*ref,"-i",target,"-map",f"0:a:{i}","-c:a","copy","-f","adts","pipe:1")
+                assert (((data[2] & 1) << 2) | (data[3] >> 6)) == channel_config
+                assert run(*ref,"-f","aac","-i","pipe:0","-f","s16le","pipe:1",data=data)
+        # Noise substitution is content-dependent. Use seeded broadband PCM so
+        # the PNS switch actually changes the payload, and MPEG-2 LC suppresses it.
+        rng = random.Random(19)
+        noise = array.array("h", (rng.randrange(-16000,16001) for _ in range(24576)))
+        run(*ref,"-f","s16le","-ar","48000","-ac","1","-i","pipe:0",wav,
+            data=noise.tobytes() if sys.byteorder == "little" else swapped(noise))
+        for encoder in ([native,"ffmpeg","-y"],ref):
+            def encode_noise(*options):
+                return run(*encoder,"-i",wav,"-c:a","aac","-b:a","32000",*options,"-f","adts","pipe:1")
+            enabled, disabled = encode_noise("-aac_pns","1"), encode_noise("-aac_pns","0")
+            assert enabled != disabled and encode_noise() == enabled
+            assert encode_noise("-profile:a","mpeg2_aac_low","-aac_pns","1") == disabled
+        for profile in ("aac_he","aac_main","bogus"):
+            rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-profile:a",profile,"-f","mp4",out],
+                     b"unsupported AAC encoder profile")
         source(10009,48000,3,"2.1",2)
         rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-f","mp4",out],
                  b"unsupported AAC program configuration")

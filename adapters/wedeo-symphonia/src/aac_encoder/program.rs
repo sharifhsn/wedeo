@@ -12,9 +12,10 @@ struct Program {
 }
 
 impl Program {
-    fn layout(layout: &ChannelLayout) -> Result<Option<Self>> {
+    fn layout(layout: &ChannelLayout, force_pce: bool) -> Result<Option<Self>> {
         let channels = layout.nb_channels;
-        if (1..=6).contains(&channels)
+        if !force_pce
+            && (1..=6).contains(&channels)
             && layout.channels
                 == wedeo_syntax::aac::channel_layout_from_config(channels as u8).channels
         {
@@ -24,6 +25,12 @@ impl Program {
         // additional element. Entries in each group follow AAC speaker order.
         let (front, side, back, lfe, additional): (&[u8], &[u8], &[u8], &[u8], _) =
             match layout.wav_channel_mask() {
+                Some(0x04) => (&[0], &[], &[], &[], 0..0),
+                Some(0x03) => (&[0x10], &[], &[], &[], 0..0),
+                Some(0x07) => (&[0, 0x11], &[], &[], &[], 0..0),
+                Some(0x107) => (&[0, 0x11], &[], &[2], &[], 0..0),
+                Some(0x37) => (&[0, 0x11], &[], &[0x12], &[], 0..0),
+                Some(0x3f) => (&[0, 0x11], &[], &[0x12], &[3], 0..0),
                 Some(0x103) => (&[0x11], &[], &[0], &[], 0..0), // 3.0(back)
                 Some(0x33) => (&[0x10], &[], &[0x14], &[], 2..4), // quad
                 Some(0x603) => (&[0x10], &[0x14], &[], &[], 2..4), // quad(side)
@@ -100,8 +107,8 @@ pub(super) struct Config {
 }
 
 impl Config {
-    pub fn new(rate: u32, layout: &ChannelLayout, requested: i64) -> Result<Self> {
-        let program = Program::layout(layout)?;
+    pub fn new(rate: u32, layout: &ChannelLayout, requested: i64, force_pce: bool) -> Result<Self> {
+        let program = Program::layout(layout, force_pce)?;
         let requested = if requested == 0 {
             program.as_ref().map_or(0, |p| i64::from(p.budget()))
         } else {

@@ -2462,6 +2462,7 @@ fn build_transcode_graph(
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = requested_bitrate.unwrap_or(ap.bit_rate);
+                let aac_config;
                 let mp3_config;
                 let opus_config;
                 let vorbis_config;
@@ -2472,6 +2473,13 @@ fn build_transcode_graph(
                     )?;
                     opus_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &opus_config
+                } else if out_codec_id == CodecId::Aac {
+                    aac_config = wedeo::codecs::symphonia::aac_encoder::Factory::from_options(
+                        &req.codec_options,
+                        ordinal,
+                    )?;
+                    aac_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
+                    &aac_config
                 } else if out_codec_id == CodecId::Mp3 {
                     mp3_config =
                         wedeo::codecs::symphonia::mp3::Config::from_options(&req.codec_options)?;
@@ -2515,12 +2523,6 @@ fn build_transcode_graph(
                 }
                 if out_codec_id == CodecId::Mp2 {
                     wedeo::codecs::symphonia::mp2::configure(
-                        &mut out_ap,
-                        requested_bitrate.unwrap_or(0),
-                    )?;
-                }
-                if out_codec_id == CodecId::Aac {
-                    wedeo::codecs::symphonia::aac_encoder::configure(
                         &mut out_ap,
                         requested_bitrate.unwrap_or(0),
                     )?;

@@ -54,7 +54,7 @@ use wedeo_core::Registry;
 /// **Important:** Call this function **after** native format and codec registrations so
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
-    reg.register_encoder(std::sync::Arc::new(aac_encoder::Factory));
+    reg.register_encoder(std::sync::Arc::new(aac_encoder::Factory::default()));
     reg.register_encoder(std::sync::Arc::new(alac_encoder::Factory));
     reg.register_muxer(std::sync::Arc::new(ogg::Factory(false)));
     reg.register_muxer(std::sync::Arc::new(ogg::Factory(true)));

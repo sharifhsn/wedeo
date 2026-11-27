@@ -11,12 +11,19 @@ The native MP4 reader parses the MPEG-4 AudioSpecificConfig in `esds`.
 For ordinary AAC-LC this supplies the actual channel layout even when
 the `mp4a` entry declares two channels for a mono track.
 
-The general AAC-LC encoder uses rusty_aac 2.3.0 in streaming mode. It writes
-MP4, Matroska and raw ADTS. The runtime check exercises mono, stereo, 3.0,
-3.0(back), 4.0, 5.0 and 5.1, including side-surround variants. Each speaker has
-its own signal. FFmpeg n9.1's AAC encoder describes the side variants as back
-pairs in its program config. Wedeo signals their input positions. Both encoded
-files are reopened with the independent FFmpeg decoder.
+The AAC-LC encoder uses rusty_aac 2.3.0 in streaming mode. The runtime
+regression encodes 20 speaker layouts into MP4, Matroska and ADTS, then
+checks each decoded speaker against its own source signal. Coverage includes
+quad, 6.0, 6.1, 7.0, standard 7.1, and both 7.1 wide layouts. Wedeo uses a
+program configuration element (PCE) when an indexed configuration would lose
+the input speaker positions. FFmpeg 9.1 assigns back speakers to some of the
+same side-surround inputs. Its default boxed 7.1 uses configuration 12, which
+exceeds the three-bit ADTS field, so the 7.1 ADTS reference uses
+`-aac_pce 1`.
+
+The FFmpeg interface accepts stream-specific `-aac_pce`, `-aac_pns` and
+`-profile:a`. MPEG-2 LC disables perceptual noise substitution. Selecting
+an unsupported encoder profile returns an error before writing the output.
 
 MP4 edits and Matroska CodecDelay/DiscardPadding express AAC priming and
 tail padding. Raw ADTS has neither field and retains the full coded windows.
@@ -26,7 +33,7 @@ speaker layout fails. ADTS with multiple raw data blocks or a midstream config
 change also fails. Encoding is qualified for AAC-LC. For mono/stereo below
 96 kb/s per channel the encoder sets a 36 dB signal-to-mask target. Actual
 bitrate, unshifted sample-domain error and presentation lengths are measured
-separately. General eight-channel encoding and perceptual quality parity remain open.
+separately. Other layouts including 2.1, and perceptual quality parity, remain open.
 
 The decoder also supports AAC Main, LTP, HE-AAC, HE-AACv2, LD and ELD without
 low-delay SBR. The CLI regression opens independent bitstreams, including

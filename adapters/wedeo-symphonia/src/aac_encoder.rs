@@ -4,7 +4,75 @@ use program::Config;
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
-pub(crate) struct Factory;
+pub struct Factory {
+    force_pce: bool,
+    pns: bool,
+}
+
+impl Default for Factory {
+    fn default() -> Self {
+        Self {
+            force_pce: false,
+            pns: true,
+        }
+    }
+}
+
+impl Factory {
+    pub fn from_options(options: &[(String, String)], ordinal: usize) -> Result<Self> {
+        // FFmpeg applies the last matching output-stream option.
+        let option = |key: &str| {
+            options.iter().rev().find_map(|(name, value)| {
+                let (base, selector) = name.split_once(':').unwrap_or((name, ""));
+                let matches = matches!(selector, "" | "a")
+                    || selector
+                        .strip_prefix("a:")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        == Some(ordinal);
+                (base == key && matches).then_some(value.as_str())
+            })
+        };
+        let boolean = |key, default| match option(key) {
+            None => Ok(default),
+            Some(v) => match v.to_ascii_lowercase().as_str() {
+                "false" | "n" | "no" | "disable" | "disabled" | "off" => Ok(false),
+                "auto" | "true" | "y" | "yes" | "enable" | "enabled" | "on" => Ok(true),
+                _ => v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (-1..=1).contains(n))
+                    .map(|n| n != 0)
+                    .ok_or_else(|| {
+                        Error::invalid_argument("aac", format!("invalid {key} value '{v}'"))
+                    }),
+            },
+        };
+        let mpeg2 = match option("profile") {
+            None | Some("aac_low" | "1" | "-99") => false,
+            Some("mpeg2_aac_low" | "128") => true,
+            Some(v) => {
+                return Err(Error::unsupported(
+                    "aac",
+                    format!("unsupported AAC encoder profile '{v}'"),
+                ));
+            }
+        };
+        Ok(Self {
+            force_pce: boolean("aac_pce", false)?,
+            pns: boolean("aac_pns", true)? && !mpeg2,
+        })
+    }
+
+    pub fn configure(&self, a: &mut AudioStreamParams, requested: i64) -> Result<()> {
+        a.bit_rate = i64::from(
+            Config::new(a.sample_rate, &a.channel_layout, requested, self.force_pce)?.bitrate,
+        );
+        a.frame_size = 1024;
+        a.initial_padding = 1024;
+        Ok(())
+    }
+}
+
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         &EncoderDescriptor {
@@ -33,9 +101,10 @@ impl EncoderFactory for Factory {
         }
         let channels = a.channel_layout.nb_channels;
         let rate = a.sample_rate;
-        let config = Config::new(rate, &a.channel_layout, a.bit_rate)?;
+        let config = Config::new(rate, &a.channel_layout, a.bit_rate, self.force_pce)?;
         Ok(Box::new(Stream {
-            backend: Elements::new(&config),
+            backend: Elements::new(&config, self.pns),
+            pns: self.pns,
             channels: channels as u16,
             rate,
             id: track.id,
@@ -49,21 +118,14 @@ impl EncoderFactory for Factory {
     }
 }
 
-/// Configure the encoded track using the actual speaker layout and element budget.
-pub fn configure(a: &mut AudioStreamParams, requested: i64) -> Result<()> {
-    a.bit_rate = i64::from(Config::new(a.sample_rate, &a.channel_layout, requested)?.bitrate);
-    a.frame_size = 1024;
-    a.initial_padding = 1024;
-    Ok(())
-}
-
-fn streaming_encoder(bitrate_bps: u32) -> AacEncoder {
+fn streaming_encoder(bitrate_bps: u32, pns: bool) -> AacEncoder {
     // Preserve precision in loud tonal bands when the frame budget is tight.
     // The backend applies this target only below 96 kb/s/channel in mono/stereo.
     let mut tuning = AacTuning::default();
     tuning.mask_smr_db = 36.0;
     let config = AacEncoderConfig {
         bitrate_bps,
+        pns,
         ..Default::default()
     };
     let mut encoder = AacEncoder::with_tuning(config, tuning);
@@ -80,10 +142,11 @@ struct Elements {
 }
 
 impl Elements {
-    fn new(config: &Config) -> Self {
+    fn new(config: &Config, pns: bool) -> Self {
         Self {
-            bed: streaming_encoder(config.bitrate - config.extra_rate),
-            extra: (!config.extra.is_empty()).then(|| streaming_encoder(config.extra_rate.max(1))),
+            bed: streaming_encoder(config.bitrate - config.extra_rate, pns),
+            extra: (!config.extra.is_empty())
+                .then(|| streaming_encoder(config.extra_rate.max(1), pns)),
             bed_pcm: Vec::new(),
             extra_pcm: Vec::new(),
         }
@@ -184,6 +247,7 @@ fn append_element(bed: &[u8], extra: &[u8], paired: bool) -> Result<Vec<u8>> {
 
 struct Stream {
     backend: Elements,
+    pns: bool,
     channels: u16,
     rate: u32,
     id: TrackId,
@@ -285,7 +349,7 @@ impl Encoder for Stream {
         Ok(RecvStatus::Ready(p))
     }
     fn flush(&mut self) {
-        self.backend = Elements::new(&self.config);
+        self.backend = Elements::new(&self.config, self.pns);
         self.origin = None;
         self.samples = 0;
         self.eos = false;
