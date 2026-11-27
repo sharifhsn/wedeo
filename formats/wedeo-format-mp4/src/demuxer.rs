@@ -383,6 +383,7 @@ pub struct Mp4Demuxer {
     health: StreamHealth,
     policy: ErrorPolicy,
     is_fragmented: bool,
+    next_top_level: u64,
     trex_defaults: Vec<Trex>,
     eof: bool,
 }
@@ -696,7 +697,7 @@ impl Mp4Demuxer {
                     e.to_edit_segment(
                         timescale,
                         movie_timescale,
-                        if codec_id == CodecId::Aac && !is_fragmented {
+                        if is_fragmented || codec_id == CodecId::Aac {
                             0
                         } else {
                             tps.duration
@@ -853,6 +854,7 @@ impl Mp4Demuxer {
         if !io.is_seekable() && tracks.iter().any(|t| t.sequence.is_some()) {
             io = crate::replay_source::enable(io)?;
         }
+        let next_top_level = io.tell();
         let mut demuxer = Self {
             probe_order,
             replay: VecDeque::new(),
@@ -863,10 +865,20 @@ impl Mp4Demuxer {
             health: StreamHealth::new(),
             policy,
             is_fragmented,
+            next_top_level,
             trex_defaults,
             eof: false,
         };
         demuxer.probe_audio_tracks()?;
+        if is_fragmented {
+            for (desc, track) in demuxer.header.tracks.iter_mut().zip(&demuxer.tracks) {
+                if desc.indexed_gapless().is_none()
+                    && let Some(gap) = gapless::indexed_prefix(desc, &track.samples)
+                {
+                    desc.set_indexed_gapless(Some(gap));
+                }
+            }
+        }
         Ok(demuxer)
     }
 
@@ -952,6 +964,24 @@ impl Mp4Demuxer {
     /// Returns `Ok(true)` if at least one sample was loaded, `Ok(false)` on clean EOF.
     fn load_next_fragment(&mut self) -> Result<bool> {
         let file_limit = self.io.size_hint().unwrap_or(u64::MAX);
+        if self.next_top_level == u64::MAX {
+            return Ok(false);
+        }
+        if self.io.tell() != self.next_top_level {
+            if self.io.is_seekable() {
+                self.io
+                    .seek_abs(self.next_top_level)
+                    .map_err(|e| Error::io("mp4/moof", &e))?;
+            } else {
+                let ahead = self
+                    .next_top_level
+                    .checked_sub(self.io.tell())
+                    .ok_or_else(|| {
+                        Error::invalid_data("mp4/moof", "fragment scan passed box boundary")
+                    })?;
+                self.io.skip(ahead).map_err(|e| Error::io("mp4/moof", &e))?;
+            }
+        }
         while self.io.tell() < file_limit {
             let moof_offset = self.io.tell();
             let Some(hdr) = boxes::try_read_box_header(&mut self.io)? else {
@@ -963,6 +993,7 @@ impl Mp4Demuxer {
                 moof_offset.saturating_add(hdr.size).min(file_limit)
             };
 
+            self.next_top_level = box_end;
             if &hdr.box_type == b"moof" {
                 let loaded = self.parse_moof(moof_offset, box_end)?;
                 let cur = self.io.tell();
@@ -1206,6 +1237,30 @@ impl Mp4Demuxer {
                 )?;
             }
 
+            // Reads are DTS-ordered on a seekable source, so the last AU
+            // delivered can be in the middle of mdat. Keep the box scan
+            // cursor independent. On a forward-only source read the mdat
+            // header before crossing it, including any bytes after the last AU.
+            if self.is_fragmented && !seekable {
+                while self.next_top_level <= sample.offset && self.io.tell() <= self.next_top_level
+                {
+                    self.io
+                        .skip(self.next_top_level - self.io.tell())
+                        .map_err(|e| Error::io("mp4/mdat", &e))?;
+                    let start = self.next_top_level;
+                    let h = boxes::read_box_header(&mut self.io)?;
+                    self.next_top_level = if h.size == 0 {
+                        u64::MAX
+                    } else {
+                        start
+                            .checked_add(h.size)
+                            .ok_or_else(|| Error::invalid_data("mp4/mdat", "box extent overflow"))?
+                    };
+                    if &h.box_type == b"moof" {
+                        self.parse_moof(start, self.next_top_level)?;
+                    }
+                }
+            }
             // Avoid redundant seek() calls when reading sequential samples.
             if self.io.tell() != sample.offset {
                 if !self.io.is_seekable() && sample.offset > self.io.tell() {

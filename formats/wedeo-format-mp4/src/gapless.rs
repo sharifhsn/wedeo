@@ -78,6 +78,40 @@ pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AudioGapl
     Some(gap)
 }
 
+/// With real samples in the initialization segment, mdhd can declare a
+/// complete track beyond the stts prefix. Verify that extent against every
+/// subsequent fragment; a prefix-only duration does not promise a tail.
+pub(super) fn indexed_prefix(
+    desc: &TrackDescriptor,
+    samples: &[SampleEntry],
+) -> Option<AudioGapless> {
+    let a = desc.params.audio()?;
+    let count = usize::try_from(desc.nb_frames?).ok()?;
+    let last = samples.get(count.checked_sub(1)?)?;
+    let (delay, edit) = desc.single_media_edit()?;
+    let priming = u32::try_from(edit.media_time.get()?).ok()?;
+    let coded = u64::try_from(desc.duration).ok()?;
+    let presentation = u64::try_from(edit.duration).ok()?;
+    let padding = u32::try_from(
+        coded
+            .checked_sub(presentation)?
+            .checked_sub(u64::from(priming))?,
+    )
+    .ok()?;
+    (desc.time_base == Rational::new(1, a.sample_rate as i32)
+        && last.dts.checked_add(i64::from(last.duration))? < desc.duration
+        && delay == i64::from(priming)
+        && priming < 16384
+        && presentation > 0
+        && valid_coded(desc.codec_id, coded, a.frame_size)
+        && valid_padding(desc.codec_id, a.frame_size, padding))
+    .then_some(AudioGapless {
+        priming,
+        padding,
+        presentation,
+    })
+}
+
 pub(super) fn apply_declared(desc: &mut TrackDescriptor, value: &str) {
     let Some(gap) = declared(value, desc) else {
         return;

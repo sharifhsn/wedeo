@@ -905,6 +905,25 @@ Output programs can use explicit stream PIDs, titles, languages and PCR interval
 
 FFmpeg 9.1 reads the MPEG audio remainder but only initializes the leading skip automatically for AAC in an empty-moov file. `ffmpeg -ss 0 -i fragment.mp4 -f s16le output.pcm` also applies the declared MPEG audio skip on tested regular-grid copies. For consumers that require ordinary FFmpeg playback, `wedeo ffmpeg -i source.mp4 -c copy -movflags +faststart -f mp4 pipe:1` writes a classic front-loaded index. That layout buffers the media before emitting the full movie. Multiple independent tracks and irregular audible final-frame clocks are ineligible for the shared iTunes declaration. [Runtime regression](scripts/check_mpeg_audio_fragments.py)
 
+### Choosing fragment boundaries
+
+`-frag_duration` uses microseconds, `-frag_size` uses compressed payload bytes,
+and `-min_frag_duration` sets the minimum elapsed time before a cut. Either
+maximum selects fragmented output on files and pipes. `-movflags +frag_every_frame`
+cuts at each packet subject to the minimum duration. A duration cut uses the
+current track's decode clock. A byte cut includes the incoming packet size.
+For example, `-movflags +empty_moov -frag_duration 100000 -f mp4 pipe:1`
+requests an empty initial sample table and 100 ms fragments.
+
+With an explicit fragmentation method and no empty- or delayed-moov flag,
+the first media block is indexed in the initial movie header. Subsequent
+blocks carry fragment indexes. With `+delay_moov` the initial fragment waits
+for every mapped track or EOS. Native builds spill large fragment payloads to
+temporary storage. The WebAssembly backend uses memory-backed storage. The
+default automatic byte boundary remains 1 MiB. Numeric limits support decimal,
+hexadecimal and common SI/binary magnitude suffixes. General FFmpeg arithmetic
+expressions remain outside the parser. [Runtime checks](scripts/check_fragment_cadence.py)
+
 ### Fresh fragmented audio encodes
 
 A fresh fragmented encode carries the encoder’s priming and actual terminal discard. The writer emits `ftyp` immediately, then writes the initialization segment when the first media fragment is ready. File and stdin sources use the same bounded fragment buffer. A complete encode that fits in this buffer can declare its exact presentation at EOS. For unchanged-rate, unfiltered PCM with a known byte extent, the encoder can also declare the full extent before emitting a longer stream. Wedeo checks the emitted coded count and terminal padding against that declaration.

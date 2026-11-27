@@ -53,7 +53,7 @@ impl TrackState {
     /// An empty edit before positively timestamped sound also participates
     /// in mov.c's last-packet duration calculation. Keep the complete coded
     /// AU if its presentation PTS is already beyond the reported extent.
-    pub(super) fn finish_delayed_audio(&self, frag: &mut FragmentTrackData) {
+    pub(super) fn finish_delayed_audio<P>(&self, frag: &mut FragmentTrackData<P>) {
         let first = self.first_dts.unwrap_or(0);
         if !self.packet_trim || first <= 0 || self.codec_id == CodecId::Eac3 {
             return;
@@ -67,15 +67,15 @@ impl TrackState {
         };
         let extent = coded.min((first as u64).saturating_add(end));
         let mut cursor = coded;
-        for sample in frag.samples.iter_mut().rev() {
-            let frame = u64::from(sample.coded_duration);
+        for (sample, &coded) in frag.samples.iter_mut().zip(&self.fragment_windows).rev() {
+            let frame = u64::from(coded);
             let Some(start) = cursor.checked_sub(frame) else {
                 return;
             };
             if start < end {
                 let pts = (first as u64).saturating_add(start);
                 sample.duration = if pts >= extent {
-                    sample.coded_duration
+                    coded
                 } else {
                     frame.min(extent - pts) as u32
                 };
@@ -88,9 +88,9 @@ impl TrackState {
     /// Use the first fragment's actual decode origin and actual packet trims.
     /// On EOS the bounded fragment is already a complete index. For a longer
     /// unmeasured input the zero-duration media edit remains open to EOF.
-    pub(super) fn prepare_fragment_edit(
+    pub(super) fn prepare_fragment_edit<P>(
         &mut self,
-        frag: &mut FragmentTrackData,
+        frag: &mut FragmentTrackData<P>,
         origin: Option<(i64, Rational)>,
         single_audio: bool,
         eof: bool,
@@ -134,7 +134,8 @@ impl TrackState {
         let uniform = frag
             .samples
             .iter()
-            .all(|s| s.cts_offset == 0 && s.duration <= s.coded_duration);
+            .zip(&self.fragment_windows)
+            .all(|(s, &coded)| s.cts_offset == 0 && s.duration <= coded);
         let standard = single_audio && uniform && skip == media && skip < 16384;
         let kept = frag
             .samples
@@ -205,8 +206,8 @@ impl TrackState {
         self.edit_list.push(edit(Timestamp::new(skip), extent));
         if let Some(g) = gap {
             self.indexed_gapless = Some(g);
-            for s in &mut frag.samples {
-                s.duration = s.coded_duration;
+            for (s, &coded) in frag.samples.iter_mut().zip(&self.fragment_windows) {
+                s.duration = coded;
             }
         }
         Ok(())

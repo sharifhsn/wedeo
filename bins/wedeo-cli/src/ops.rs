@@ -3731,40 +3731,6 @@ fn retain_gapless_copy<'a>(
     }
 }
 
-fn mp4_fragmentation(options: &[(String, String)]) -> Option<bool> {
-    let mut flags = 0u8;
-    for (_, value) in options.iter().filter(|(k, _)| k == "movflags") {
-        let mut text = value.as_str();
-        if !text.starts_with(['+', '-']) {
-            flags = 0;
-        }
-        while !text.is_empty() {
-            let remove = text.starts_with('-');
-            text = text.strip_prefix(['+', '-']).unwrap_or(text);
-            let n = text.find(['+', '-']).unwrap_or(text.len());
-            let bit = match &text[..n] {
-                "faststart" => 1,
-                "empty_moov" => 2,
-                "frag_keyframe" => 4,
-                _ => 0,
-            };
-            if remove {
-                flags &= !bit;
-            } else {
-                flags |= bit;
-            }
-            text = &text[n..];
-        }
-    }
-    if flags & 6 != 0 {
-        Some(true)
-    } else if flags & 1 != 0 {
-        Some(false)
-    } else {
-        None
-    }
-}
-
 fn configured_muxer(
     factory: &dyn wedeo::core::MuxerFactory,
     out_fmt: &str,
@@ -3789,15 +3755,9 @@ fn configured_muxer(
     } else if out_fmt == "mp3" {
         wedeo::codecs::symphonia::mp3::create_muxer(sink, options)
     } else if matches!(out_fmt, "mp4" | "mov")
-        && let Some(fragmented) = mp4_fragmentation(options)
+        && let Some(policy) = wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?
     {
-        Ok(Box::new(
-            wedeo::formats::mp4::muxer::Mp4Muxer::with_fragmentation(
-                sink,
-                out_fmt == "mov",
-                fragmented,
-            ),
-        ))
+        Ok(Box::new(policy.open(sink, out_fmt == "mov")))
     } else {
         factory.create(sink)
     }

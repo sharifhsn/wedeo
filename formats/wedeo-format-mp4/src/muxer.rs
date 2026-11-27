@@ -15,6 +15,9 @@ use crate::atoms;
 
 #[path = "fragment_audio.rs"]
 mod fragment_audio;
+#[path = "fragment_policy.rs"]
+mod fragment_policy;
+pub use fragment_policy::FragmentPolicy;
 
 /// Per-track state accumulated during muxing.
 pub struct TrackState {
@@ -66,6 +69,9 @@ pub struct TrackState {
     pub indexed_gapless: Option<wedeo_core::AudioGapless>,
     fragment_delay: i64,
     fragment_media_origin: Option<i64>,
+    fragment_windows: Vec<u32>,
+    cut_start: Option<i64>,
+    presentation_shift: i64,
     packet_trim: bool,
     audio_extent: Option<wedeo_core::AudioExtent>,
 
@@ -76,7 +82,6 @@ pub struct TrackState {
 /// One sample inside a `moof` fragment.
 #[derive(Debug, Clone, Copy)]
 pub struct FragmentSample {
-    coded_duration: u32,
     pub duration: u32,
     pub size: u32,
     pub cts_offset: i32,
@@ -84,12 +89,12 @@ pub struct FragmentSample {
 }
 
 /// Per-track fragment buffer for fMP4 `traf` / `trun` generation.
-pub struct FragmentTrackData {
+pub struct FragmentTrackData<P = Vec<u8>> {
     pub track_id: u32,
     pub base_decode_time: i64,
     pub data_offset: i32,
     pub samples: Vec<FragmentSample>,
-    pub payload: Vec<u8>,
+    pub payload: P,
 }
 
 // Native faststart keeps at most 8 MiB of media payload in memory.
@@ -115,8 +120,11 @@ pub struct Mp4Muxer {
     // Fragmented MP4 state
     frag_seq: u32,
     pending_moov: bool,
+    initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
-    frag_tracks: Vec<FragmentTrackData>,
+    frag_tracks: Vec<FragmentTrackData<MediaSpool>>,
+    policy: FragmentPolicy,
+    cut_origin: Option<(i64, Rational)>,
     frag_total_bytes: usize,
 }
 
@@ -140,8 +148,11 @@ impl Mp4Muxer {
             mdat_bytes: 0,
             frag_seq: 0,
             pending_moov: false,
+            initial_index: false,
             fragment_origin: None,
             frag_tracks: Vec::new(),
+            policy: FragmentPolicy::default(),
+            cut_origin: None,
             frag_total_bytes: 0,
         }
     }
@@ -162,69 +173,158 @@ impl Mp4Muxer {
         if self.pending_moov {
             self.start_packet_timed_fragments(eof)?;
         }
-        let mut active: Vec<FragmentTrackData> = Vec::new();
-        for (ft, track) in self.frag_tracks.iter_mut().zip(&self.tracks) {
-            if !ft.samples.is_empty() {
-                let time_base = Rational::new(1, track.timescale as i32);
-                let offset = self.fragment_origin.map_or(0, |(origin, tb)| {
-                    rescale_q(origin.saturating_neg(), tb, time_base)
-                });
-                let start = match track.fragment_media_origin {
-                    Some(first) => ft.base_decode_time.checked_sub(first),
-                    None => ft.base_decode_time.checked_add(offset),
-                }
-                .filter(|&v| v >= 0)
-                .ok_or_else(|| {
-                    Error::invalid_data(
-                        "mp4/muxer",
-                        "fragment decode time precedes established origin",
-                    )
-                })?;
-                active.push(FragmentTrackData {
-                    track_id: ft.track_id,
-                    base_decode_time: start,
-                    data_offset: 0,
-                    samples: std::mem::take(&mut ft.samples),
-                    payload: std::mem::take(&mut ft.payload),
-                });
+        if self.frag_tracks.iter().all(|t| t.samples.is_empty()) {
+            if self.initial_index {
+                self.write_fragment_moov()?;
+                self.initial_index = false;
             }
-        }
-        self.frag_total_bytes = 0;
-
-        if active.is_empty() {
             return Ok(());
         }
-
-        self.frag_seq += 1;
-        let trial_moof = atoms::write_moof(self.frag_seq, &active);
-        let moof_size = trial_moof.len() as i32;
-
-        let mut payload_offset = 0i32;
-        for frag in &mut active {
-            frag.data_offset = moof_size + 8 + payload_offset;
-            payload_offset += frag.payload.len() as i32;
+        for (ft, track) in self.frag_tracks.iter_mut().zip(&mut self.tracks) {
+            if ft.samples.is_empty() {
+                continue;
+            }
+            let time_base = Rational::new(1, track.timescale as i32);
+            let offset = self.fragment_origin.map_or(0, |(origin, tb)| {
+                rescale_q(origin.saturating_neg(), tb, time_base)
+            });
+            let first_dts = ft.base_decode_time;
+            ft.base_decode_time = match track.fragment_media_origin {
+                Some(first) => ft.base_decode_time.checked_sub(first),
+                None => ft.base_decode_time.checked_add(offset),
+            }
+            .filter(|&v| v >= 0)
+            .ok_or_else(|| {
+                Error::invalid_data(
+                    "mp4/muxer",
+                    "fragment decode time precedes established origin",
+                )
+            })?;
+            if self.initial_index {
+                // An stts table begins at media tick zero. Express any later
+                // first sample as a movie edit and rebase future tfdt values.
+                let start = ft.base_decode_time;
+                if start > 0 {
+                    let empty = EditSegment {
+                        media_time: wedeo_core::Timestamp::NONE,
+                        duration: start,
+                        time_base,
+                        rate: Rational::new(1, 1),
+                    };
+                    if track.edit_list.is_empty() {
+                        track.edit_list.push(empty);
+                        track.edit_list.push(EditSegment {
+                            media_time: wedeo_core::Timestamp::new(0),
+                            duration: 0,
+                            time_base,
+                            rate: Rational::new(1, 1),
+                        });
+                    } else if let Some(first) = track
+                        .edit_list
+                        .first_mut()
+                        .filter(|e| e.media_time.is_none())
+                    {
+                        first.duration = first.duration.saturating_add(rescale_q(
+                            start,
+                            time_base,
+                            first.time_base,
+                        ));
+                    } else {
+                        track.edit_list.insert(0, empty);
+                    }
+                }
+                track.fragment_media_origin = Some(first_dts);
+            }
+            track.fragment_windows.clear();
         }
-
-        let moof = atoms::write_moof(self.frag_seq, &active);
-        let mdat_size = (8 + payload_offset as usize) as u32;
-
-        self.sink
-            .write_all(&moof)
-            .map_err(|e| Error::io("mp4/muxer", &e))?;
-        self.sink
-            .write_all(&mdat_size.to_be_bytes())
-            .map_err(|e| Error::io("mp4/muxer", &e))?;
-        self.sink
-            .write_all(b"mdat")
-            .map_err(|e| Error::io("mp4/muxer", &e))?;
-        for frag in &active {
-            self.sink
-                .write_all(&frag.payload)
-                .map_err(|e| Error::io("mp4/muxer", &e))?;
+        let header = if self.initial_index {
+            self.initial_index = false;
+            self.initial_fragment_moov()?
+        } else {
+            self.frag_seq = self
+                .frag_seq
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment sequence overflow"))?;
+            let mut offset = atoms::write_moof(self.frag_seq, &self.frag_tracks).len() + 8;
+            for ft in &mut self.frag_tracks {
+                if ft.samples.is_empty() {
+                    continue;
+                }
+                ft.data_offset = i32::try_from(offset).map_err(|_| {
+                    Error::invalid_data("mp4/muxer", "fragment data offset out of range")
+                })?;
+                for sample in &ft.samples {
+                    offset = offset.checked_add(sample.size as usize).ok_or_else(|| {
+                        Error::invalid_data("mp4/muxer", "fragment size overflow")
+                    })?;
+                }
+            }
+            atoms::write_moof(self.frag_seq, &self.frag_tracks)
+        };
+        let mdat = u32::try_from(
+            self.frag_total_bytes
+                .checked_add(8)
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment size overflow"))?,
+        )
+        .map_err(|_| Error::invalid_data("mp4/muxer", "fragment exceeds 32-bit mdat"))?;
+        let io = |e| Error::io("mp4/fragment", &e);
+        self.sink.write_all(&header).map_err(io)?;
+        self.sink.write_all(&mdat.to_be_bytes()).map_err(io)?;
+        self.sink.write_all(b"mdat").map_err(io)?;
+        for ft in &mut self.frag_tracks {
+            if ft.samples.is_empty() {
+                continue;
+            }
+            ft.payload.rewind().map_err(io)?;
+            std::io::copy(&mut ft.payload, &mut self.sink).map_err(io)?;
+            ft.payload.rewind().map_err(io)?;
+            #[cfg(not(target_arch = "wasm32"))]
+            ft.payload.set_len(0).map_err(io)?;
+            #[cfg(target_arch = "wasm32")]
+            ft.payload.get_mut().clear();
+            ft.samples.clear();
         }
+        self.frag_total_bytes = 0;
         self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
 
         Ok(())
+    }
+
+    /// A nonempty MOV initialization segment indexes the first actual media
+    /// payload. Subsequent fragments continue after these same samples.
+    fn initial_fragment_moov(&mut self) -> Result<Vec<u8>> {
+        let mut offset = 0u64;
+        let mut clocks = Vec::with_capacity(self.tracks.len());
+        for (track, ft) in self.tracks.iter_mut().zip(&self.frag_tracks) {
+            clocks.push(track.duration_ts);
+            track.duration_ts = 0;
+            track.sample_count = u32::try_from(ft.samples.len())
+                .map_err(|_| Error::invalid_data("mp4/muxer", "too many initial samples"))?;
+            for (i, sample) in ft.samples.iter().enumerate() {
+                track.chunk_offsets.push(offset);
+                track.sample_sizes.push(sample.size);
+                track.sample_durations.push(sample.duration);
+                track.cts_offsets.push(sample.cts_offset);
+                track.has_cts |= sample.cts_offset != 0;
+                if sample.is_key {
+                    track.sync_samples.push(i as u32 + 1);
+                }
+                track.duration_ts += u64::from(sample.duration);
+                offset += u64::from(sample.size);
+            }
+        }
+        let header = self.build_faststart_moov(8);
+        for (t, clock) in self.tracks.iter_mut().zip(clocks) {
+            t.duration_ts = clock;
+            t.sample_count = 0;
+            t.chunk_offsets.clear();
+            t.sample_sizes.clear();
+            t.sample_durations.clear();
+            t.cts_offsets.clear();
+            t.sync_samples.clear();
+            t.has_cts = false;
+        }
+        Ok(header)
     }
 
     fn build_faststart_moov(&mut self, mdat_header_size: u64) -> Vec<u8> {
@@ -237,7 +337,7 @@ impl Mp4Muxer {
         let trial_moov = atoms::write_moov(
             &self.tracks,
             self.movie_timescale,
-            false,
+            self.fragmented,
             &self.metadata,
             &self.chapters,
         );
@@ -252,7 +352,7 @@ impl Mp4Muxer {
             let moov = atoms::write_moov(
                 &self.tracks,
                 self.movie_timescale,
-                false,
+                self.fragmented,
                 &self.metadata,
                 &self.chapters,
             );
@@ -533,6 +633,15 @@ impl Mp4Muxer {
                 indexed_gapless: None,
                 fragment_delay: 0,
                 fragment_media_origin: None,
+                fragment_windows: Vec::new(),
+                cut_start: None,
+                presentation_shift: desc.single_media_edit().map_or(0, |(delay, e)| {
+                    rescale_q(
+                        delay.saturating_sub(e.media_time.raw()),
+                        desc.time_base,
+                        Rational::new(1, timescale as i32),
+                    )
+                }),
                 audio_extent: desc.audio_extent,
                 packet_trim: self.fragmented
                     && !self.quicktime
@@ -557,7 +666,10 @@ impl Mp4Muxer {
                 base_decode_time: 0,
                 data_offset: 0,
                 samples: Vec::new(),
-                payload: Vec::new(),
+                #[cfg(not(target_arch = "wasm32"))]
+                payload: tempfile::spooled_tempfile(1_048_576 / header.tracks.len()),
+                #[cfg(target_arch = "wasm32")]
+                payload: MediaSpool::default(),
             });
         }
 
@@ -574,10 +686,13 @@ impl Mp4Muxer {
         if self.fragmented && !self.quicktime {
             self.prepare_gapless_copy(header);
         }
-        self.pending_moov = self
-            .tracks
-            .iter()
-            .any(|t| t.packet_trim && t.edit_list.is_empty());
+        self.initial_index = self.policy.indexed_first();
+        self.pending_moov = self.initial_index
+            || self.policy.delayed()
+            || self
+                .tracks
+                .iter()
+                .any(|t| t.packet_trim && t.edit_list.is_empty());
         if self.fragmented && !self.pending_moov {
             self.write_fragment_moov()?;
         }
@@ -611,7 +726,9 @@ impl Mp4Muxer {
                 track.prepare_fragment_edit(frag, self.fragment_origin, single_audio, eof)?;
             }
         }
-        self.write_fragment_moov()?;
+        if !self.initial_index {
+            self.write_fragment_moov()?;
+        }
         self.pending_moov = false;
         Ok(())
     }
@@ -1100,6 +1217,10 @@ impl Mp4Muxer {
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
         if self.fragmented {
+            // Fragment cutting uses the input presentation clock, independently
+            // of the output tfdt shift used to preserve decoder preroll.
+            let cut_dts = dts.saturating_add(self.tracks[track_idx].presentation_shift);
+            let origin = *self.cut_origin.get_or_insert((cut_dts, track_tb));
             let dts = dts
                 .checked_add(self.tracks[track_idx].fragment_delay)
                 .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment clock overflow"))?;
@@ -1111,7 +1232,7 @@ impl Mp4Muxer {
                         < i128::from(old) * i128::from(track_tb.den)
                 })
             {
-                if self.frag_seq != 0 {
+                if self.frag_seq != 0 || (self.policy.indexed_first() && !self.initial_index) {
                     return Err(Error::invalid_data(
                         "mp4/muxer",
                         "earlier decoder preroll after initial fragment",
@@ -1130,8 +1251,28 @@ impl Mp4Muxer {
                 && self.frag_tracks[track_idx].samples.last().is_some_and(|s| {
                     s.duration > 0 && s.duration < self.tracks[track_idx].audio_frame_samples
                 });
-            if (is_video_key && !awaiting_start && self.frag_total_bytes > 0)
-                || (self.frag_total_bytes >= 1_048_576 && !join_postroll)
+            let ft = &self.frag_tracks[track_idx];
+            let elapsed = if ft.samples.is_empty() {
+                0
+            } else {
+                rescale_q(
+                    cut_dts.saturating_sub(self.tracks[track_idx].cut_start.unwrap_or(cut_dts)),
+                    track_tb,
+                    wedeo_core::TIME_BASE_Q,
+                )
+            };
+            let waiting_for_tracks = self.pending_moov
+                && (self.policy.delayed() || self.initial_index)
+                && self.frag_tracks.iter().any(|ft| ft.samples.is_empty());
+            if !waiting_for_tracks
+                && !(join_postroll && self.policy.automatic())
+                && self.policy.cut(
+                    elapsed,
+                    self.frag_total_bytes,
+                    data.len(),
+                    is_video_key && !awaiting_start,
+                    !ft.samples.is_empty(),
+                )
             {
                 self.flush_fragment(false)?;
             }
@@ -1139,17 +1280,34 @@ impl Mp4Muxer {
             let duration = self.tracks[track_idx].commit_fragment_duration(dts, duration)?;
             let ft = &mut self.frag_tracks[track_idx];
             if ft.samples.is_empty() {
+                // movenc starts a track's first cluster at the common zero
+                // when it shifts negative DTS and omits initial edit lists.
+                let track = &mut self.tracks[track_idx];
+                track.cut_start = Some(
+                    if track.cut_start.is_none() && !self.policy.separate_origins {
+                        rescale_q(origin.0, origin.1, track_tb)
+                    } else {
+                        cut_dts
+                    },
+                );
                 ft.base_decode_time = dts;
             }
             ft.samples.push(FragmentSample {
-                coded_duration: coded_frame,
                 duration,
                 size: data.len() as u32,
                 cts_offset,
                 is_key,
             });
-            ft.payload.extend_from_slice(data);
-            self.frag_total_bytes += data.len();
+            if self.tracks[track_idx].packet_trim {
+                self.tracks[track_idx].fragment_windows.push(coded_frame);
+            }
+            ft.payload
+                .write_all(data)
+                .map_err(|e| Error::io("mp4/fragment", &e))?;
+            self.frag_total_bytes = self
+                .frag_total_bytes
+                .checked_add(data.len())
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment size overflow"))?;
             self.tracks[track_idx].next_dts = dts + i64::from(duration);
         } else {
             let offset_in_mdat = self.mdat_bytes;

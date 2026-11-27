@@ -95,8 +95,7 @@ pub fn write_moov(
     chapters: &[Chapter],
 ) -> Vec<u8> {
     let duration_in_movie = |t: &TrackState| {
-        if (fragmented || t.sample_count == 0) && (tracks.len() != 1 || t.indexed_gapless.is_none())
-        {
+        if t.sample_count == 0 && (tracks.len() != 1 || t.indexed_gapless.is_none()) {
             return 0;
         }
         if t.edit_list.is_empty() {
@@ -115,6 +114,10 @@ pub fn write_moov(
 
     let mut moov_content = Vec::new();
     moov_content.extend_from_slice(&mvhd);
+    // With a populated stts, mov.c clamps the reader's duration to that
+    // prefix before parsing udta. Applying a whole-file remainder there
+    // would discard audible samples from the middle of a live movie.
+    let tag_gapless = !fragmented || tracks.iter().all(|t| t.sample_count == 0);
     for (i, track) in tracks.iter().enumerate() {
         let track_id = i as u32 + 1;
         let track_duration_movie = duration_in_movie(track);
@@ -128,7 +131,7 @@ pub fn write_moov(
         moov_content.extend_from_slice(&trak);
         // The freeform tag applies to the immediately preceding soundtrack in
         // the MOV reader. Keep the original track order and a single movie udta.
-        if track.indexed_gapless.is_some() {
+        if tag_gapless && track.indexed_gapless.is_some() {
             moov_content.extend_from_slice(&write_udta(metadata, chapters, track.indexed_gapless));
         }
     }
@@ -138,7 +141,7 @@ pub fn write_moov(
     }
 
     if (!metadata.is_empty() || !chapters.is_empty())
-        && tracks.iter().all(|t| t.indexed_gapless.is_none())
+        && (!tag_gapless || tracks.iter().all(|t| t.indexed_gapless.is_none()))
     {
         let udta = write_udta(metadata, chapters, None);
         if !udta.is_empty() {
@@ -294,16 +297,16 @@ fn write_mvex(tracks: &[TrackState]) -> Vec<u8> {
 }
 
 /// Build a `moof` box for a fragment.
-pub fn write_moof(sequence_number: u32, frags: &[FragmentTrackData]) -> Vec<u8> {
+pub fn write_moof<P>(sequence_number: u32, frags: &[FragmentTrackData<P>]) -> Vec<u8> {
     let mut moof_content = Vec::new();
     moof_content.extend_from_slice(&full_box(b"mfhd", 0, 0, &sequence_number.to_be_bytes()));
-    for frag in frags {
+    for frag in frags.iter().filter(|f| !f.samples.is_empty()) {
         moof_content.extend_from_slice(&write_traf(frag));
     }
     mp4_box(b"moof", &moof_content)
 }
 
-fn write_traf(frag: &FragmentTrackData) -> Vec<u8> {
+fn write_traf<P>(frag: &FragmentTrackData<P>) -> Vec<u8> {
     let mut content = Vec::new();
     // tfhd: flags = 0x020000 (default-base-is-moof)
     content.extend_from_slice(&full_box(
@@ -501,7 +504,14 @@ fn write_mdia(track: &TrackState, fragmented: bool) -> Vec<u8> {
 
 fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     let dur = if fragmented {
-        track.indexed_gapless.and_then(|g| g.coded()).unwrap_or(0)
+        track
+            .indexed_gapless
+            .and_then(|g| g.coded())
+            .unwrap_or(if track.sample_count > 0 {
+                track.duration_ts
+            } else {
+                0
+            })
     } else {
         track.duration_ts
     };
@@ -584,7 +594,7 @@ fn write_dinf() -> Vec<u8> {
 fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
     let mut content = Vec::new();
     content.extend_from_slice(&write_stsd(track));
-    if fragmented {
+    if fragmented && track.sample_count == 0 {
         let empty = 0u32.to_be_bytes();
         content.extend_from_slice(&full_box(b"stts", 0, 0, &empty));
         content.extend_from_slice(&full_box(b"stsc", 0, 0, &empty));

@@ -1,0 +1,147 @@
+//! FFmpeg MOV fragment cutting rules (movenc.c). Durations are microseconds
+//! at the output stream clock; size limits count compressed media bytes.
+use super::Mp4Muxer;
+use wedeo_core::{ByteSink, Error, Result};
+
+#[derive(Default, Clone, Copy)]
+pub struct FragmentPolicy {
+    max_us: u32,
+    min_us: u32,
+    bytes: u32,
+    flags: u8,
+    pub(super) separate_origins: bool,
+}
+
+const FASTSTART: u8 = 1;
+const EMPTY: u8 = 2;
+const KEY: u8 = 4;
+const EVERY: u8 = 8;
+const DELAY: u8 = 16;
+
+impl FragmentPolicy {
+    pub fn parse(options: &[(String, String)]) -> Result<Option<Self>> {
+        let mut policy = Self::default();
+        let mut edit_lists = None;
+        let mut make_zero = true;
+        for (key, value) in options {
+            match key.as_str() {
+                "frag_duration" => policy.max_us = integer(key, value)?,
+                "min_frag_duration" => policy.min_us = integer(key, value)?,
+                "frag_size" => policy.bytes = integer(key, value)?,
+                "use_editlist" => {
+                    edit_lists = match value.as_str() {
+                        "1" | "true" => Some(true),
+                        "0" | "false" => Some(false),
+                        _ => None,
+                    }
+                }
+                "avoid_negative_ts" => {
+                    make_zero = matches!(value.as_str(), "auto" | "-1" | "make_zero" | "2")
+                }
+                "movflags" => {
+                    let mut rest = value.as_str();
+                    if !rest.starts_with(['+', '-']) {
+                        policy.flags = 0;
+                    }
+                    while !rest.is_empty() {
+                        let remove = rest.starts_with('-');
+                        rest = rest.strip_prefix(['+', '-']).unwrap_or(rest);
+                        let n = rest.find(['+', '-']).unwrap_or(rest.len());
+                        let bit = match &rest[..n] {
+                            "faststart" => FASTSTART,
+                            "empty_moov" => EMPTY,
+                            "frag_keyframe" => KEY,
+                            "frag_every_frame" => EVERY,
+                            "delay_moov" => DELAY,
+                            _ => 0,
+                        };
+                        if remove {
+                            policy.flags &= !bit;
+                        } else {
+                            policy.flags |= bit;
+                        }
+                        rest = &rest[n..];
+                    }
+                }
+                _ => {}
+            }
+        }
+        policy.separate_origins = !make_zero || edit_lists.unwrap_or(policy.flags & DELAY != 0);
+        Ok(
+            (policy.flags != 0 || policy.max_us != 0 || policy.min_us != 0 || policy.bytes != 0)
+                .then_some(policy),
+        )
+    }
+
+    pub fn open(self, sink: Box<dyn ByteSink>, quicktime: bool) -> Mp4Muxer {
+        let fragmented = self.max_us != 0
+            || self.bytes != 0
+            || self.flags & (EMPTY | KEY | EVERY | DELAY) != 0
+            || (self.flags & FASTSTART == 0 && !sink.is_seekable());
+        let mut muxer = Mp4Muxer::with_fragmentation(sink, quicktime, fragmented);
+        muxer.policy = self;
+        muxer
+    }
+
+    pub(super) fn indexed_first(self) -> bool {
+        self.flags & (EMPTY | DELAY) == 0
+            && (self.max_us != 0 || self.bytes != 0 || self.flags & (KEY | EVERY) != 0)
+    }
+
+    pub(super) fn delayed(self) -> bool {
+        self.flags & DELAY != 0
+    }
+
+    pub(super) fn automatic(self) -> bool {
+        self.max_us == 0 && self.bytes == 0 && self.flags & EVERY == 0
+    }
+
+    pub(super) fn cut(
+        self,
+        elapsed_us: i64,
+        accumulated: usize,
+        incoming: usize,
+        key: bool,
+        track_has_data: bool,
+    ) -> bool {
+        if accumulated == 0 || elapsed_us < i64::from(self.min_us) {
+            return false;
+        }
+        let automatic = self.automatic();
+        (self.max_us != 0 && elapsed_us >= i64::from(self.max_us))
+            || (self.bytes != 0 && accumulated.saturating_add(incoming) >= self.bytes as usize)
+            || self.flags & EVERY != 0
+            || (key
+                && ((self.flags & KEY != 0 && track_has_data)
+                    || (automatic && self.flags & KEY == 0)))
+            || (automatic && accumulated >= 1_048_576)
+    }
+}
+
+fn integer(key: &str, value: &str) -> Result<u32> {
+    let bad = || {
+        Error::invalid_argument(
+            "mp4/muxer",
+            format!("{key} needs a nonnegative 32-bit integer"),
+        )
+    };
+    let s = value.trim();
+    let n = if let Some(hex) = s.strip_prefix("0x") {
+        u32::from_str_radix(hex, 16).map_err(|_| bad())? as f64
+    } else {
+        let (s, bits) = s.strip_suffix('B').map_or((s, 1.), |v| (v, 8.));
+        let (v, base) = s.strip_suffix('i').map_or((s, 1000f64), |v| (v, 1024.));
+        let (v, exp) = match v.as_bytes().last() {
+            Some(b'K' | b'k') => (&v[..v.len() - 1], 1),
+            Some(b'M') => (&v[..v.len() - 1], 2),
+            Some(b'G') => (&v[..v.len() - 1], 3),
+            _ if base == 1024. => return Err(bad()),
+            _ => (v, 0),
+        };
+        v.parse::<f64>().map_err(|_| bad())? * base.powi(exp) * bits
+    };
+    if !(0.0..=f64::from(i32::MAX)).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n.round_ties_even() as u32)
+}
