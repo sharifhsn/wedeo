@@ -9,7 +9,7 @@ use crate::{
 use join::{Join, Mode};
 use std::{
     any::Any,
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Arc,
 };
 use wedeo::{
@@ -28,8 +28,8 @@ fn bad(msg: impl Into<String>) -> Error {
 pub struct Request {
     pub inputs: Vec<FfmpegInputSpec>,
     pub graph: Option<String>,
-    pub mapped: Option<String>,
-    pub label_position: usize,
+    /// Number of preceding physical map rules and name, in command-line order.
+    pub mapped: Vec<(usize, String)>,
     pub physical: Vec<crate::stream_map::Rule>,
 }
 
@@ -95,6 +95,22 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
 struct OpenInput {
     header: ContainerHeader,
     demux: Option<Box<dyn Demuxer>>,
+}
+impl OpenInput {
+    fn take_demux(
+        &mut self,
+        spec: &FfmpegInputSpec,
+        reg: &Registry,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        if let Some(demux) = self.demux.take() {
+            return Ok(demux);
+        }
+        if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:") {
+            return Err(bad("cannot reopen stdin for a second branch"));
+        }
+        open_input(spec, reg, policy)
+    }
 }
 fn open_input(
     spec: &FfmpegInputSpec,
@@ -164,13 +180,7 @@ impl Compiler<'_> {
         let (index, port) = port(label, &self.opened)?;
         let spec = &self.inputs[index];
         let open = &mut self.opened[index];
-        let demux = if let Some(d) = open.demux.take() {
-            d
-        } else if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:") {
-            return Err(bad("cannot reopen stdin for a second branch"));
-        } else {
-            open_input(spec, self.reg, self.policy)?
-        };
+        let demux = open.take_demux(spec, self.reg, self.policy)?;
         let t = &open.header.tracks[port];
         let params = t
             .params
@@ -216,6 +226,9 @@ impl Compiler<'_> {
         let Some(chain) = self.chains.remove(label) else {
             return self.input(label);
         };
+        self.compile_chain(chain, depth)
+    }
+    fn compile_chain(&mut self, chain: Chain, depth: usize) -> Result<Branch> {
         let mut inputs = chain
             .inputs
             .iter()
@@ -299,6 +312,58 @@ impl Compiler<'_> {
         };
         Ok(branch)
     }
+    fn output(
+        &mut self,
+        req: &TranscodeReq,
+        chain: Chain,
+        ordinal: usize,
+        builder: &mut GraphBuilder,
+    ) -> Result<(TrackDescriptor, Port)> {
+        let codec = req.audio_encoder(ordinal);
+        if codec == Some("copy") || audio_filters::expression(&req.codec_options, ordinal).is_some()
+        {
+            return Err(bad(
+                "a filtered output requires an encoder and cannot use a separate simple filter",
+            ));
+        }
+        self.format = codec
+            .and_then(CodecId::from_name)
+            .and_then(wedeo::codecs::pcm::codec_id_to_sample_format);
+        self.rate = req.audio_rate(ordinal)?;
+        self.channels = req.audio_channels(ordinal)?;
+        let branch = self.compile_chain(chain, 0)?;
+        let c = contract(&branch.params);
+        let id = match c.format {
+            SampleFormat::U8 => CodecId::PcmU8,
+            SampleFormat::S16 => CodecId::PcmS16le,
+            SampleFormat::S32 => CodecId::PcmS32le,
+            SampleFormat::F32 => CodecId::PcmF32le,
+            SampleFormat::F64 => CodecId::PcmF64le,
+            _ => return Err(bad("invalid packed format")),
+        };
+        let track = TrackDescriptor::new(
+            TrackId(0),
+            id,
+            Rational::new(1, c.sample_rate as i32),
+            StreamParams::Audio(AudioStreamParams::new(
+                c.sample_rate,
+                c.format,
+                c.channel_layout.clone(),
+            )),
+        );
+        let stream = branch.compile(&c, &self.pool, req.strict)?;
+        let node = builder.add_node(Box::new(Join::new(vec![stream], c, Mode::Concat)));
+        Ok((
+            track,
+            Port {
+                node,
+                port: 0,
+                decoded: true,
+                format: "audio graph",
+                input_clip: None,
+            },
+        ))
+    }
 }
 
 pub(crate) struct Port {
@@ -315,8 +380,8 @@ pub fn build(
     policy: ErrorPolicy,
     builder: &mut GraphBuilder,
 ) -> Result<(ContainerHeader, Vec<Port>)> {
-    let mut chains = BTreeMap::new();
-    let mut order = Vec::new();
+    let mut declared = Vec::new();
+    let mut names = BTreeSet::new();
     for chain in spec.graph.iter().flat_map(|g| g.split(';')) {
         let mut text = chain.trim();
         let mut inputs = Vec::new();
@@ -343,21 +408,18 @@ pub fn build(
         let (name, args) = first.split_once('=').unwrap_or((first, ""));
         let (count, join) = Mode::parse(name, args)?;
         let tail = if join.is_some() { rest } else { filters.trim() };
-        if chains
-            .insert(
-                label.to_string(),
-                Chain {
-                    inputs,
-                    filters: tail.to_string(),
-                    count,
-                    join,
-                },
-            )
-            .is_some()
-        {
+        if !label.is_empty() && !names.insert(label.to_owned()) {
             return Err(bad("duplicate graph output"));
         }
-        order.push(label.to_owned());
+        declared.push((
+            label,
+            Chain {
+                inputs,
+                filters: tail.to_string(),
+                count,
+                join,
+            },
+        ));
     }
     let mut opened = Vec::new();
     let mut stdin = false;
@@ -381,17 +443,18 @@ pub fn build(
             }
         }
     }
-    for chain in chains.values() {
+    for (_, chain) in &declared {
         for l in &chain.inputs {
-            if !chains.contains_key(l) {
+            if !names.contains(l) {
                 let key = port(l, &opened)?;
                 slots.retain(|&x| x != key);
             }
         }
     }
     let mut unused = slots.into_iter();
-    for label in order {
-        let chain = chains.get_mut(&label).unwrap();
+    let mut outputs = Vec::new();
+    let mut chains = BTreeMap::new();
+    for (label, mut chain) in declared {
         let required = chain.count;
         while chain.inputs.len() < required {
             let (i, p) = unused
@@ -399,6 +462,19 @@ pub fn build(
                 .ok_or_else(|| bad("no unused audio stream for unlabelled input"))?;
             chain.inputs.push(format!("{i}:{p}"));
         }
+        if label.is_empty() {
+            outputs.push((0, chain));
+        } else {
+            chains.insert(label.to_owned(), chain);
+        }
+    }
+    for (position, label) in &spec.mapped {
+        let chain = chains.remove(label).ok_or_else(|| {
+            bad(format!(
+                "missing or already consumed graph output [{label}]"
+            ))
+        })?;
+        outputs.push((*position, chain));
     }
     let physical = crate::stream_map::ordered(&spec.physical, opened.iter().map(|i| &i.header))?
         .unwrap_or_else(|| {
@@ -414,126 +490,58 @@ pub fn build(
         });
     let mut hdr = opened[0].header.clone();
     hdr.tracks.clear();
-    if spec.graph.is_none() {
-        let ports = physical_ports(&mut hdr, &mut opened, &physical, spec, reg, policy, builder)?;
-        return Ok((hdr, ports));
-    }
-    let output_at = physical.partition_point(|(position, _, _)| *position < spec.label_position);
-    let audio_ordinal = physical[..output_at]
-        .iter()
-        .filter(|(_, i, p)| opened[*i].header.tracks[*p].params.audio().is_some())
-        .count();
-    let audio_codec = req.audio_encoder(audio_ordinal);
-    if audio_codec == Some("copy") {
-        return Err(bad("a filtered audio track requires an encoder"));
-    }
-    let pool = BufferPool::new();
     let mut compiler = Compiler {
         reg,
         inputs: &spec.inputs,
         chains,
-        pool: Arc::clone(&pool),
+        pool: BufferPool::new(),
         policy,
         opened,
-        format: audio_codec
-            .and_then(CodecId::from_name)
-            .and_then(wedeo::codecs::pcm::codec_id_to_sample_format),
-
+        format: None,
         limit: req.duration_sec,
-        rate: req.audio_rate(audio_ordinal)?,
-        channels: req.audio_channels(audio_ordinal)?,
+        rate: None,
+        channels: None,
     };
-    let branch = compiler.branch(spec.mapped.as_deref().unwrap_or(""), 0)?;
+    let mut physical = physical.into_iter().peekable();
+    let mut outputs = outputs.into_iter().peekable();
+    let mut source_nodes = BTreeMap::new();
+    let mut ports = Vec::new();
+    let mut ordinal = 0;
+    loop {
+        let next_map = physical.peek().map_or(usize::MAX, |(pos, _, _)| *pos);
+        let (mut track, port) = if let Some((_, chain)) =
+            outputs.next_if(|(pos, _)| *pos <= next_map)
+        {
+            compiler.output(req, chain, ordinal, builder)?
+        } else if let Some((_, i, p)) = physical.next() {
+            let input = &mut compiler.opened[i];
+            let node = if let Some(&node) = source_nodes.get(&i) {
+                node
+            } else {
+                let node = builder.add_demuxer(input.take_demux(&spec.inputs[i], reg, policy)?);
+                source_nodes.insert(i, node);
+                node
+            };
+            (
+                input.header.tracks[p].clone(),
+                Port {
+                    node,
+                    port: p,
+                    decoded: false,
+                    format: input.header.format_name,
+                    input_clip: clip(&spec.inputs[i])?,
+                },
+            )
+        } else {
+            break;
+        };
+        ordinal += usize::from(track.params.audio().is_some());
+        track.id = TrackId(ports.len() as u32);
+        hdr.tracks.push(track);
+        ports.push(port);
+    }
     if !compiler.chains.is_empty() {
         return Err(bad("unconnected output label"));
     }
-    let c = contract(&branch.params);
-    let id = match c.format {
-        SampleFormat::U8 => CodecId::PcmU8,
-        SampleFormat::S16 => CodecId::PcmS16le,
-        SampleFormat::S32 => CodecId::PcmS32le,
-        SampleFormat::F32 => CodecId::PcmF32le,
-        SampleFormat::F64 => CodecId::PcmF64le,
-        _ => return Err(bad("invalid packed format")),
-    };
-
-    let filtered_track = TrackDescriptor::new(
-        TrackId(0),
-        id,
-        Rational::new(1, c.sample_rate as i32),
-        StreamParams::Audio(AudioStreamParams::new(
-            c.sample_rate,
-            c.format,
-            c.channel_layout.clone(),
-        )),
-    );
-    let stream = branch.compile(&c, &pool, req.strict)?;
-    let joined = builder.add_node(Box::new(Join::new(vec![stream], c, Mode::Concat)));
-    let mut ports = physical_ports(
-        &mut hdr,
-        &mut compiler.opened,
-        &physical,
-        spec,
-        reg,
-        policy,
-        builder,
-    )?;
-    hdr.tracks.insert(output_at, filtered_track);
-    ports.insert(
-        output_at,
-        Port {
-            node: joined,
-            port: 0,
-            decoded: true,
-            format: "audio graph",
-            input_clip: None,
-        },
-    );
-    for (i, t) in hdr.tracks.iter_mut().enumerate() {
-        t.id = TrackId(i as u32);
-    }
     Ok((hdr, ports))
-}
-
-fn physical_ports(
-    hdr: &mut ContainerHeader,
-    opened: &mut [OpenInput],
-    physical: &[(usize, usize, usize)],
-    spec: &Request,
-    reg: &Registry,
-    policy: ErrorPolicy,
-    builder: &mut GraphBuilder,
-) -> Result<Vec<Port>> {
-    let mut source_nodes = BTreeMap::new();
-    let mut ports = Vec::new();
-    for &(_, i, p) in physical {
-        let input = &mut opened[i];
-        let node = if let Some(&id) = source_nodes.get(&i) {
-            id
-        } else {
-            let demux = if let Some(d) = input.demux.take() {
-                d
-            } else {
-                if matches!(spec.inputs[i].path.as_str(), "-" | "pipe:0" | "pipe:") {
-                    return Err(bad("cannot reopen stdin for a mapped track"));
-                }
-                open_input(&spec.inputs[i], reg, policy)?
-            };
-            let id = builder.add_demuxer(demux);
-            source_nodes.insert(i, id);
-            id
-        };
-        hdr.tracks.push(input.header.tracks[p].clone());
-        ports.push(Port {
-            node,
-            port: p,
-            decoded: false,
-            format: input.header.format_name,
-            input_clip: clip(&spec.inputs[i])?,
-        });
-    }
-    for (i, t) in hdr.tracks.iter_mut().enumerate() {
-        t.id = TrackId(i as u32);
-    }
-    Ok(ports)
 }

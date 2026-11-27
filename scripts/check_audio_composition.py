@@ -20,6 +20,11 @@ def main():
     def pcm(path, stream="0:a:0"):
         return run(*ff, "-i", path, "-map", stream, "-f", "s16le", "pipe:1")
 
+    def tracks(path):
+        probe = run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
+                    "stream=codec_name,sample_rate,channels,start_pts,time_base", "-of", "json", path)
+        return json.loads(probe)["streams"]
+
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         a, b, c, multi, ref, out = [root / n for n in ("a.wav", "b.wav", "c.flac", "tracks.mkv", "ref.wav", "out.wav")]
@@ -92,6 +97,32 @@ def main():
         codecs=json.loads(run(args.oracle.with_name("ffprobe"),"-v","error","-show_entries","stream=codec_name","-of","json",dest))["streams"]
         assert [s["codec_name"] for s in codecs] == ["flac","flac"]
         assert pcm(dest,"0:a:0")==original_b and pcm(dest,"0:a:1")==original_a
+        # Map independent graph outputs before, between, and after physical audio.
+        # Verify stream options follow the output ordinal and each decoder drains to EOS.
+        graph = "[0:a]volume=0.5[clean];[0:a][1:a]amix=normalize=0[combined]"
+        for desc, maps, encoders, expected in [
+            (graph, ["[clean]", "[combined]"], [], [8631, 8631]),
+            (graph, ["[combined]", "1:a", "[clean]"],
+             ["-c:a:1", "pcm_s16le", "-filter:a:1", "volume=0.25", "-ar:a:2", "16000"], [8631, 7211, 2877]),
+            ("[0:a]volume=0.5;[1:a]volume=0.25", [], [], [8631, 7211]),
+            ("[0:a]volume=0.5;[1:a]volume=0.25[quiet]", ["[quiet]", "0:a"], [], [8631, 7211, 8631]),
+        ]:
+            opts = ["-i", a, "-i", b, "-filter_complex", desc]
+            for selector in maps:
+                opts.extend(["-map", selector])
+            opts.extend(["-c:a", "flac", *encoders, "-f", "matroska"])
+            run(*ff, *opts, ref)
+            run(*wd, *opts, out)
+            reference_tracks = tracks(ref)
+            assert tracks(out) == reference_tracks and len(reference_tracks) == len(expected), (desc, maps)
+            for ordinal, count in enumerate(expected):
+                decoded = pcm(out, f"0:a:{ordinal}")
+                assert len(decoded) == count * 2 and decoded == pcm(ref, f"0:a:{ordinal}"), (desc, maps, ordinal)
+        for maps in (["[clean]"], ["[combined]", "[combined]"], ["[missing]"]):
+            result = subprocess.run([*wd, "-i", a, "-i", b, "-filter_complex", graph,
+                                     *(part for label in maps for part in ("-map", label)),
+                                     "-c:a", "flac", dest], capture_output=True, timeout=20)
+            assert result.returncode and b"output" in result.stderr, (maps, result.stderr)
         # A single stdin branch can be composed without staging the media.
         run(*wd, "-i", a, "-i", "pipe:0", "-filter_complex", "[1:a][0:a]concat=n=2:a=1:v=0",
             "-c:a", "pcm_s16le", out, data=b.read_bytes())
@@ -109,7 +140,7 @@ def main():
         alias.hardlink_to(b)
         proc = subprocess.run([*wd, "-i", a, "-i", b, "-filter_complex", "amix", alias], capture_output=True)
         assert proc.returncode and b"also an input" in proc.stderr and pcm(b) == original_b
-    print("Concatenation, weighted mixing, 237-sample placement, speaker merging, curved fades, AVC/AAC packet clocks and EOF checks passed.")
+    print("Audio joins, fades, sample placement, ordered filtered and physical tracks, AVC/AAC packet clocks, and EOF checks passed.")
 
 
 if __name__ == "__main__":

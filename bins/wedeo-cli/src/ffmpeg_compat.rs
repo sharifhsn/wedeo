@@ -94,8 +94,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u32> = None;
     let mut graph = None;
-    let mut mapped_label: Option<String> = None;
-    let mut label_position = 0;
+    let mut mapped_labels = Vec::new();
     let mut maps: Vec<Rule> = Vec::new();
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut chapters: Vec<Chapter> = Vec::new();
@@ -183,13 +182,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-map" => {
                 let spec = next_arg(args, &mut i, "-map")?;
                 if let Some(label) = spec.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    label_position = maps.len();
-                    if mapped_label.replace(label.to_string()).is_some() {
-                        return Err(Error::unsupported(
-                            "ffmpeg",
-                            "multiple labelled graph outputs",
-                        ));
-                    }
+                    mapped_labels.push((maps.len(), label.to_owned()));
                 } else {
                     maps.push(Rule::parse(&spec)?);
                 }
@@ -347,7 +340,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     };
 
     let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);
-    if mapped_label.is_some() && graph.is_none() {
+    if !mapped_labels.is_empty() && graph.is_none() {
         return Err(Error::invalid_argument(
             "ffmpeg",
             "mapped graph label has no filtergraph",
@@ -360,7 +353,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Err(Error::unsupported("ffmpeg", "filtergraph scripts"));
     }
     let mut complex = if let Some(text) = graph {
-        if audio_disabled || crate::audio_filters::expression(&codec_options, 0).is_some() {
+        if audio_disabled {
             return Err(Error::unsupported(
                 "ffmpeg",
                 "audio graph output requires an encoded audio stream and its own output map",
@@ -369,8 +362,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         Some(Box::new(crate::complex_audio::Request {
             inputs: inputs.clone(),
             graph: Some(text),
-            mapped: mapped_label,
-            label_position,
+            mapped: mapped_labels,
             physical: std::mem::take(&mut maps),
         }))
     } else {
@@ -400,8 +392,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             complex = Some(Box::new(crate::complex_audio::Request {
                 inputs: inputs.clone(),
                 graph: None,
-                mapped: None,
-                label_position: 0,
+                mapped: Vec::new(),
                 physical: std::mem::take(&mut maps),
             }));
         }
