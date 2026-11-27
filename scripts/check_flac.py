@@ -72,9 +72,10 @@ def main():
             run("ffmpeg", "-v", "error", "-y", "-f", fmt, "-ar", str(rate), "-ch_layout", layout,
                 "-i", "pipe:0", "-c:a", "pcm_"+fmt, wav, data=raw)
             pcm_hash = hashlib.sha256(decode(wav, "s32le")).hexdigest()
+            full_width = ["-strict", "experimental", "-bits_per_raw_sample", "32"] if bits == 32 else []
             for ext in ("flac","mka","mp4"):
                 path = d/("own."+ext)
-                run(wd, "ffmpeg", "-y", "-i", wav, "-c:a", "flac", "-metadata", "title=Original title", path)
+                run(wd, "ffmpeg", "-y", "-i", wav, "-c:a", "flac", *full_width, "-metadata", "title=Original title", path)
                 stream, info, packets = inspect_file(path)
                 assert decode(path,fmt) == raw, (bits,layout,n,path.suffix,len(decode(path,fmt)),len(raw))
                 assert (int(stream["sample_rate"]),int(stream["channels"]),stream["channel_layout"],
@@ -102,7 +103,7 @@ def main():
                     assert check.returncode != 0 and b"CRC" in check.stderr, check.stderr
                 count += 1
             # A nonseekable writer may leave the count and MD5 unspecified.
-            streamed = run(wd, "ffmpeg", "-i", "pipe:0", "-c:a", "flac", "-f", "flac", "pipe:1", data=wav.read_bytes())
+            streamed = run(wd, "ffmpeg", "-i", "pipe:0", "-c:a", "flac", *full_width, "-f", "flac", "pipe:1", data=wav.read_bytes())
             assert streamed[:4] == b"fLaC" and streamed[26:42] == bytes(16)
             assert int.from_bytes(streamed[18:26],"big") & ((1<<36)-1) == 0
             path = d/"streamed.flac";path.write_bytes(streamed)
@@ -137,7 +138,7 @@ def main():
             run("ffmpeg","-v","error","-y","-f","s32le","-ar","44100","-ac","1",
                 "-i","pipe:0","-c:a","pcm_s32le",wav,data=signal)
             coded=d/(kind+".flac")
-            run(wd,"ffmpeg","-y","-i",wav,"-c:a","flac",coded)
+            run(wd,"transcode","-y","-i",wav,"--audio","flac","-o",coded)
             assert decode(coded,"s32le")==signal
             _, _, records=inspect_file(coded)
             native_proof(coded,hashlib.sha256(signal).hexdigest(),len(values),44100,1,records)

@@ -110,6 +110,48 @@ def main():
         run(*wd, "-i", output, "-c:a", "copy", out)
         assert decode(output, fmt="s24le") == decode(out, fmt="s24le") == dense
         checks += 1
+        # Casts must be observable in every decoded word. The native
+        # command preserves a full-width master; the shim follows ffmpeg.
+        original = root / "full-width.wav"
+        wide_pcm = random.Random(730).randbytes(20137 * 2 * 4)
+        with wave.open(str(original), "wb") as f:
+            f.setparams((2, 4, 48000, 20137, "NONE", ""))
+            f.writeframes(wide_pcm)
+        run(args.wedeo, "transcode", "-y", "-i", original, "--audio", "flac", "-o", output)
+        assert decode(output) == wide_pcm
+        for opts, bits in [([], 24), (["-sample_fmt", "s16"], 16),
+                           (["-strict", "strict", "-sample_fmt", "s16"], 16),
+                           (["-sample_fmt", "s32", "-bits_per_raw_sample", "24"], 24),
+                           (["-sample_fmt", "s32", "-strict", "experimental", "-bits_per_raw_sample", "32"], 32)]:
+            for program, dest in [(ff, expected), (wd, output)]:
+                run(*program, "-i", original, "-c:a", "flac", *opts, dest)
+            assert int(inspect(output)[1]["bits_per_raw_sample"]) == bits
+            assert decode(expected) == decode(output)
+            checks += 1
+        opts = ["-i", original, "-map", "0:a", "-map", "0:a", "-c:a", "flac", "-sample_fmt:a:0", "s16",
+                "-strict:a:1", "experimental", "-bits_per_raw_sample:a:1", "32"]
+        for program, dest in [(ff, expected), (wd, output)]:
+            run(*program, *opts, dest)
+        assert [int(inspect(output, i)[1]["bits_per_raw_sample"]) for i in range(2)] == [16, 32]
+        assert decode(output, 0) == decode(expected, 0) and decode(output, 1) == decode(expected, 1) == wide_pcm
+        checks += 2
+        for program in (ff, wd):
+            failed = subprocess.run([*program, "-i", original, "-c:a", "flac", "-sample_fmt", "s16p", output],
+                                    capture_output=True, timeout=10)
+            assert failed.returncode
+        # A metadata-only labelled graph retains decoder precision. A gain
+        # stage negotiates the encoder's precision from its processed samples.
+        pcm24 = root / "pcm24.flac"
+        run(*ff, "-i", original, "-c:a", "flac", pcm24)
+        for source in (source_flac, pcm24):
+            for graph in ("anull", "atrim=start_sample=7", "volume=0.5"):
+                opts = ["-i", source, "-filter_complex", f"[0:a]{graph}[a]", "-map", "[a]",
+                        "-strict", "experimental", "-c:a", "flac"]
+                selected = root / "selected.mp4"
+                run(*ff, *opts, expected)
+                run(*wd, *opts, selected)
+                assert inspect(expected) == inspect(selected) and decode(expected) == decode(selected)
+                checks += 1
         for size in ("-1", "15", "65536", "abc"):
             failed = subprocess.run([*wd, "-i", wav, "-frame_size", size, "-c:a", "flac", output],
                                     capture_output=True, timeout=10)

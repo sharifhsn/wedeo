@@ -65,6 +65,15 @@ wedeo ffmpeg -i pipe:0 -filter_complex '[0:a]asplit[dry][x];[x]volume=0.5[quiet]
   -map '[dry]' -map '[quiet]' -c:a flac levels.mkv < input.wav
 ```
 
+For a 32-bit integer master, the native command keeps all signed sample bits.
+
+```sh
+wedeo transcode -i master.wav --audio flac -o archive.flac
+```
+
+The source-built FFmpeg interface follows FFmpeg’s 24-bit default for a 32-bit
+input. To request all 32 bits, use `-c:a flac -sample_fmt s32 -strict experimental -bits_per_raw_sample 32`.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

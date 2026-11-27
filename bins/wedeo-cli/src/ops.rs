@@ -2497,6 +2497,21 @@ fn build_transcode_graph(
                 } else {
                     compatible_audio_encoder_format(out_codec_id, ap.format)
                 };
+                let flac_precision = (out_codec_id == CodecId::Flac
+                    && req.ffmpeg_input_clock.is_some())
+                .then(|| {
+                    crate::flac_output::Precision::parse(
+                        &req.codec_options,
+                        out_id,
+                        ordinal,
+                        dst_layout.nb_channels,
+                    )
+                })
+                .transpose()?;
+                let requested_format = flac_precision.as_ref().and_then(|p| p.format);
+                if let Some(format) = requested_format {
+                    dst_fmt = format;
+                }
                 let wav_adpcm = matches!(out_codec_id, CodecId::AdpcmImaWav | CodecId::AdpcmMs);
                 let dst_layout = if wav_adpcm && !layout_specified && dst_layout.nb_channels > 1 {
                     ChannelLayout::stereo()
@@ -2551,6 +2566,7 @@ fn build_transcode_graph(
                     cur_node = node;
                     filtered_format = contract.format;
                     if matches!(out_codec_id, CodecId::Flac | CodecId::Alac)
+                        && requested_format.is_none()
                         && filtered_format.packed() != ap.format.packed()
                     {
                         dst_fmt = compatible_audio_encoder_format(out_codec_id, filtered_format);
@@ -2672,19 +2688,40 @@ fn build_transcode_graph(
                 let flac_config;
                 let mut enc_factory = enc_factory;
                 if out_codec_id == CodecId::Flac {
-                    out_ap.bits_per_coded_sample = match dst_fmt {
-                        SampleFormat::S16 => 16,
-                        _ if filtered_format.packed() == SampleFormat::F32
-                            || filtered_format.packed() == SampleFormat::F64
-                            || matches!(
-                                in_track.codec_id,
-                                CodecId::PcmS24le | CodecId::PcmS24be
-                            )
-                            || (1..=24).contains(&ap.bits_per_coded_sample) =>
+                    out_ap.bits_per_coded_sample = if let Some(precision) = &flac_precision {
+                        let decoded_format = if ap.format.packed() == SampleFormat::S32
+                            && (1..=16).contains(&ap.bits_per_coded_sample)
                         {
-                            24
+                            SampleFormat::S16
+                        } else {
+                            ap.format
+                        };
+                        let source_bits = if filter
+                            .is_none_or(crate::audio_filters::preserves_sample_bits)
+                            && ap.sample_rate == dst_sr
+                            && ap.channel_layout == out_ap.channel_layout
+                            && decoded_format == dst_fmt
+                        {
+                            ap.bits_per_coded_sample
+                        } else {
+                            0
+                        };
+                        precision.coded_bits(dst_fmt, source_bits)
+                    } else {
+                        match dst_fmt {
+                            SampleFormat::S16 => 16,
+                            _ if filtered_format.packed() == SampleFormat::F32
+                                || filtered_format.packed() == SampleFormat::F64
+                                || matches!(
+                                    in_track.codec_id,
+                                    CodecId::PcmS24le | CodecId::PcmS24be
+                                )
+                                || (1..=24).contains(&ap.bits_per_coded_sample) =>
+                            {
+                                24
+                            }
+                            _ => 32,
                         }
-                        _ => 32,
                     };
                     out_ap.frame_size =
                         crate::flac_output::frame_size(&req.codec_options, out_id.0, ordinal)?;

@@ -364,6 +364,16 @@ impl AudioFilter for Delay {
         self.shift(b, from, false).map(Some)
     }
 }
+/// Filters which preserve a decoder's declared PCM resolution.
+pub(crate) fn preserves_sample_bits(text: &str) -> bool {
+    text.split(',').all(|stage| {
+        matches!(
+            stage.trim().split('=').next(),
+            Some("" | "anull" | "atrim" | "asetpts")
+        )
+    })
+}
+
 pub(crate) fn attach(
     builder: &mut GraphBuilder,
     mut node: NodeId,

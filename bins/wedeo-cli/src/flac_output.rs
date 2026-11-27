@@ -20,6 +20,73 @@ fn option<'a>(
         .map(|(_, s)| s.as_str())
 }
 
+pub(crate) struct Precision {
+    pub format: Option<SampleFormat>,
+    bits: i32,
+    experimental: bool,
+}
+
+impl Precision {
+    pub fn parse(
+        opts: &[(String, String)],
+        track: TrackId,
+        ordinal: usize,
+        channels: u32,
+    ) -> Result<Self> {
+        let get = |name| option(opts, name, track.0, "a", ordinal);
+        let format = match get("sample_fmt") {
+            None => None,
+            Some("s16") => Some(SampleFormat::S16),
+            Some("s32") => Some(SampleFormat::S32),
+            Some("s16p") if channels == 1 => Some(SampleFormat::S16),
+            Some("s32p") if channels == 1 => Some(SampleFormat::S32),
+            Some(fmt) => {
+                return Err(Error::invalid_argument(
+                    "flac",
+                    format!("unsupported sample format {fmt}"),
+                ));
+            }
+        };
+        let bits = get("bits_per_raw_sample")
+            .unwrap_or("0")
+            .parse()
+            .map_err(|_| Error::invalid_argument("flac", "invalid bits_per_raw_sample"))?;
+        let compliance = match get("strict").unwrap_or("normal") {
+            "experimental" => -2,
+            "unofficial" => -1,
+            "normal" => 0,
+            "strict" | "true" => 1,
+            "very" => 2,
+            v => v
+                .parse()
+                .map_err(|_| Error::invalid_argument("flac", "invalid standard compliance"))?,
+        };
+        Ok(Self {
+            format,
+            bits,
+            experimental: compliance <= -2,
+        })
+    }
+
+    pub fn coded_bits(&self, format: SampleFormat, source_bits: u32) -> u32 {
+        if format == SampleFormat::S16 {
+            return 16;
+        }
+        // encode.c defaults an unknown raw width to the encoder's sample
+        // format. flacenc.c admits more than 24 only in experimental mode.
+        let bits = match (self.bits, source_bits) {
+            (0, 0) => 32,
+            (0, n) => n as i32,
+            (n, _) => n,
+        };
+        if self.experimental && bits > 24 {
+            32
+        } else {
+            24
+        }
+    }
+}
+
 pub(crate) fn frame_size(opts: &[(String, String)], stream: u32, ordinal: usize) -> Result<u32> {
     let Some(size) = option(opts, "frame_size", stream, "a", ordinal) else {
         return Ok(0);

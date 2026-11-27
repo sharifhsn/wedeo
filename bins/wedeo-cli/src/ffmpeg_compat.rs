@@ -152,6 +152,19 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-i" => {
                 let raw = next_arg(args, &mut i, "-i")?;
+                if let Some((key, _)) = codec_options.iter().find(|(k, _)| {
+                    matches!(
+                        k.split(':').next(),
+                        Some("bits_per_raw_sample" | "frame_size")
+                    )
+                }) {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        format!("{key} belongs after the input"),
+                    ));
+                }
+                codec_options
+                    .retain(|(k, _)| !matches!(k.split(':').next(), Some("strict" | "sample_fmt")));
                 let input_layouts = std::mem::take(&mut layouts);
                 let offset = offset_us.take().unwrap_or(0);
                 let path = strip_file_proto(&raw);
@@ -339,7 +352,10 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     && (!next.starts_with('-') || next.parse::<i32>().is_ok())
                 {
                     i += 1;
-                    strict = matches!(next.as_str(), "strict" | "1" | "2" | "very" | "true");
+                    // FFmpeg's numeric/named standard compliance applies to
+                    // the codec. Graph loss checks are a separate native option.
+                    strict = next == "true";
+                    codec_options.push(("strict".to_string(), next.clone()));
                 } else {
                     strict = true;
                 }

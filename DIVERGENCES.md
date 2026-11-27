@@ -582,10 +582,14 @@ wedeo ffmpeg -i archive.flac -c copy presentation.mp4
 wedeo inspect presentation.mp4 --decoded-proof --json
 ```
 
-Integer PCM with 24- or 32-bit source precision retains its low bits. Wedeo
-preserves meaningful 32-bit values by default; FFmpeg 9.1's encoder requires
-experimental compliance for 32-bit FLAC. Floating-point audio is quantized to
-integer PCM. The 16- and 24-bit encoding path uses flacenc, as in the file-fed
+The native `transcode --audio flac` command retains 24- and 32-bit source PCM.
+The FFmpeg interface defaults to a maximum of 24 bits as FFmpeg 9.1 does.
+Use `-sample_fmt s32 -strict experimental -bits_per_raw_sample 32` to keep a
+full-width integer master through that interface. Precision and explicit frame
+size can be selected per output stream. Automatic block sizing follows the
+first filtered frame and limits the uncompressed payload to 128 KiB so a
+subsequent raw FLAC stream copy remains readable. Floating-point audio is
+quantized to integer PCM. The 16- and 24-bit encoding path uses flacenc, as in the file-fed
 presentation helper. Full-width encoding uses signed 64-bit predictor
 arithmetic, Rice residuals, and constant/verbatim alternatives. Stereo side
 channels wider than 32 bits on input use the OxideAV decoder.

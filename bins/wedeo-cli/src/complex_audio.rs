@@ -66,6 +66,9 @@ impl Branch {
                 pool,
             )?;
             self.node = id;
+            if !audio_filters::preserves_sample_bits(text) {
+                self.params.bits_per_coded_sample = 0;
+            }
             self.params.format = contract.format;
             self.params.sample_rate = contract.sample_rate;
             self.params.channel_layout = contract.channel_layout;
@@ -333,15 +336,13 @@ impl Compiler<'_> {
             SampleFormat::F64 => CodecId::PcmF64le,
             _ => return Err(bad("invalid packed format")),
         };
+        let mut params = AudioStreamParams::new(c.sample_rate, c.format, c.channel_layout.clone());
+        params.bits_per_coded_sample = branch.params.bits_per_coded_sample;
         let track = TrackDescriptor::new(
             TrackId(0),
             id,
             Rational::new(1, c.sample_rate as i32),
-            StreamParams::Audio(AudioStreamParams::new(
-                c.sample_rate,
-                c.format,
-                c.channel_layout.clone(),
-            )),
+            StreamParams::Audio(params),
         );
         let stream = branch.compile(&c, &self.pool, req.strict)?;
         let node = builder.add_node(Box::new(Join::new(vec![stream], c, Mode::Concat)));
