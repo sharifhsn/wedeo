@@ -35,15 +35,9 @@ struct Program {
 }
 
 impl Program {
-    fn layout(layout: &ChannelLayout, force_pce: bool) -> Result<Option<Self>> {
+    fn layout(layout: &ChannelLayout, indexed: bool) -> Result<Self> {
         use Channel::*;
         let channels = layout.nb_channels;
-        let indexed = (1..=6).contains(&channels)
-            && layout.channels
-                == wedeo_syntax::aac::channel_layout_from_config(channels as u8).channels;
-        if indexed && !force_pce {
-            return Ok(None);
-        }
         let unsupported = || {
             Error::unsupported(
                 "aac",
@@ -56,6 +50,19 @@ impl Program {
         // Preserve the ordinary backend's element sequence for indexed beds
         // and the previously supported alternate assignments of those elements.
         if indexed || matches!(mask, 0x103 | 0x607 | 0x60f) {
+            // Use the indexed sequence (center SCE, front CPE, surround,
+            // LFE), while giving each full-range element its own rate loop.
+            if channels >= 3 {
+                program.additional.push(Added::Pair([0, 1]));
+            }
+            match channels {
+                4 => program.additional.push(Added::Single(3)),
+                5 => program.additional.push(Added::Pair([3, 4])),
+                6 => program
+                    .additional
+                    .extend([Added::Pair([4, 5]), Added::Lfe(3)]),
+                _ => {}
+            }
             match channels {
                 1 => program.front.push(0),
                 2 => program.front.push(0x10),
@@ -159,7 +166,7 @@ impl Program {
                 return Err(unsupported());
             }
         }
-        Ok(Some(program))
+        Ok(program)
     }
 
     fn budget(&self) -> u32 {
@@ -233,24 +240,30 @@ pub(super) struct Config {
 
 impl Config {
     pub fn new(rate: u32, layout: &ChannelLayout, requested: i64, force_pce: bool) -> Result<Self> {
-        let program = Program::layout(layout, force_pce)?;
+        let channels = layout.nb_channels;
+        let indexed = (1..=6).contains(&channels)
+            && layout.channels
+                == wedeo_syntax::aac::channel_layout_from_config(channels as u8).channels;
+        let program = Program::layout(layout, indexed)?;
+        let budget = program.budget();
         let requested = if requested == 0 {
-            program.as_ref().map_or(0, |p| i64::from(p.budget()))
+            i64::from(budget)
         } else {
             requested
         };
-        let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, layout.nb_channels, requested)?;
-        let (mut header, added) = if let Some(p) = program {
-            let budget = u64::from(p.budget());
-            let added = p
-                .additional
-                .iter()
-                .map(|&part| {
-                    let rate = u64::from(bitrate) * u64::from(part.weight()) / budget;
-                    (part, rate as u32)
-                })
-                .collect();
-            let header = p.config(rate)?;
+        let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, channels, requested)?;
+        let added = program
+            .additional
+            .iter()
+            .map(|&part| {
+                let share = u64::from(bitrate) * u64::from(part.weight()) / u64::from(budget);
+                (part, share as u32)
+            })
+            .collect();
+        let mut header = if indexed && !force_pce {
+            rusty_aac::audio_specific_config_bytes(rate, channels as u16)
+        } else {
+            let header = program.config(rate)?;
             let decoded =
                 wedeo_syntax::aac::parse_audio_specific_config(&header)?.output_layout(&header)?;
             if decoded.channels != layout.channels {
@@ -259,12 +272,7 @@ impl Config {
                     "speaker assignments require an unsupported AAC program configuration",
                 ));
             }
-            (header, added)
-        } else {
-            (
-                rusty_aac::audio_specific_config_bytes(rate, layout.nb_channels as u16),
-                Vec::new(),
-            )
+            header
         };
         // Explicit sbrPresentFlag=0, as in put_audio_specific_config in aacenc.c.
         header.extend_from_slice(&[0x56, 0xe5, 0x00]);

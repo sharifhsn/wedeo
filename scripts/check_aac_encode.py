@@ -218,13 +218,14 @@ def main():
                 assert max(r-s for r,s in zip(ref_scores,scores)) < 2.5, (bitrate, ref_scores, scores)
         print("Three requested bitrates produced independently decodable stereo audio")
         # Guard the shared surround budget with a full second of distinct tones.
-        pcm = source(48037,48000,8,"7.1",3)
-        scores = []
-        for encoder in ([native,"ffmpeg","-y"],ref):
-            run(*encoder,"-i",wav,"-c:a","aac","-b:a","384000","-f","mp4",out)
-            actual = read(out)
-            scores.append(min(snr(pcm[c::8],actual[c::8]) for c in range(8)))
-        assert scores[0] > 22 and scores[1] - scores[0] < 2.5, scores
+        for layout,ch in [("5.1",6),("7.1",8)]:
+            pcm = source(48037,48000,ch,layout,3)
+            scores = []
+            for encoder in ([native,"ffmpeg","-y"],ref):
+                run(*encoder,"-i",wav,"-c:a","aac","-b:a","384000","-f","mp4",out)
+                actual = read(out)
+                scores.append(min(snr(pcm[c::ch],actual[c::ch]) for c in range(ch)))
+            assert scores[0] > 22 and scores[1] - scores[0] < 2.5, (layout,scores)
 
         # Exercise the low-frequency element separately from stereo cross-talk.
         # A 61 Hz tone must survive. A 2 kHz tone must be removed by the LFE filter.

@@ -30,8 +30,8 @@ tail padding. Raw ADTS has neither field and retains the full coded windows.
 ADTS stream copy checks include reference-authored program configs through
 7.1, file-to-stdout and stdin-to-stdout. An encoder request for an unsupported
 speaker layout fails. ADTS with multiple raw data blocks or a midstream config
-change also fails. Encoding is qualified for AAC-LC. For mono/stereo below
-96 kb/s per channel the encoder sets a 36 dB signal-to-mask target. Actual
+change also fails. Encoding is qualified for AAC-LC. Full-range mono and paired elements use separate budgets in surround streams.
+Below 96 kb/s per channel the backend applies a 36 dB signal-to-mask target. Actual
 bitrate, unshifted sample-domain error and presentation lengths are measured
 separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height layouts through 7.1.6 and 9.1.4 use the CRC-protected PCE height extension. Nonadjacent top pairs use two single-channel elements to keep the intervening top center in the correct output position. Reference-authored 7.2.3 and 9.1.6 AAC can also be decoded and re-encoded from their complete PCEs, including the second LFE and elevated sides. WAVE files without those speaker assignments need an external layout declaration to identify them. High-bitrate fidelity remains open.
 
