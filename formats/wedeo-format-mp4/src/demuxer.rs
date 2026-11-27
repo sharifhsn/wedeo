@@ -378,8 +378,11 @@ impl Mp4Demuxer {
                     && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&stsd.extradata)
                 {
                     // mp4a commonly declares two channels even for a mono AAC stream.
-                    if asc.channels > 0 && asc.ps != Some(true) {
-                        ap.channel_layout = asc.channel_layout();
+                    if asc.ps != Some(true)
+                        && let Ok(layout) = asc.coded_channel_layout(&stsd.extradata)
+                        && layout.nb_channels > 0
+                    {
+                        ap.channel_layout = layout;
                     }
                     ap.sample_rate = if asc.sbr == Some(true) && asc.ext_sample_rate > 0 {
                         asc.ext_sample_rate

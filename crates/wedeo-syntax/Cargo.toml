@@ -15,7 +15,7 @@ default = ["h264", "vp9", "av1", "aac", "hevc"]
 h264 = []
 vp9 = []
 av1 = []
-aac = []
+aac = ["dep:rusty_aac"]
 adpcm = []
 ac3 = []
 flac = []
@@ -25,4 +25,5 @@ hevc = []
 
 [dependencies]
 wedeo-core.workspace = true
+rusty_aac = { version = "=2.3.0", optional = true }
 oxideav-wavpack = { version = "=0.0.4", optional = true }

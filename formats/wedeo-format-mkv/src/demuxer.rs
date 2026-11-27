@@ -713,8 +713,11 @@ impl MkvDemuxer {
                     if asc.sample_rate > 0 {
                         final_rate = asc.sample_rate;
                     }
-                    if asc.channel_config > 0 {
-                        channel_layout = asc.channel_layout();
+                    if asc.ps != Some(true)
+                        && let Ok(layout) = asc.coded_channel_layout(&codec_private)
+                        && layout.nb_channels > 0
+                    {
+                        channel_layout = layout;
                     }
                 }
 
@@ -729,7 +732,7 @@ impl MkvDemuxer {
                     a.channel_layout = wedeo_syntax::flac::layout(&codec_private)?;
                 }
                 if codec_delay_ns > 0 {
-                    let round = if codec_id == CodecId::Ac3 {
+                    let round = if matches!(codec_id, CodecId::Aac | CodecId::Ac3) {
                         500_000_000
                     } else {
                         0
@@ -737,7 +740,7 @@ impl MkvDemuxer {
                     a.initial_padding = ((u128::from(codec_delay_ns) * u128::from(final_rate)
                         + round)
                         / 1_000_000_000) as u32;
-                    if codec_id == CodecId::Ac3 && a.initial_padding != 0 {
+                    if matches!(codec_id, CodecId::Aac | CodecId::Ac3) && a.initial_padding != 0 {
                         pending_side_data.push(SideData::SampleTrim {
                             skip_start: a.initial_padding,
                             skip_end: 0,
@@ -1448,7 +1451,7 @@ impl MkvDemuxer {
                 && pad_ns > 0
                 && let Some(audio_params) = self.header.tracks[track_idx].params.audio()
             {
-                let rounding = if desc.codec_id == CodecId::Ac3 {
+                let rounding = if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3) {
                     500_000_000
                 } else {
                     0
@@ -1653,7 +1656,7 @@ impl Demuxer for MkvDemuxer {
         self.in_cluster = false;
         self.cluster_end = None;
         for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
-            if desc.codec_id == CodecId::Ac3
+            if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
                 && let Some(a) = desc.params.audio()
             {
                 t.pending_side_data

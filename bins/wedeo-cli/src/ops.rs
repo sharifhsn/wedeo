@@ -2263,6 +2263,11 @@ fn build_transcode_graph(
                 let dst_sr = req.sample_rate.unwrap_or_else(|| {
                     if out_codec_id == CodecId::Ac3 {
                         wedeo::syntax::ac3::Config::nearest_rate(ap.sample_rate)
+                    } else if out_codec_id == CodecId::Aac {
+                        *wedeo::syntax::aac::MPEG4_AUDIO_SAMPLE_RATES[..13]
+                            .iter()
+                            .min_by_key(|r| r.abs_diff(ap.sample_rate))
+                            .unwrap()
                     } else {
                         ap.sample_rate
                     }
@@ -2289,6 +2294,15 @@ fn build_transcode_graph(
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                if out_codec_id == CodecId::Aac {
+                    out_ap.bit_rate = i64::from(wedeo::syntax::aac::encoder_bitrate(
+                        dst_sr,
+                        out_ap.channel_layout.nb_channels,
+                        req.audio_bitrate.unwrap_or(0),
+                    )?);
+                    out_ap.frame_size = 1024;
+                    out_ap.initial_padding = 1024;
+                }
                 if out_codec_id == CodecId::Ac3 {
                     let requested =
                         u32::try_from(req.audio_bitrate.unwrap_or(0)).map_err(|_| {
@@ -3314,7 +3328,7 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" | "ac3" | "flac" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
+        "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3359,7 +3373,7 @@ fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleF
             _ => SampleFormat::S32,
         };
     }
-    if codec == CodecId::Ac3 {
+    if matches!(codec, CodecId::Ac3 | CodecId::Aac) {
         return SampleFormat::F32;
     }
     if codec == CodecId::AdpcmImaQt {

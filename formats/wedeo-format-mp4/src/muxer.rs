@@ -513,10 +513,11 @@ impl Muxer for Mp4Muxer {
         } else {
             duration
         };
-        // movenc represents AC-3 tail padding in elst while stts and
+        // movenc represents AAC and AC-3 tail padding in elst while stts and
         // mdhd measure whole coded syncframes. Keep incoming raw clock
         // rounding when the packet carries no end-discard information.
-        let duration = if track.codec_id == CodecId::Ac3 && !self.fragmented {
+        let duration = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) && !self.fragmented
+        {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
             track.trailing_media_ticks = pkt
                 .side_data
@@ -530,7 +531,12 @@ impl Muxer for Mp4Muxer {
                 .max()
                 .unwrap_or(0);
             if track.trailing_media_ticks > 0 {
-                duration.max(rescale_q(1536, sample_tb, track_tb) as u32)
+                let coded_ticks = if track.codec_id == CodecId::Ac3 {
+                    rescale_q(1536, sample_tb, track_tb)
+                } else {
+                    samples
+                };
+                duration.max(coded_ticks as u32)
             } else {
                 duration
             }

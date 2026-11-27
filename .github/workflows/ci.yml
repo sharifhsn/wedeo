@@ -55,6 +55,7 @@ jobs:
           python3 scripts/check_ima4.py --wedeo target/debug/wedeo
           python3 scripts/check_ac3.py --wedeo target/debug/wedeo
           python3 scripts/check_ac3_encode.py --wedeo target/debug/wedeo
+          python3 scripts/check_aac_encode.py --wedeo target/debug/wedeo
           python3 scripts/check_flac.py --wedeo target/debug/wedeo
       - name: Upload test results
         if: always()

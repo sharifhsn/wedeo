@@ -11,6 +11,47 @@ use wedeo_core::{
 
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
 
+mod adts_muxer;
+pub use adts_muxer::AdtsMuxerFactory;
+
+/// Reframe the syntax of a program_config_element. Byte alignment before
+/// the comment is relative to the containing ASC or raw_data_block.
+fn copy_pce(src: &mut BitReader<'_>, dst: &mut BitWriter) -> Result<()> {
+    fn copy(src: &mut BitReader<'_>, dst: &mut BitWriter, width: u32) -> Result<u32> {
+        let v = src.read_bits(width)?;
+        dst.write_bits(v, width);
+        Ok(v)
+    }
+    copy(src, dst, 10)?;
+    let front = copy(src, dst, 4)?;
+    let side = copy(src, dst, 4)?;
+    let back = copy(src, dst, 4)?;
+    let lfe = copy(src, dst, 2)?;
+    let data = copy(src, dst, 3)?;
+    let cc = copy(src, dst, 4)?;
+    for width in [4, 4, 3] {
+        if copy(src, dst, 1)? != 0 {
+            copy(src, dst, width)?;
+        }
+    }
+    for _ in 0..front + side + back {
+        copy(src, dst, 5)?;
+    }
+    for _ in 0..lfe + data {
+        copy(src, dst, 4)?;
+    }
+    for _ in 0..cc {
+        copy(src, dst, 5)?;
+    }
+    dst.write_bits(0, (8 - dst.bit_len() % 8) as u32 % 8);
+    src.align_to_byte()?;
+    let comment = copy(src, dst, 8)?;
+    for _ in 0..comment {
+        copy(src, dst, 8)?;
+    }
+    Ok(())
+}
+
 /// Minimum ADTS header length without CRC (`protection_absent == 1`).
 pub const ADTS_HEADER_SIZE: usize = 7;
 
@@ -43,6 +84,46 @@ pub mod aot {
     pub const USAC: u8 = 42;
 }
 
+/// Use the decoder's element routing to describe exactly the PCM ordering
+/// it emits. For layouts beyond WAVE's supported speaker bits retain the count.
+fn coded_layout(map: Vec<rusty_aac::decode::layout::Tag>) -> ChannelLayout {
+    let output = rusty_aac::decode::layout::OutputConfig::configure(map, false);
+    let n = output.channels() as u32;
+    if output.mask & !0x3ffff == 0 && output.mask.count_ones() == n {
+        ChannelLayout::from_wav_channel_mask(output.mask as u32)
+    } else {
+        ChannelLayout::unspec(n)
+    }
+}
+
+fn pce_layout(data: &[u8]) -> Result<ChannelLayout> {
+    let config = rusty_aac::config::parse(data)
+        .map_err(|e| Error::invalid_data("aac/pce", e.to_string()))?;
+    let pce = config
+        .pce
+        .ok_or_else(|| Error::invalid_data("aac/pce", "missing program config"))?;
+    Ok(coded_layout(rusty_aac::decode::layout::pce_layout(&pce)))
+}
+
+/// Default element budgets and the 6144-bit/channel ceiling from FFmpeg aacenc.c.
+pub fn encoder_bitrate(rate: u32, channels: u32, requested: i64) -> Result<u32> {
+    if rate == 0
+        || !MPEG4_AUDIO_SAMPLE_RATES[..13].contains(&rate)
+        || !(1..=6).contains(&channels)
+        || requested < 0
+    {
+        return Err(Error::unsupported(
+            "aac",
+            "expected an indexed AAC rate, 1–6 channels and a nonnegative bitrate",
+        ));
+    }
+    let default = [69000, 128000, 197000, 266000, 325000, 341000][channels as usize - 1];
+    Ok(
+        (if requested == 0 { default } else { requested }).min(i64::from(6 * rate * channels))
+            as u32,
+    )
+}
+
 /// Map an MPEG-4 Audio `channel_configuration` (`1..=7`) to a [`ChannelLayout`].
 pub fn channel_layout_from_config(chan_config: u8) -> ChannelLayout {
     use Channel::*;
@@ -66,10 +147,9 @@ pub fn channel_layout_from_config(chan_config: u8) -> ChannelLayout {
         },
         6 => ChannelLayout::surround_5_1(),
         7 => ChannelLayout::surround_7_1(),
-        idx => {
-            let count = MPEG4_AUDIO_CHANNELS.get(idx as usize).copied().unwrap_or(0);
-            ChannelLayout::default_for_count(u32::from(count))
-        }
+        idx => rusty_aac::decode::layout::default_layout(idx, false)
+            .map(coded_layout)
+            .unwrap_or_else(|| ChannelLayout::unspec(0)),
     }
 }
 
@@ -293,11 +373,15 @@ fn find_adts_sync(buf: &[u8]) -> Option<usize> {
 /// Raw AAC ADTS framer implementing [`ElementaryFramer`] with exact `1024 / sample_rate` timing.
 pub struct AacAdtsFramer {
     last_config: Option<(u8, u32, u8)>,
+    last_pce: Vec<u8>,
 }
 
 impl AacAdtsFramer {
     pub fn new() -> Self {
-        Self { last_config: None }
+        Self {
+            last_config: None,
+            last_pce: Vec::new(),
+        }
     }
 }
 
@@ -395,25 +479,59 @@ impl ElementaryFramer for AacAdtsFramer {
 
         // The graph pairs AudioSpecificConfig with raw access units (as does
         // FFmpeg's aac_adtstoasc). The transport header is not AAC spectral data.
-        if hdr.num_raw_data_blocks != 1 || hdr.channel_config == 0 {
+        if hdr.num_raw_data_blocks != 1 {
             return Err(Error::unsupported(
                 "aac/adts",
-                "multiple raw blocks or in-band channel configuration",
+                "multiple raw data blocks per ADTS frame",
             ));
         }
-        if frame_len == hdr.header_size() {
+        let key = (hdr.object_type, hdr.sample_rate, hdr.channel_config);
+        let mut start = hdr.header_size();
+        let changed = self.last_config != Some(key);
+        if changed && self.last_config.is_some() {
+            return Err(Error::unsupported(
+                "aac/adts",
+                "AAC configuration changed within the stream",
+            ));
+        }
+        let mut params = None;
+        if hdr.channel_config == 0 {
+            let raw = &buf[start..frame_len];
+            let mut br = BitReader::new(raw);
+            if br.read_bits(3)? == 5 {
+                let mut asc = BitWriter::new();
+                asc.write_bits(u32::from(hdr.object_type), 5);
+                asc.write_bits(u32::from(hdr.sampling_index), 4);
+                asc.write_bits(0, 7);
+                let mut a = hdr.to_audio_stream_params();
+                copy_pce(&mut br, &mut asc)?;
+                a.extradata = asc.finish();
+                if !self.last_pce.is_empty() && self.last_pce != a.extradata {
+                    return Err(Error::unsupported(
+                        "aac/adts",
+                        "AAC program configuration changed within the stream",
+                    ));
+                }
+                self.last_pce.clone_from(&a.extradata);
+                a.channel_layout = pce_layout(&a.extradata)?;
+                params = Some(a);
+                start += (raw.len() * 8 - br.bits_left()) / 8;
+            } else if changed {
+                return Err(Error::invalid_data(
+                    "aac/adts",
+                    "missing initial program configuration element",
+                ));
+            }
+        }
+        if start >= frame_len {
             return Err(Error::invalid_data("aac/adts", "empty AAC access unit"));
         }
-        let key = (hdr.object_type, hdr.sample_rate, hdr.channel_config);
-        let stream_params = if self.last_config != Some(key) {
-            self.last_config = Some(key);
-            Some(StreamParams::Audio(hdr.to_audio_stream_params()))
-        } else {
-            None
-        };
-
+        let stream_params = params
+            .or_else(|| changed.then(|| hdr.to_audio_stream_params()))
+            .map(StreamParams::Audio);
+        self.last_config = Some(key);
         Ok(FrameStep::Emit {
-            range: hdr.header_size()..frame_len,
+            range: start..frame_len,
             consume: frame_len,
             is_key: true,
             params: Some(FrameParams {
@@ -426,6 +544,7 @@ impl ElementaryFramer for AacAdtsFramer {
 
     fn reset(&mut self) {
         self.last_config = None;
+        self.last_pce.clear();
     }
 }
 
@@ -455,6 +574,14 @@ impl AudioSpecificConfig {
             self.ext_sample_rate
         } else {
             self.sample_rate
+        }
+    }
+
+    pub fn coded_channel_layout(&self, asc: &[u8]) -> Result<ChannelLayout> {
+        if self.channel_config == 0 {
+            pce_layout(asc)
+        } else {
+            Ok(self.channel_layout())
         }
     }
 

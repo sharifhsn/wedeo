@@ -145,6 +145,7 @@ mod raw_demuxers {
     }
 
     pub(crate) fn register_raw_demuxers(reg: &mut Registry) {
+        reg.register_muxer(Arc::new(wedeo_syntax::aac::AdtsMuxerFactory));
         static H264_DESC: DemuxerDescriptor = DemuxerDescriptor {
             name: "h264",
             long_name: "Raw H.264 Annex B elementary stream",

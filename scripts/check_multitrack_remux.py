@@ -176,21 +176,28 @@ def main():
             assert error < power / 1000, (index, "encoded waveform alignment")
         print("Two AAC-to-AC-3 presentations matched packet clocks and decoded frame counts, with original AVC packets")
 
-        for ext in ("mp4","mkv"):
-            flac_out = Path(tmp) / ("lossless-audio." + ext)
-            flac_ref = Path(tmp) / ("lossless-reference." + ext)
-            run(args.oracle, "-v", "error", "-i", src, "-map", "0", "-c:v", "copy", "-c:a", "flac", flac_ref)
-            run(*cli, "ffmpeg", "-i", src, "-c:v", "copy", "-c:a", "flac", flac_out)
-            assert streams(flac_out)[0] == original[0]
-            def clocks_only(path):
-                return [(stream, [(p.get("pts"), p.get("dts"), p.get("duration")) for p in packets])
-                        for stream, packets in timing(path)]
-            assert clocks_only(flac_out) == clocks_only(flac_ref), ext
-            for index in range(2):
-                ref_pcm, wd_pcm = samples(flac_ref,index), samples(flac_out,index)
-                assert len(ref_pcm) == len(wd_pcm) and any(ref_pcm)
-                assert max(abs(a-b) for a,b in zip(ref_pcm,wd_pcm)) <= 1, (ext,index)
-        print("FLAC MP4 and Matroska kept both AAC presentations and all AVC packet payloads")
+        def clocks_only(path):
+            return [(stream, [(p.get("pts"), p.get("dts"), p.get("duration")) for p in packets])
+                    for stream, packets in timing(path)]
+
+        for codec in ("flac", "aac"):
+            for ext in ("mp4", "mkv"):
+                output = Path(tmp) / f"encoded-{codec}.{ext}"
+                ref = Path(tmp) / f"reference-{codec}.{ext}"
+                options = ["-c:v", "copy", "-c:a", codec]
+                run(args.oracle, "-v", "error", "-i", src, "-map", "0", *options, ref)
+                run(*cli, "ffmpeg", "-i", src, *options, output)
+                assert streams(output)[0] == original[0]
+                assert clocks_only(output) == clocks_only(ref), (codec, ext)
+                for index in range(2):
+                    expected, actual = samples(ref, index), samples(output, index)
+                    assert len(expected) == len(actual) and any(expected)
+                    if codec == "flac":
+                        assert max(abs(a-b) for a,b in zip(expected, actual)) <= 1, (ext,index)
+                    else:
+                        # Independent lossy encoders, aligned at presentation sample zero.
+                        assert sum((a-b)**2 for a,b in zip(expected, actual)) < sum(v*v for v in expected)/100
+            print(f"{codec} MP4 and Matroska kept both presentations and all AVC packet payloads")
 
         check_adts(cli, src, Path(tmp))
         check_alac_copy(cli, src, Path(tmp), args.oracle)

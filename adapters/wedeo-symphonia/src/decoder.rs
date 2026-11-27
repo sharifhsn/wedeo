@@ -144,6 +144,7 @@ pub struct SymphoniaDecoderWrapper {
 }
 
 enum Backend {
+    Surround(Box<crate::aac_surround::Surround>),
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
     Ima(crate::ima::ImaWav),
     ImaQt(crate::ima::ImaQt),
@@ -212,7 +213,19 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = if track.codec_id == CodecId::AdpcmImaQt {
+        let inner = if track.codec_id == CodecId::Aac
+            && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&audio.extradata)
+            && asc.object_type == wedeo_syntax::aac::aot::AAC_LC
+            && (asc.channel_config == 0 || asc.channels > 2)
+        {
+            let channels = sp
+                .channels
+                .ok_or_else(|| Error::unsupported("aac", "unknown channel assignments"))?;
+            Backend::Surround(Box::new(crate::aac_surround::Surround::new(
+                &audio.extradata,
+                symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
+            )?))
+        } else if track.codec_id == CodecId::AdpcmImaQt {
             let channels = sp
                 .channels
                 .filter(|c| (1..=2).contains(&c.count()))
@@ -374,6 +387,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             );
 
             let decoded = match &mut self.inner {
+                Backend::Surround(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Symphonia(decoder) => decoder.decode(&sym_pkt),
@@ -518,6 +532,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        if let Backend::Surround(decoder) = &mut self.inner {
+            decoder.reset();
+        }
         if let Backend::ImaQt(decoder) = &mut self.inner {
             decoder.reset();
         }

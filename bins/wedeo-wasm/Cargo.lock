@@ -370,6 +370,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "rusty_aac"
+version = "2.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4acb2ed3ca485ac7d9e141756f5d9a010ab351635a99ab49980f9e411c5686ed"
+
+[[package]]
 name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -807,6 +813,7 @@ dependencies = [
  "oxideav-flac",
  "oxideav-wavpack",
  "rustdct",
+ "rusty_aac",
  "symphonia",
  "wedeo-core",
  "wedeo-syntax",
@@ -817,6 +824,7 @@ name = "wedeo-syntax"
 version = "0.3.1"
 dependencies = [
  "oxideav-wavpack",
+ "rusty_aac",
  "wedeo-core",
 ]
 
