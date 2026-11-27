@@ -93,6 +93,12 @@ def main():
                 reference_layout = ref_clocks[0][0].pop("channel_layout")
                 assert reference_layout == layout.removesuffix("(side)"), (layout,fmt,reference_layout)
                 assert native_clocks == ref_clocks, (layout,fmt,native_clocks,ref_clocks)
+                if fmt == "mp4" and layout in ("mono", "stereo", "3.0", "4.0", "5.0", "5.1"):
+                    opts = ["-v", "error", "-show_entries", "stream=extradata_size,extradata_hash",
+                            "-show_data_hash", "sha256", "-of", "json"]
+                    configs = [json.loads(run(ff.with_name("ffprobe"), *opts, p))["streams"][0]
+                               for p in (out, reference)]
+                    assert configs[0] == configs[1] and configs[0]["extradata_size"] == 5, configs
                 run(native,"ffmpeg","-y","-i",out,"-c:a","pcm_s16le",extracted)
                 recovered = read(extracted)
                 agreement = [snr(actual[c::ch],recovered[c::ch]) for c in range(ch)]

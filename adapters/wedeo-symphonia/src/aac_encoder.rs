@@ -32,7 +32,11 @@ impl EncoderFactory for Factory {
         let channels = a.channel_layout.nb_channels;
         let rate = a.sample_rate;
         let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, channels, a.bit_rate)?;
-        let config = encoder_config(rate, &a.channel_layout)?;
+        let mut config = encoder_config(rate, &a.channel_layout)?;
+        // put_audio_specific_config in aacenc.c appends the sync extension
+        // 0x2b7, AOT_SBR (5), sbrPresentFlag=0. Our LC encoder also knows
+        // this at header time. Readers can skip probing the first packet.
+        config.extend_from_slice(&[0x56, 0xe5, 0x00]);
         Ok(Box::new(Stream {
             backend: streaming_encoder(bitrate),
             bitrate,
