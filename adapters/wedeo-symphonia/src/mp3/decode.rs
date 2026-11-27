@@ -6,7 +6,7 @@ use rusty_mp3::{
 };
 use std::sync::Arc;
 use symphonia::core::errors::{Error, Result, decode_error};
-use wedeo_core::{AudioBlock, BufferPool, ChannelLayout, SampleFormat};
+use wedeo_core::{AudioBlock, BufferPool, ChannelLayout};
 
 #[derive(Default)]
 pub(crate) struct Decode {
@@ -69,29 +69,13 @@ impl Decode {
         }
         self.geometry = Some(geometry);
         let frames = header.version.samples_per_frame();
-        if pcm.len() != frames * channels as usize {
-            return decode_error("invalid MP3 decoded sample count");
-        }
-        let mut plane = pool.acquire_reused(pcm.len() * 4);
-        let output = plane
-            .try_data_mut()
-            .ok_or(Error::DecodeError("shared MP3 output buffer"))?;
-        for (word, v) in output.as_chunks_mut::<4>().0.iter_mut().zip(pcm) {
-            *word = v.to_ne_bytes();
-        }
         let layout = if layout.nb_channels == channels {
             layout.clone()
         } else {
             ChannelLayout::default_for_count(channels)
         };
         Ok((
-            AudioBlock::new(
-                vec![plane],
-                frames as u32,
-                SampleFormat::F32,
-                header.sample_rate,
-                layout,
-            ),
+            crate::sample_format::packed_f32_block(&pcm, frames, header.sample_rate, layout, pool)?,
             missing,
         ))
     }

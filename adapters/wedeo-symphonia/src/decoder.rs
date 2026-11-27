@@ -238,14 +238,9 @@ impl SymphoniaDecoderWrapper {
         let inner = if track.codec_id == CodecId::Mp3 {
             Backend::Mp3(Box::default())
         } else if track.codec_id == CodecId::Mp2 {
-            let speakers = sp
-                .channels
-                .ok_or_else(|| Error::invalid_data("mp2", "missing speakers"))?;
             Backend::Mp2(Box::new(crate::mp2::Decode::new(
-                registry
-                    .make(&sp, &opts)
-                    .map_err(|e| from_symphonia(COMPONENT, e))?,
-                symphonia::core::audio::SignalSpec::new(audio.sample_rate, speakers),
+                audio.sample_rate,
+                audio.channel_layout.clone(),
             )))
         } else if track.codec_id == CodecId::Vorbis
             && (3..=8).contains(&audio.channel_layout.nb_channels)
@@ -460,7 +455,9 @@ impl Decoder for SymphoniaDecoderWrapper {
                         }
                         DecodedPcm::Packed(block)
                     }),
-                Backend::Mp2(decoder) => decoder.decode(&sym_pkt).map(DecodedPcm::Planes),
+                Backend::Mp2(decoder) => decoder
+                    .decode(sym_pkt.buf(), &self.ctx.pool)
+                    .map(DecodedPcm::Packed),
                 Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
                 Backend::Aac(decoder) => decoder
                     .decode(sym_pkt.buf(), &self.ctx.pool)

@@ -417,13 +417,6 @@ impl super::raw_audio::FrameInfo for mp::FrameHeader {
         self.channels() == other.channels() && self.sample_rate == other.sample_rate
     }
 }
-fn strict_reader_rejects(h: &mp::FrameHeader) -> bool {
-    if h.channels() == 1 {
-        matches!(h.bit_rate, 224000 | 256000 | 320000 | 384000)
-    } else {
-        matches!(h.bit_rate, 32000 | 48000 | 56000 | 80000)
-    }
-}
 impl DemuxerFactory for Factory {
     fn descriptor(&self) -> &DemuxerDescriptor {
         &DemuxerDescriptor {
@@ -459,72 +452,79 @@ impl DemuxerFactory for Factory {
         )?))
     }
 }
-// Symphonia 0.5 rejects several Layer II bitrate/mode combinations, even
-// legal MPEG-2 low-rate stereo. Switch to OxideAV at that boundary. Keeping
-// the previous access unit primes the 512-sample synthesis history on a VBR
-// transition without decoding ordinary packets twice.
 pub(crate) struct Decode {
-    standard: Box<dyn symphonia::core::codecs::Decoder>,
-    previous: Vec<u8>,
-    fallback: Option<mp::FrameDecodeState>,
-    pcm: symphonia::core::audio::AudioBuffer<f32>,
+    state: rusty_mp3::layer12::Layer12Decode,
+    rate: u32,
+    layout: ChannelLayout,
 }
 impl Decode {
-    pub fn new(
-        standard: Box<dyn symphonia::core::codecs::Decoder>,
-        spec: symphonia::core::audio::SignalSpec,
-    ) -> Self {
+    pub fn new(rate: u32, layout: ChannelLayout) -> Self {
         Self {
-            standard,
-            previous: Vec::new(),
-            fallback: None,
-            pcm: symphonia::core::audio::AudioBuffer::new(SAMPLES as u64, spec),
+            state: Default::default(),
+            rate,
+            layout,
         }
     }
     pub fn decode(
         &mut self,
-        p: &symphonia::core::formats::Packet,
-    ) -> symphonia::core::errors::Result<symphonia::core::audio::AudioBufferRef<'_>> {
-        use symphonia::core::{
-            audio::{AsAudioBufferRef, Signal},
-            errors::Error as DecodeError,
-        };
-        let b = p.buf();
-        let h = mp::FrameHeader::parse_tolerant(b)
-            .map_err(|_| DecodeError::DecodeError("invalid MP2 header"))?;
-        if self.fallback.is_none() {
-            if !strict_reader_rejects(&h) {
-                self.previous.clear();
-                self.previous.extend_from_slice(b);
-                return self.standard.decode(p);
-            }
-            let mut state = mp::FrameDecodeState::new();
-            if !self.previous.is_empty() {
-                mp::decode_frame_with(&self.previous, &mut state)
-                    .map_err(|_| DecodeError::DecodeError("invalid MP2 preroll"))?;
-                self.previous.clear();
-            }
-            self.fallback = Some(state);
+        bytes: &[u8],
+        pool: &std::sync::Arc<BufferPool>,
+    ) -> symphonia::core::errors::Result<AudioBlock> {
+        use rusty_mp3::layer12::{Layer, Layer12Header};
+        use symphonia::core::errors::{Error, decode_error};
+        let word = bytes
+            .first_chunk::<4>()
+            .ok_or(Error::DecodeError("short MP2 header"))?;
+        let h =
+            Layer12Header::parse(*word).map_err(|_| Error::DecodeError("invalid MP2 header"))?;
+        if h.layer != Layer::II || h.frame_size() != Some(bytes.len()) {
+            return decode_error("invalid MP2 access unit");
         }
-        let frame = mp::decode_frame_with(b, self.fallback.as_mut().unwrap())
-            .map_err(|_| DecodeError::DecodeError("invalid MP2 packet"))?;
-        if h.sample_rate != self.pcm.spec().rate
-            || frame.pcm.len() != self.pcm.spec().channels.count()
-        {
-            return Err(DecodeError::DecodeError("MP2 audio geometry changed"));
+        if h.sample_rate != self.rate || h.channels() != self.layout.nb_channels as usize {
+            return decode_error("MP2 audio geometry changed");
         }
-        self.pcm.clear();
-        self.pcm.render_reserved(Some(SAMPLES));
-        for (ch, samples) in frame.pcm.iter().enumerate() {
-            for (out, &v) in self.pcm.chan_mut(ch).iter_mut().zip(samples) {
-                *out = v as f32;
+        if h.crc_protected {
+            // Layer II covers the allocation and scfsi bits, ending at a
+            // possibly unaligned bit boundary before the scalefactor values.
+            let header = mp::FrameHeader::parse_tolerant(bytes)
+                .map_err(|_| Error::DecodeError("invalid protected MP2 header"))?;
+            let mut bits = oxideav_core::bits::BitReader::new(&bytes[6..]);
+            let table = mp::select_table(&header)
+                .ok_or(Error::DecodeError("invalid MP2 allocation table"))?;
+            let mut scfsi = 0;
+            for band in 0..table.sblimit() {
+                let allocations = if band < h.bound() { h.channels() } else { 1 };
+                for _ in 0..allocations {
+                    if bits
+                        .read_u32(table.nbal(band))
+                        .map_err(|_| Error::DecodeError("short MP2 allocation"))?
+                        != 0
+                    {
+                        scfsi += 2 * (h.channels() / allocations);
+                    }
+                }
+            }
+            let covered = bits.bit_position() as usize + scfsi;
+            if covered > (bytes.len() - 6) * 8
+                || mp::frame::layer2_crc(*word, &bytes[6..], covered)
+                    != u16::from_be_bytes([bytes[4], bytes[5]])
+            {
+                return decode_error("MP2 frame CRC mismatch");
             }
         }
-        Ok(self.pcm.as_audio_buffer_ref())
+        let pcm = self
+            .state
+            .try_decode_frame(&h, bytes)
+            .map_err(|_| Error::DecodeError("invalid MP2 coded frame"))?;
+        super::sample_format::packed_f32_block(
+            &pcm,
+            SAMPLES,
+            h.sample_rate,
+            self.layout.clone(),
+            pool,
+        )
     }
     pub fn reset(&mut self) {
-        self.standard.reset();
-        self.previous.clear();
-        self.fallback = None;
+        self.state.reset();
     }
 }

@@ -1,12 +1,14 @@
 """Compare MPEG Layer II packets, presentation trims and decoded speakers with FFmpeg."""
 import argparse
+import array
+import random
 import json
 import sys
 import subprocess
 from pathlib import Path
 import tempfile
 
-from check_ac3 import run, sample_array
+from check_ac3 import failed_verification, run, sample_array
 from check_aac_encode import signal, snr
 
 
@@ -64,6 +66,29 @@ def main():
                     restored = run(*wd, "-i", "pipe:0", "-c", "copy", "-f", "mp2", "pipe:1",
                                    data=ref.read_bytes())
                     assert restored == ref.read_bytes()
+        # Full-scale Layer II synthesis can exceed unity before a gain filter.
+        rng = random.Random(348)
+        noise = array.array("h", (rng.randrange(-31000, 31001) for _ in range(64017)))
+        raw = noise.tobytes() if sys.byteorder == "little" else swapped(noise)
+        run(*ff, "-f", "s16le", "-ar", "32000", "-ac", "1", "-i", "pipe:0", "-c:a", "mp2",
+            "-b:a", "64k", "-f", "matroska", ref, data=raw)
+        reference_pcm = samples(ref)
+        native_pcm = sample_array("f", run(*wd, "-i", ref, "-f", "f32le", "-"))
+        assert len(native_pcm) == len(reference_pcm) == len(noise) and max(map(abs, reference_pcm)) > 1.1
+        assert max(abs(a-b) for a,b in zip(native_pcm, reference_pcm)) < 1e-5
+        gained = [sample_array("h", run(*tool, "-i", ref, "-af", "volume=0.25", "-f", "s16le", "-"))
+                  for tool in (ff, wd)]
+        assert all(len(x) == len(noise) for x in gained) and max(abs(a-b) for a,b in zip(*gained)) <= 1
+        # 128 kb/s, 44.1 kHz mono: the 94 allocation bits in B.2b are zero.
+        protected = bytes.fromhex("ff fc 80 c4 e2 f3") + bytes(411)
+        out.write_bytes(protected * 5)
+        assert len(run(*ff, "-err_detect", "crccheck+explode", "-i", out, "-f", "f32le", "-")) == 5*1152*4
+        clean = json.loads(run(args.wedeo, "inspect", "--verify", "--json", out))
+        assert clean["verified"] and clean["decoded_units"] == 5
+        damaged = bytearray(out.read_bytes())
+        damaged[2*len(protected)+5] ^= 1
+        out.write_bytes(damaged)
+        assert failed_verification(args.wedeo, out, "unclean")["health"]["corrupt_packets"] == 1
         # A tagged reference stream keeps its metadata and all following audio.
         tag_value = b"\x03Layer II test"
         title = b"TIT2" + len(tag_value).to_bytes(4, "big") + bytes(2) + tag_value

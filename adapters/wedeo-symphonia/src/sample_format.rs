@@ -131,6 +131,33 @@ pub fn audio_buffer_to_block(
     Ok(block)
 }
 
+pub(crate) fn packed_f32_block(
+    pcm: &[f32],
+    frames: usize,
+    rate: u32,
+    layout: ChannelLayout,
+    pool: &Arc<BufferPool>,
+) -> symphonia::core::errors::Result<AudioBlock> {
+    use symphonia::core::errors::{Error, decode_error};
+    if pcm.len() != frames * layout.nb_channels as usize {
+        return decode_error("invalid decoded PCM size");
+    }
+    let mut plane = pool.acquire_reused(std::mem::size_of_val(pcm));
+    let output = plane
+        .try_data_mut()
+        .ok_or(Error::DecodeError("shared PCM output buffer"))?;
+    for (word, v) in output.as_chunks_mut::<4>().0.iter_mut().zip(pcm) {
+        *word = v.to_ne_bytes();
+    }
+    Ok(AudioBlock::new(
+        vec![plane],
+        frames as u32,
+        SampleFormat::F32,
+        rate,
+        layout,
+    ))
+}
+
 pub(crate) fn set_packet_time(
     block: &mut AudioBlock,
     pts: Timestamp,

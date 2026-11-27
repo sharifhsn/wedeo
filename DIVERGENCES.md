@@ -698,8 +698,10 @@ bitrates. Elementary output supports file and stdout. Matroska carries the
 uses OxideAV's analysis filterbank, scalefactors, quantizer tables and
 codeword writer. Wedeo allocates bits against the actual scalefactor costs
 following FFmpeg's native MP2 encoder. Samples from the two lossy encoders
-can differ. The decoder uses Symphonia for standard frames and OxideAV for
-bitrate/channel combinations its header parser refuses.
+can differ. The decoder uses rusty_mp3’s Layer II float synthesis for all
+supported rates and channel modes. Float output retains peaks beyond unity
+for downstream gain processing. Protected frames verify the CRC-16 over
+the last two header bytes, bit allocation and scalefactor selection.
 
 Raw Layer II includes complete 1,152-sample coded frames. For Matroska,
 FFmpeg n9.1's last-frame rule can leave part of the input in the encoder's
