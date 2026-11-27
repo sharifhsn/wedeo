@@ -23,8 +23,24 @@ tail padding. Raw ADTS has neither field and retains the full coded windows.
 ADTS stream copy checks include reference-authored program configs through
 7.1, file-to-stdout and stdin-to-stdout. An encoder request for an unsupported
 speaker layout fails. ADTS with multiple raw data blocks or a midstream config
-change also fails. The encoding checks cover AAC-LC. HE-AAC, other object
-types, general eight-channel encoding, and perceptual quality parity remain open.
+change also fails. Encoding is qualified for AAC-LC. For mono/stereo below
+96 kb/s per channel the encoder sets a 36 dB signal-to-mask target. Actual
+bitrate, unshifted sample-domain error and presentation lengths are measured
+separately. General eight-channel encoding and perceptual quality parity remain open.
+
+The decoder also supports AAC Main, LTP, HE-AAC, HE-AACv2, LD and ELD without
+low-delay SBR. The CLI regression opens independent bitstreams, including
+active prediction, in-band SBR, parametric stereo, and CRC-protected ADTS
+copy. SBR synthesis still has content-dependent sample differences from
+FFmpeg. A bounded first-packet probe resolves implicit extensions before
+negotiating PCM. Stream configuration changes after discovery remain open.
+
+For MP4-to-Matroska AAC copy, Wedeo converts the MP4 edit start from track
+ticks to decoded sample units before writing CodecDelay. FFmpeg n9.1 copies
+the numerical track-tick count on the tested dual-rate HE input. At 24 kHz
+media time and 48 kHz PCM, a 2,048-tick edit requires skipping 4,096 samples.
+Wedeo preserves the source presentation, while FFmpeg's Matroska copy emits
+2,048 additional leading samples. Both outputs retain the coded access units.
 
 ### Opus channel configuration
 

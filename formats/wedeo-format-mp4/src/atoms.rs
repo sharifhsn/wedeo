@@ -358,7 +358,11 @@ fn write_trak(
     let mut content = Vec::new();
     content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
     if !track.edit_list.is_empty() {
-        content.extend_from_slice(&write_edts(&track.edit_list, movie_timescale));
+        content.extend_from_slice(&write_edts(
+            &track.edit_list,
+            movie_timescale,
+            track.timescale,
+        ));
     }
     content.extend_from_slice(&write_mdia(track, fragmented));
     mp4_box(b"trak", &content)
@@ -405,14 +409,20 @@ fn edit_duration(seg: &EditSegment, movie_tb: Rational) -> u64 {
     }
 }
 
-fn write_edts(edits: &[EditSegment], movie_timescale: u32) -> Vec<u8> {
+fn write_edts(edits: &[EditSegment], movie_timescale: u32, media_timescale: u32) -> Vec<u8> {
     let movie_tb = Rational::new(1, movie_timescale.max(1) as i32);
     let mut use_v1 = false;
     let mut entries = Vec::with_capacity(edits.len());
 
     for seg in edits {
         let dur = edit_duration(seg, movie_tb);
-        let mt = seg.media_time.get().unwrap_or(-1);
+        let mt = seg.media_time.get().map_or(-1, |t| {
+            if seg.time_base.is_valid() {
+                rescale_q(t, seg.time_base, Rational::new(1, media_timescale as i32))
+            } else {
+                t
+            }
+        });
         if dur > u64::from(u32::MAX) || mt > i64::from(i32::MAX) || mt < i64::from(i32::MIN) {
             use_v1 = true;
         }

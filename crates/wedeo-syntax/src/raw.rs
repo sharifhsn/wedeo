@@ -81,6 +81,11 @@ pub trait ElementaryFramer: Send {
     /// complete unit or return [`FrameStep::NeedMore`] to signal end-of-stream.
     fn next_unit(&mut self, buf: &[u8], eof: bool) -> Result<FrameStep>;
 
+    /// Wrap the access unit, retaining codec-specific transport data if needed for copy.
+    fn packet(&self, frame: &[u8], range: Range<usize>, time_base: Rational) -> Packet {
+        Packet::new(Buffer::from_slice(&frame[range]), TrackId(0), time_base)
+    }
+
     /// Reset internal parser state (used when seeking back to the start of a seekable source).
     fn reset(&mut self);
 }
@@ -230,17 +235,13 @@ impl<F: ElementaryFramer> RawStreamDemuxer<F> {
                     params,
                 } => {
                     let avail = self.buf.len() - self.head;
-                    if range.start > range.end || range.end > avail || consume > avail {
+                    if range.start > range.end || range.end > consume || consume > avail {
                         return Err(Error::internal(
                             self.framer.format_name(),
                             "framer returned out-of-bounds range or consume count",
                         ));
                     }
                     let pkt_pos = self.stream_offset.saturating_add(range.start as u64);
-                    let payload = Buffer::from_slice(
-                        &self.buf[self.head + range.start..self.head + range.end],
-                    );
-
                     let mut time_base = self.header.tracks[0].time_base;
                     let mut duration = 0i64;
 
@@ -259,7 +260,7 @@ impl<F: ElementaryFramer> RawStreamDemuxer<F> {
                         }
                     }
 
-                    let mut pkt = Packet::new(payload, TrackId(0), time_base);
+                    let mut pkt = self.framer.packet(&unread[..consume], range, time_base);
                     pkt.pts = Timestamp::NONE;
                     pkt.dts = Timestamp::NONE;
                     pkt.duration = duration;

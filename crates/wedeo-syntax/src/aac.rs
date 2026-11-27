@@ -236,6 +236,53 @@ impl AdtsHeader {
     }
 }
 
+/// A core-only LC config may carry SBR/PS solely inside access units.
+pub fn may_have_implicit_sbr(params: &AudioStreamParams) -> bool {
+    parse_audio_specific_config(&params.extradata)
+        .is_ok_and(|asc| asc.object_type == aot::AAC_LC && asc.ext_object_type != aot::SBR)
+}
+
+/// Inspect one access unit before negotiating PCM. Preserve the original
+/// access units and core clock; a confirmed extension supplies the output rate.
+pub fn discover_sbr(params: &mut AudioStreamParams, raw: &[u8]) {
+    if raw.len() > 65536 || raw.is_empty() {
+        return;
+    }
+    let Ok(config) = rusty_aac::config::parse(&params.extradata) else {
+        return;
+    };
+    let Ok(mut decoder) = rusty_aac::decode::Decoder::with_stream_config(config) else {
+        return;
+    };
+    let Ok(output) = decoder.decode(raw, None) else {
+        return;
+    };
+    if !decoder.saw_sbr() || output.channels == 0 {
+        return;
+    }
+    let stereo_extension = params.channel_layout.nb_channels == 1 && output.channels == 2;
+    // Preserve the GA config, including a possible PCE, and append the
+    // backwards-compatible sync extension from ISO/IEC 14496-3.
+    let mut asc = BitWriter::new();
+    for byte in &params.extradata {
+        asc.write_bits(u32::from(*byte), 8);
+    }
+    asc.write_bits(0x2b7, 11);
+    write_object_type(&mut asc, aot::SBR);
+    asc.write_bit(true);
+    if write_sample_rate(&mut asc, output.sample_rate).is_err() {
+        return;
+    }
+    if stereo_extension {
+        asc.write_bits(0x548, 11);
+        asc.write_bit(true);
+        params.channel_layout = ChannelLayout::stereo();
+    }
+    params.sample_rate = output.sample_rate;
+    params.frame_size = (output.samples.len() / usize::from(output.channels)) as u32;
+    params.extradata = asc.finish();
+}
+
 /// Parse an AAC ADTS header from `buf` (requires at least 7 bytes).
 pub fn parse_adts_header(buf: &[u8]) -> Result<AdtsHeader> {
     if buf.len() < ADTS_HEADER_SIZE {
@@ -512,9 +559,11 @@ impl ElementaryFramer for AacAdtsFramer {
                         "AAC program configuration changed within the stream",
                     ));
                 }
-                self.last_pce.clone_from(&a.extradata);
-                a.channel_layout = pce_layout(&a.extradata)?;
-                params = Some(a);
+                if changed {
+                    self.last_pce.clone_from(&a.extradata);
+                    a.channel_layout = pce_layout(&a.extradata)?;
+                    params = Some(a);
+                }
                 start += (raw.len() * 8 - br.bits_left()) / 8;
             } else if changed {
                 return Err(Error::invalid_data(
@@ -528,7 +577,12 @@ impl ElementaryFramer for AacAdtsFramer {
         }
         let stream_params = params
             .or_else(|| changed.then(|| hdr.to_audio_stream_params()))
-            .map(StreamParams::Audio);
+            .map(|mut a| {
+                if changed && hdr.object_type == aot::AAC_LC {
+                    discover_sbr(&mut a, &buf[start..frame_len]);
+                }
+                StreamParams::Audio(a)
+            });
         self.last_config = Some(key);
         Ok(FrameStep::Emit {
             range: start..frame_len,
@@ -540,6 +594,33 @@ impl ElementaryFramer for AacAdtsFramer {
                 stream_params,
             }),
         })
+    }
+
+    fn packet(
+        &self,
+        frame: &[u8],
+        range: std::ops::Range<usize>,
+        tb: Rational,
+    ) -> wedeo_core::Packet {
+        use wedeo_core::{Buffer, Packet, SideData, TrackId};
+        // The usual unprotected MPEG-4 VBR header is reproduced by the muxer.
+        if range.start == 7
+            && frame[1] == 0xf1
+            && frame[2] & 2 == 0
+            && frame[3] & 0x3c == 0
+            && frame[5] & 31 == 31
+            && frame[6] == 0xfc
+        {
+            return Packet::new(Buffer::from_slice(&frame[range]), TrackId(0), tb);
+        }
+        let whole = Buffer::from_slice(frame);
+        let mut p = Packet::new(
+            whole.subslice(range).expect("validated AAC frame range"),
+            TrackId(0),
+            tb,
+        );
+        p.side_data.push(SideData::OriginalAdtsFrame(whole));
+        p
     }
 
     fn reset(&mut self) {
@@ -574,6 +655,21 @@ impl AudioSpecificConfig {
             self.ext_sample_rate
         } else {
             self.sample_rate
+        }
+    }
+
+    /// FFmpeg's AAC output configuration promotes mono SBR to stereo when
+    /// parametric stereo is possible, including before the first PS envelope.
+    pub fn output_layout(&self, data: &[u8]) -> Result<ChannelLayout> {
+        let coded = self.coded_channel_layout(data)?;
+        if coded.nb_channels == 1
+            && self.ext_object_type == aot::SBR
+            && self.sbr != Some(false)
+            && self.ps != Some(false)
+        {
+            Ok(ChannelLayout::stereo())
+        } else {
+            Ok(coded)
         }
     }
 

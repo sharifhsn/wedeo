@@ -5,7 +5,7 @@
 //! `colr` (`nclx` + ICC), `pasp` SAR, `tkhd` display matrix, video (`avc1`/`avc3`/
 //! `hvc1`/`hev1`/`av01`/`vp09`), and audio (`mp4a`/`alac`/`Opus`/`fLaC`/`ac-3`/PCM).
 
-use std::io;
+use std::{collections::VecDeque, io};
 
 use wedeo_core::{
     AudioStreamParams, BufByteSource, Buffer, ByteSource, ChannelLayout, Chapter, CodecId,
@@ -194,6 +194,8 @@ impl TrackParseState {
 // ---------------------------------------------------------------------------
 
 struct Mp4TrackState {
+    probe_aac: bool,
+    aac_edit_end: Option<i64>,
     track_id: TrackId,
     mp4_track_id: u32,
     is_video: bool,
@@ -209,6 +211,7 @@ struct Mp4TrackState {
 
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
 pub struct Mp4Demuxer {
+    replay: VecDeque<Packet>,
     io: BufByteSource,
     header: ContainerHeader,
     tracks: Vec<Mp4TrackState>,
@@ -378,8 +381,7 @@ impl Mp4Demuxer {
                     && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&stsd.extradata)
                 {
                     // mp4a commonly declares two channels even for a mono AAC stream.
-                    if asc.ps != Some(true)
-                        && let Ok(layout) = asc.coded_channel_layout(&stsd.extradata)
+                    if let Ok(layout) = asc.output_layout(&stsd.extradata)
                         && layout.nb_channels > 0
                     {
                         ap.channel_layout = layout;
@@ -425,8 +427,22 @@ impl Mp4Demuxer {
                 .map(|e| e.to_edit_segment(timescale, movie_timescale, tps.duration))
                 .collect();
 
+            let probe_aac = desc.codec_id == CodecId::Aac
+                && desc
+                    .params
+                    .audio()
+                    .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
+            let aac_edit_end = if !is_fragmented && desc.codec_id == CodecId::Aac {
+                desc.single_media_edit()
+                    .filter(|(delay, _)| *delay == 0)
+                    .map(|(_, edit)| edit.media_time.raw().saturating_add(edit.duration))
+            } else {
+                None
+            };
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
+                probe_aac,
+                aac_edit_end,
                 track_id,
                 mp4_track_id,
                 is_video: tps.is_video(),
@@ -479,7 +495,8 @@ impl Mp4Demuxer {
             header.chapters = parsed_chapters;
         }
 
-        Ok(Self {
+        let mut demuxer = Self {
+            replay: VecDeque::new(),
             io,
             header,
             tracks,
@@ -488,7 +505,54 @@ impl Mp4Demuxer {
             is_fragmented,
             trex_defaults,
             eof: false,
-        })
+        };
+        demuxer.probe_aac_tracks()?;
+        Ok(demuxer)
+    }
+
+    fn probe_aac_tracks(&mut self) -> Result<()> {
+        if !self.tracks.iter().any(|t| t.probe_aac) {
+            return Ok(());
+        }
+        if self.io.is_seekable() && !self.is_fragmented {
+            // A delayed soundtrack can first appear far beyond the stream lookahead.
+            // Read just one indexed access unit per ambiguous AAC track.
+            let original = self.io.tell();
+            for (desc, track) in self.header.tracks.iter_mut().zip(&mut self.tracks) {
+                if track.probe_aac
+                    && let Some(first) = track.samples.first()
+                    && first.size <= 65536
+                {
+                    let mut data = vec![0; first.size as usize];
+                    if self.io.seek_abs(first.offset).is_ok()
+                        && self.io.read_exact_bytes(&mut data).is_ok()
+                        && let StreamParams::Audio(a) = &mut desc.params
+                    {
+                        wedeo_syntax::aac::discover_sbr(a, &data);
+                    }
+                    track.probe_aac = false;
+                }
+            }
+            self.io
+                .seek_abs(original)
+                .map_err(|e| Error::io("mp4/demuxer", &e))?;
+        } else {
+            let mut replay = VecDeque::new();
+            let mut bytes = 0;
+            while self.tracks.iter().any(|t| t.probe_aac)
+                && replay.len() < 128
+                && bytes < 8 * 1024 * 1024
+            {
+                let RecvStatus::Ready(p) = self.read_indexed_packet(8 * 1024 * 1024 - bytes)?
+                else {
+                    break;
+                };
+                bytes += p.len();
+                replay.push_back(p);
+            }
+            self.replay = replay;
+        }
+        Ok(())
     }
 
     fn record_or_fail(
@@ -683,18 +747,8 @@ impl Mp4Demuxer {
         }
         Ok(loaded)
     }
-}
 
-impl Demuxer for Mp4Demuxer {
-    fn header(&self) -> &ContainerHeader {
-        &self.header
-    }
-
-    fn health(&self) -> &StreamHealth {
-        &self.health
-    }
-
-    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+    fn read_indexed_packet(&mut self, byte_limit: usize) -> Result<RecvStatus<Packet>> {
         if self.eof {
             return Ok(RecvStatus::Eof);
         }
@@ -733,10 +787,21 @@ impl Demuxer for Mp4Demuxer {
             };
 
             let sample = self.tracks[track_idx].samples[self.tracks[track_idx].current_sample];
+            if sample.size as usize > byte_limit {
+                return Ok(RecvStatus::NeedMore);
+            }
             let track_id = self.tracks[track_idx].track_id;
             let timescale = self.tracks[track_idx].timescale.max(1);
             let last_dts = self.tracks[track_idx].last_dts;
             let pts_val = sample.dts.saturating_add(i64::from(sample.cts_offset));
+
+            // A presentation can end inside the penultimate coded access unit.
+            // mov.c omits subsequent AAC packets from its edited audio index.
+            let edit_end = self.tracks[track_idx].aac_edit_end;
+            if edit_end.is_some_and(|end| pts_val >= end) {
+                self.tracks[track_idx].current_sample += 1;
+                continue;
+            }
 
             if let Some(prev) = last_dts
                 && sample.dts < prev
@@ -782,6 +847,12 @@ impl Demuxer for Mp4Demuxer {
             }
 
             let track = &mut self.tracks[track_idx];
+            if track.probe_aac
+                && let StreamParams::Audio(a) = &mut self.header.tracks[track_idx].params
+            {
+                wedeo_syntax::aac::discover_sbr(a, &data);
+                track.probe_aac = false;
+            }
             track.current_sample += 1;
             track.last_dts = Some(sample.dts);
 
@@ -796,7 +867,10 @@ impl Demuxer for Mp4Demuxer {
             pkt.pos = Some(sample.offset);
             // MOV's final sample duration can be shorter than one access unit.
             // Interior timestamp rounding is not an instruction to discard PCM.
-            if !self.is_fragmented && track.current_sample == track.samples.len() {
+            if !self.is_fragmented
+                && (track.current_sample == track.samples.len()
+                    || edit_end.is_some_and(|end| pts_val.saturating_add(pkt.duration) >= end))
+            {
                 let desc = &self.header.tracks[track_idx];
                 if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
                     && let Some(audio) = desc.params.audio()
@@ -863,6 +937,23 @@ impl Demuxer for Mp4Demuxer {
 
             return Ok(RecvStatus::Ready(pkt));
         }
+    }
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn header(&self) -> &ContainerHeader {
+        &self.header
+    }
+
+    fn health(&self) -> &StreamHealth {
+        &self.health
+    }
+
+    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        if let Some(p) = self.replay.pop_front() {
+            return Ok(RecvStatus::Ready(p));
+        }
+        self.read_indexed_packet(usize::MAX)
     }
 
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
@@ -945,6 +1036,7 @@ impl Demuxer for Mp4Demuxer {
             other.last_dts = None;
         }
 
+        self.replay.clear();
         self.eof = false;
         Ok(())
     }

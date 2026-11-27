@@ -49,7 +49,9 @@ struct MuxTrackState {
     media_type: MediaType,
     sample_rate: u32,
     fixed_audio_samples: u32,
+    next_audio_sample: i64,
     codec_delay_ticks: i64,
+    edit_offset: Option<(i64, Rational)>,
     nal_length_size: Option<u8>,
     flac_info_offset: Option<u64>,
 }
@@ -241,6 +243,19 @@ impl Muxer for MkvMuxer {
             let track_uid = (idx + 1) as u64;
             let (codec_str, pcm_bits) = matroska_from_codec_id(track.codec_id, self.webm_only)?;
             let media_type = track.params.media_type();
+            let edit = (track.codec_id == CodecId::Aac)
+                .then(|| track.single_media_edit())
+                .flatten();
+            let padding = track.params.audio().map_or(0, |a| {
+                edit.map_or(a.initial_padding, |(_, seg)| {
+                    rescale_q(
+                        seg.media_time.raw(),
+                        seg.time_base,
+                        Rational::new(1, a.sample_rate.max(1) as i32),
+                    )
+                    .clamp(0, i64::from(u32::MAX)) as u32
+                })
+            });
             let track_type = match media_type {
                 MediaType::Video => TRACK_TYPE_VIDEO,
                 MediaType::Audio => TRACK_TYPE_AUDIO,
@@ -434,8 +449,7 @@ impl Muxer for MkvMuxer {
                     }
                     let fixed_samples = match track.codec_id {
                         CodecId::Ac3 => 1536,
-                        CodecId::Aac if a.initial_padding > 0 => a.frame_size,
-                        CodecId::Flac => a.frame_size,
+                        CodecId::Aac | CodecId::Flac => a.frame_size,
                         _ => 0,
                     };
                     if fixed_samples > 0 && a.sample_rate > 0 {
@@ -453,22 +467,31 @@ impl Muxer for MkvMuxer {
                     } else if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
-                    if a.initial_padding > 0 {
+                    if padding > 0 {
                         let rounding = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) {
                             u64::from(a.sample_rate / 2)
                         } else {
                             0
                         };
-                        let delay_ns = (u64::from(a.initial_padding) * 1_000_000_000 + rounding)
+                        let delay_ns = (u64::from(padding) * 1_000_000_000 + rounding)
                             / u64::from(a.sample_rate);
                         write_uint_element(&mut entry, CODEC_DELAY, delay_ns);
                     }
                     let mut audio_el = Vec::new();
-                    write_float64_element(
-                        &mut audio_el,
-                        SAMPLING_FREQUENCY,
-                        f64::from(a.sample_rate),
-                    );
+                    let core_rate = if track.codec_id == CodecId::Aac {
+                        wedeo_syntax::aac::parse_audio_specific_config(&a.extradata)
+                            .map_or(a.sample_rate, |asc| asc.sample_rate)
+                    } else {
+                        a.sample_rate
+                    };
+                    write_float64_element(&mut audio_el, SAMPLING_FREQUENCY, f64::from(core_rate));
+                    if core_rate != a.sample_rate {
+                        write_float64_element(
+                            &mut audio_el,
+                            crate::ebml::OUTPUT_SAMPLING_FREQUENCY,
+                            f64::from(a.sample_rate),
+                        );
+                    }
                     write_uint_element(
                         &mut audio_el,
                         CHANNELS,
@@ -511,17 +534,26 @@ impl Muxer for MkvMuxer {
                 codec_id: track.codec_id,
                 media_type,
                 sample_rate,
+                next_audio_sample: 0,
                 fixed_audio_samples: match track.codec_id {
                     CodecId::Ac3 => 1536,
-                    CodecId::Aac => track
-                        .params
-                        .audio()
-                        .filter(|a| a.initial_padding > 0)
-                        .map_or(0, |a| a.frame_size),
-                    CodecId::Flac => track.params.audio().map_or(0, |a| a.frame_size),
+                    CodecId::Aac | CodecId::Flac => {
+                        track.params.audio().map_or(0, |a| a.frame_size)
+                    }
                     _ => 0,
                 },
-                codec_delay_ticks: crate::codec_delay_ticks(track, SEGMENT_TIME_BASE),
+                codec_delay_ticks: if padding > 0 {
+                    rescale_q(
+                        i64::from(padding),
+                        Rational::new(1, sample_rate as i32),
+                        SEGMENT_TIME_BASE,
+                    )
+                } else {
+                    0
+                },
+                edit_offset: edit.map(|(delay, seg)| {
+                    (delay.saturating_sub(seg.media_time.raw()), seg.time_base)
+                }),
                 nal_length_size: match &track.params {
                     StreamParams::Video(v) if v.extradata.first() == Some(&1) => {
                         match track.codec_id {
@@ -652,18 +684,37 @@ impl Muxer for MkvMuxer {
         let sample_rate = self.tracks[track_idx].sample_rate;
         let fixed_samples = self.tracks[track_idx].fixed_audio_samples;
 
-        // Matroska blocks carry PTS. Fall back to DTS or 0 if PTS is unknown.
-        let raw_ts = if pkt.pts.is_known() {
-            pkt.pts
-        } else if pkt.dts.is_known() {
-            pkt.dts
-        } else {
-            Timestamp::new(0)
-        };
-        let pkt_tb = if pkt.time_base.is_valid() {
+        let mut pkt_tb = if pkt.time_base.is_valid() {
             pkt.time_base
         } else {
             SEGMENT_TIME_BASE
+        };
+        let duration_tb = pkt_tb;
+        let mut raw_ts = pkt.pts.get().or(pkt.dts.get());
+        if codec_id == CodecId::Aac && sample_rate > 0 {
+            // An elementary AAC stream has no packet timestamps. Accumulate
+            // samples before rounding to the millisecond Matroska clock.
+            let sample_tb = Rational::new(1, sample_rate as i32);
+            let next = &mut self.tracks[track_idx].next_audio_sample;
+            let sample = if let Some(ts) = raw_ts {
+                rescale_q(ts, pkt_tb, sample_tb)
+            } else {
+                raw_ts = Some(*next);
+                pkt_tb = sample_tb;
+                *next
+            };
+            let advance = if pkt.duration > 0 {
+                rescale_q(pkt.duration, duration_tb, sample_tb)
+            } else {
+                i64::from(fixed_samples)
+            };
+            *next = sample.saturating_add(advance);
+        }
+        let raw_ts = Timestamp::new(raw_ts.unwrap_or(0));
+        let raw_ts = if let Some((offset, tb)) = self.tracks[track_idx].edit_offset {
+            Timestamp::new(raw_ts.raw().saturating_add(rescale_q(offset, tb, pkt_tb)))
+        } else {
+            raw_ts
         };
         let pts_ticks = raw_ts
             .rescale(pkt_tb, SEGMENT_TIME_BASE, Rounding::NearInf)
@@ -671,7 +722,7 @@ impl Muxer for MkvMuxer {
             .unwrap_or(0)
             .saturating_add(self.tracks[track_idx].codec_delay_ticks);
         let dur_ticks = if pkt.duration > 0 {
-            rescale_q(pkt.duration, pkt_tb, SEGMENT_TIME_BASE)
+            rescale_q(pkt.duration, duration_tb, SEGMENT_TIME_BASE)
         } else {
             0
         };

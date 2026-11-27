@@ -1,5 +1,5 @@
 //! Streaming AAC-LC encoder. Packet timestamps include the MDCT overlap (aacenc.c).
-use rusty_aac::{AacEncoder, AacEncoderConfig};
+use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
 pub(crate) struct Factory;
@@ -100,10 +100,15 @@ fn encoder_config(rate: u32, layout: &ChannelLayout) -> Result<Vec<u8>> {
 }
 
 fn streaming_encoder(bitrate_bps: u32) -> AacEncoder {
-    let mut encoder = AacEncoder::new(AacEncoderConfig {
+    // Preserve precision in loud tonal bands when the frame budget is tight.
+    // The backend applies this target only below 96 kb/s/channel in mono/stereo.
+    let mut tuning = AacTuning::default();
+    tuning.mask_smr_db = 36.0;
+    let config = AacEncoderConfig {
         bitrate_bps,
         ..Default::default()
-    });
+    };
+    let mut encoder = AacEncoder::with_tuning(config, tuning);
     encoder.set_streaming(true);
     encoder
 }

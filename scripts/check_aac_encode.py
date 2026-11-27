@@ -134,7 +134,13 @@ def main():
             coded_bitrate = out.stat().st_size*8*48000/(len(actual)//2)
             assert bitrate*.80 < coded_bitrate < bitrate*1.20, (bitrate,coded_bitrate)
             aligned = actual[2048:2048+len(pcm)]
-            assert min(snr(pcm[c::2],aligned[c::2]) for c in range(2)) > 12
+            scores = [snr(pcm[c::2],aligned[c::2]) for c in range(2)]
+            assert min(scores) > 20, (bitrate, scores)
+            if bitrate <= 128000:
+                run(*ref, "-i", wav, "-c:a", "aac", "-b:a", str(bitrate), "-f", "adts", reference)
+                ref_pcm = read(reference)[2048:2048+len(pcm)]
+                ref_scores = [snr(pcm[c::2],ref_pcm[c::2]) for c in range(2)]
+                assert max(r-s for r,s in zip(ref_scores,scores)) < 2.5, (bitrate, ref_scores, scores)
         print("Three requested bitrates produced independently decodable stereo audio")
         source(10009,48000,3,"2.1",2)
         rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-f","mp4",out],

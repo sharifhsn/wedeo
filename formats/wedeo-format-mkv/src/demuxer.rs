@@ -115,7 +115,13 @@ impl MkvDemuxer {
             .header
             .tracks
             .iter()
-            .filter(|t| matches!(t.codec_id, CodecId::WavPack | CodecId::Ac3))
+            .filter(|t| {
+                matches!(t.codec_id, CodecId::WavPack | CodecId::Ac3)
+                    || (t.codec_id == CodecId::Aac
+                        && t.params
+                            .audio()
+                            .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr))
+            })
             .map(|t| t.id)
             .collect();
         let mut replay = VecDeque::new();
@@ -127,7 +133,10 @@ impl MkvDemuxer {
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
                 if let StreamParams::Audio(a) = &mut track.params {
-                    if track.codec_id == CodecId::Ac3 {
+                    if track.codec_id == CodecId::Aac {
+                        wedeo_syntax::aac::discover_sbr(a, packet.data.data());
+                        waiting.swap_remove(i);
+                    } else if track.codec_id == CodecId::Ac3 {
                         let header = wedeo_syntax::ac3::Header::parse(packet.data.data())?;
                         let config = header.config.params();
                         a.format = config.format;
@@ -353,16 +362,16 @@ impl MkvDemuxer {
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks = if matches!(desc.codec_id, CodecId::Ac3 | CodecId::Flac)
-                {
-                    rescale_q(
-                        ts.default_duration_ticks,
-                        Rational::new(1, 1_000_000_000),
-                        self.segment_time_base,
-                    )
-                } else {
-                    (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
-                };
+                ts.default_duration_ticks =
+                    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac) {
+                        rescale_q(
+                            ts.default_duration_ticks,
+                            Rational::new(1, 1_000_000_000),
+                            self.segment_time_base,
+                        )
+                    } else {
+                        (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
+                    };
             }
         }
 
@@ -709,12 +718,22 @@ impl MkvDemuxer {
                 if codec_id == CodecId::Aac
                     && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&codec_private)
                 {
-                    frame_size = asc.frame_length;
                     if asc.sample_rate > 0 {
-                        final_rate = asc.sample_rate;
+                        final_rate = if asc.ext_object_type != wedeo_syntax::aac::aot::SBR
+                            && output_sample_rate > 0.0
+                            && eff_rate == asc.sample_rate.saturating_mul(2)
+                        {
+                            eff_rate
+                        } else {
+                            asc.effective_sample_rate()
+                        };
+                        frame_size = rescale_q(
+                            i64::from(asc.frame_length),
+                            Rational::new(1, asc.sample_rate as i32),
+                            Rational::new(1, final_rate as i32),
+                        ) as u32;
                     }
-                    if asc.ps != Some(true)
-                        && let Ok(layout) = asc.coded_channel_layout(&codec_private)
+                    if let Ok(layout) = asc.output_layout(&codec_private)
                         && layout.nb_channels > 0
                     {
                         channel_layout = layout;

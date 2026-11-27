@@ -80,7 +80,12 @@ pub(crate) fn extract_sample_trim(pkt: &Packet) -> (usize, usize) {
 /// Copy non-`SampleTrim` side data entries from a packet onto a decoded `AudioBlock`.
 pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock) {
     for sd in &pkt.side_data {
-        if !matches!(sd, SideData::SampleTrim { .. } | SideData::NewExtradata(_)) {
+        if !matches!(
+            sd,
+            SideData::SampleTrim { .. }
+                | SideData::NewExtradata(_)
+                | SideData::OriginalAdtsFrame(_)
+        ) {
             block.side_data.push(sd.clone());
         }
     }
@@ -144,7 +149,7 @@ pub struct SymphoniaDecoderWrapper {
 }
 
 enum Backend {
-    Surround(Box<crate::aac_surround::Surround>),
+    Aac(Box<crate::aac_decoder::AacDecoder>),
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
     Ima(crate::ima::ImaWav),
     ImaQt(crate::ima::ImaQt),
@@ -215,13 +220,12 @@ impl SymphoniaDecoderWrapper {
         let registry = symphonia::default::get_codecs();
         let inner = if track.codec_id == CodecId::Aac
             && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&audio.extradata)
-            && asc.object_type == wedeo_syntax::aac::aot::AAC_LC
-            && (asc.channel_config == 0 || asc.channels > 2)
+            && crate::aac_decoder::AacDecoder::handles(&asc)
         {
             let channels = sp
                 .channels
                 .ok_or_else(|| Error::unsupported("aac", "unknown channel assignments"))?;
-            Backend::Surround(Box::new(crate::aac_surround::Surround::new(
+            Backend::Aac(Box::new(crate::aac_decoder::AacDecoder::new(
                 &audio.extradata,
                 symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
             )?))
@@ -386,14 +390,18 @@ impl Decoder for SymphoniaDecoderWrapper {
                 data.into_boxed_slice(),
             );
 
+            let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
-                Backend::Surround(decoder) => decoder.decode(sym_pkt.buf()),
+                Backend::Aac(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Symphonia(decoder) => decoder.decode(&sym_pkt),
             };
             let decoded = match decoded {
                 Ok(buf) => buf,
+                Err(symphonia::core::errors::Error::Unsupported(why)) if extended_aac => {
+                    return Err(Error::unsupported("aac", why));
+                }
                 Err(e) => {
                     if self.ctx.error_policy == ErrorPolicy::Strict {
                         return Err(Error::corrupt(
@@ -532,7 +540,7 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
-        if let Backend::Surround(decoder) = &mut self.inner {
+        if let Backend::Aac(decoder) = &mut self.inner {
             decoder.reset();
         }
         if let Backend::ImaQt(decoder) = &mut self.inner {

@@ -17,8 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+mod aac_decoder;
 mod aac_encoder;
-mod aac_surround;
 mod ac3;
 mod aifc;
 pub mod channel_layout;

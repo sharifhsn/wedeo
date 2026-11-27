@@ -29,6 +29,7 @@ impl MuxerFactory for AdtsMuxerFactory {
 struct Config {
     header: AdtsHeader,
     pce: Vec<u8>,
+    wrote_pce: bool,
 }
 impl Config {
     fn parse(data: &[u8]) -> Result<Self> {
@@ -75,7 +76,36 @@ impl Config {
             buffer_fullness: 0x7ff,
             num_raw_data_blocks: 1,
         };
-        Ok(Self { header, pce })
+        Ok(Self {
+            header,
+            pce,
+            wrote_pce: false,
+        })
+    }
+    fn matches_original(&self, frame: &[u8], data: &[u8]) -> bool {
+        let Ok(h) = parse_adts_header(frame) else {
+            return false;
+        };
+        if usize::from(h.frame_length) != frame.len()
+            || h.num_raw_data_blocks != 1
+            || (h.object_type, h.sampling_index, h.channel_config)
+                != (
+                    self.header.object_type,
+                    self.header.sampling_index,
+                    self.header.channel_config,
+                )
+        {
+            return false;
+        }
+        // A caller may replace a packet payload (even with one of equal size).
+        // Reuse a CRC or transport prefix only if it covers the actual output.
+        let Some(prefix) = frame
+            .get(h.header_size()..)
+            .and_then(|body| body.strip_suffix(data))
+        else {
+            return false;
+        };
+        prefix == self.pce || (self.wrote_pce && prefix.is_empty())
     }
 }
 
@@ -122,9 +152,26 @@ impl Muxer for AdtsMuxer {
             }
         }
         if let Some(config) = &mut self.config {
+            if let Some(frame) = p.side_data.iter().find_map(|sd| match sd {
+                SideData::OriginalAdtsFrame(raw) if config.matches_original(raw.data(), data) => {
+                    Some(raw.data())
+                }
+                _ => None,
+            }) {
+                config.wrote_pce = true;
+                return self
+                    .sink
+                    .write_all(frame)
+                    .map_err(|e| Error::io("adts", &e));
+            }
+            let prefix = if config.wrote_pce {
+                &[]
+            } else {
+                config.pce.as_slice()
+            };
             let size = data
                 .len()
-                .checked_add(ADTS_HEADER_SIZE + config.pce.len())
+                .checked_add(ADTS_HEADER_SIZE + prefix.len())
                 .filter(|n| *n <= 0x1fff)
                 .ok_or_else(|| {
                     Error::invalid_data("adts", "AAC frame exceeds 13-bit ADTS length")
@@ -134,9 +181,9 @@ impl Muxer for AdtsMuxer {
                 .write_all(&build_adts_header(&config.header)?)
                 .map_err(|e| Error::io("adts", &e))?;
             self.sink
-                .write_all(&config.pce)
+                .write_all(prefix)
                 .map_err(|e| Error::io("adts", &e))?;
-            config.pce.clear();
+            config.wrote_pce = true;
         } else {
             let header = parse_adts_header(data)?;
             if usize::from(header.frame_length) != data.len() {

@@ -800,7 +800,7 @@ fn audio_sample_clock(
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
     if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac)
-        && desc.edit_list.is_empty()
+        && (desc.codec_id == CodecId::Aac || desc.edit_list.is_empty())
         && let Some(audio) = desc.params.audio()
         && audio.sample_rate > 0
     {

@@ -357,6 +357,9 @@ pub struct ReplayGain {
 pub enum SideData {
     /// Updated codec initialization data accompanying an encoded packet.
     NewExtradata(Buffer),
+    /// Original ADTS transport frame for lossless packet copy. The coded AAC
+    /// payload is also available separately in Packet::data.
+    OriginalAdtsFrame(Buffer),
     DisplayMatrix([i32; 9]),
     MasteringDisplay(MasteringDisplayMeta),
     ContentLightLevel {
