@@ -39,6 +39,7 @@ pub enum FfmpegAction {
 
 #[derive(Debug, Clone)]
 pub struct FfmpegInputSpec {
+    pub(crate) clock: crate::input_clock::InputClock,
     pub layouts: LayoutOptions,
     pub path: String,
     pub ss: Option<f64>,
@@ -77,6 +78,9 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 
     // Input-scoped pending options (before -i)
     let mut layouts = LayoutOptions::default();
+    let mut offset_us = None;
+    let mut copy_ts = false;
+    let mut start_at_zero = false;
     let mut pending_in_ss: Option<f64> = None;
     let mut pending_in_t: Option<f64> = None;
     let mut pending_in_to: Option<f64> = None;
@@ -122,8 +126,8 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-an" => audio_disabled = true,
             // Common boolean (0-arg) flags passed by yt-dlp / FFmpeg scripts.
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
-            | "-nostats" | "-copyts" | "-start_at_zero" | "-shortest" | "-fix_sub_duration"
-            | "-bitexact" | "-accurate_seek" | "-noaccurate_seek" | "-copyinkf" | "-re" => {}
+            | "-nostats" | "-shortest" | "-fix_sub_duration" | "-bitexact" | "-accurate_seek"
+            | "-noaccurate_seek" | "-copyinkf" | "-re" => {}
             flag if flag.starts_with('-')
                 && matches!(
                     flag.trim_start_matches('-').split(':').next(),
@@ -134,9 +138,22 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 let (name, selector) = key.split_once(':').unwrap_or((key, ""));
                 layouts.set(name, selector, &next_arg(args, &mut i, flag)?)?;
             }
+            "-copyts" => copy_ts = true,
+            "-start_at_zero" => start_at_zero = true,
+            "-itsoffset" => {
+                let text = next_arg(args, &mut i, arg)?;
+                let (sign, magnitude) = text
+                    .strip_prefix('-')
+                    .map_or((1, text.as_str()), |t| (-1, t));
+                if magnitude.starts_with(['-', '+']) && sign == -1 {
+                    return Err(Error::invalid_argument("ffmpeg", "invalid input offset"));
+                }
+                offset_us = Some(sign * crate::audio_filters::samples(magnitude, 1_000_000)?);
+            }
             "-i" => {
                 let raw = next_arg(args, &mut i, "-i")?;
                 let input_layouts = std::mem::take(&mut layouts);
+                let offset = offset_us.take().unwrap_or(0);
                 let path = strip_file_proto(&raw);
                 if let Some(meta) = try_parse_ffmetadata1(&path) {
                     tags.extend(meta.tags);
@@ -144,6 +161,10 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 } else {
                     inputs.push(FfmpegInputSpec {
                         layouts: input_layouts,
+                        clock: crate::input_clock::InputClock {
+                            keep_origin: false,
+                            offset_us: offset,
+                        },
                         path,
                         ss: pending_in_ss.take(),
                         t: pending_in_t.take(),
@@ -356,11 +377,20 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if offset_us.is_some() {
+        return Err(Error::invalid_argument(
+            "ffmpeg",
+            "itsoffset belongs before its input",
+        ));
+    }
     if layouts.has_guess_limit() {
         return Err(Error::invalid_argument(
             "ffmpeg",
             "guess_layout_max belongs before an input",
         ));
+    }
+    for input in &mut inputs {
+        input.clock.keep_origin = copy_ts && !start_at_zero;
     }
     let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);
     if !mapped_labels.is_empty() && graph.is_none() {
@@ -428,6 +458,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         mux.strict = strict;
         mux.overwrite = overwrite;
 
+        mux.input_clocks = inputs.iter().map(|i| i.clock).collect();
         mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
         mux.stream_maps = maps;
         mux.no_video = video_disabled;
@@ -465,6 +496,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.ffmpeg_input_layouts = Some(inp.layouts);
+    tr.ffmpeg_input_clock = Some(inp.clock);
     tr.output_layouts = layouts;
     tr.stream_maps = maps;
     tr.input_graph = complex;
@@ -801,6 +833,12 @@ fn format_ffprobe_json(
             if let Some(ref sf) = t.sample_format {
                 obj.push(("sample_fmt".into(), JsonValue::Str(sf.clone())));
             }
+            if let Some(pts) = t.start_pts {
+                obj.push(("start_pts".into(), JsonValue::Int(pts)));
+                if let Some(time) = t.start_sec {
+                    obj.push(("start_time".into(), JsonValue::Str(format!("{time:.6}"))));
+                }
+            }
             if let Some(d) = rep.duration_sec {
                 obj.push(("duration".into(), JsonValue::Str(format!("{d:.6}"))));
             }
@@ -861,6 +899,9 @@ fn format_ffprobe_json(
             ("format_name".into(), JsonValue::Str(fmt_name.to_string())),
             ("size".into(), JsonValue::Str(size_bytes.to_string())),
         ];
+        if let Some(t) = rep.start_sec {
+            fmt_obj.push(("start_time".into(), JsonValue::Str(format!("{t:.6}"))));
+        }
         if let Some(d) = rep.duration_sec {
             fmt_obj.push(("duration".into(), JsonValue::Str(format!("{d:.6}"))));
         }

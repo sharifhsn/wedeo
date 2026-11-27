@@ -10,6 +10,7 @@ mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;
 mod frame_rgb24;
+mod input_clock;
 mod json;
 mod mcp;
 mod ops;

@@ -580,3 +580,75 @@ fn opus_alac_pcm_and_error_policy() {
     }
     assert_eq!(resilient_d.health().corrupt_packets, 1);
 }
+
+#[test]
+fn seek_inside_grouped_pcm_recovers_exact_interleaved_samples() {
+    let tb = Rational::new(1, 48_000);
+    let mut reg = Registry::new();
+    register_mp4(&mut reg);
+    let mut header = ContainerHeader::new("mp4");
+    header.tracks.push(TrackDescriptor::new(
+        TrackId(0),
+        CodecId::PcmS16le,
+        tb,
+        StreamParams::Audio(AudioStreamParams::new(
+            48000,
+            SampleFormat::S16,
+            ChannelLayout::stereo(),
+        )),
+    ));
+    let path = std::env::temp_dir().join(format!("wedeo-pcm-seek-{}.mp4", std::process::id()));
+    let mut mux = reg
+        .find_muxer_by_name("mp4")
+        .unwrap()
+        .create(Box::new(wedeo_core::FileSink::create(&path).unwrap()))
+        .unwrap();
+    mux.write_header(&header).unwrap();
+    let frames = 2501i16;
+    let data: Vec<u8> = (0..frames)
+        .flat_map(|i| [i, -i])
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let mut packet = Packet::new(Buffer::from_slice(&data), TrackId(0), tb);
+    packet.pts = Timestamp::new(0);
+    packet.dts = packet.pts;
+    packet.duration = frames.into();
+    mux.write_packet(&packet).unwrap();
+    mux.finalize().unwrap();
+    let source = wedeo_core::FileSource::open(&path).unwrap();
+    let mut demux = reg
+        .find_demuxer_by_name("mp4")
+        .unwrap()
+        .open(Box::new(source), ErrorPolicy::Strict)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(demux.header().tracks[0].nb_frames, Some(frames as u64));
+    for (start, backward) in [
+        (513, false),
+        (2049, true),
+        (0, true),
+        (1024, false),
+        (2500, true),
+    ] {
+        demux
+            .seek(SeekTarget {
+                track: Some(TrackId(0)),
+                timestamp: Timestamp::new(start),
+                time_base: tb,
+                backward,
+            })
+            .unwrap();
+        let mut pos = start;
+        while let RecvStatus::Ready(p) = demux.read_packet().unwrap() {
+            assert_eq!(p.pts.get(), Some(pos));
+            assert_eq!(p.dts, p.pts);
+            let end = pos + p.duration;
+            assert_eq!(
+                p.data.as_slice().unwrap(),
+                &data[pos as usize * 4..end as usize * 4]
+            );
+            pos = end;
+        }
+        assert_eq!(pos, i64::from(frames));
+    }
+}

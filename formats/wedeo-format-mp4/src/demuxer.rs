@@ -156,15 +156,9 @@ struct TrackParseState {
     ctts: Vec<(u32, i32)>,
 }
 
-/// Older QuickTime files index fixed ADPCM blocks by decoded sample count
-/// (unit stts and nominal one-byte stsz). Translate each chunk directly to
-/// whole block groups as in mov.c, without indexing each PCM sample.
-fn adpcm_chunk_index(
-    t: &TrackParseState,
-    block: wedeo_syntax::adpcm::WavBlock,
-) -> Result<Vec<SampleEntry>> {
-    let frames = block.frames_per_block() as u32;
-    let bytes = block.block_bytes() as u32;
+/// Both linear PCM and older QuickTime ADPCM can have a sample table in
+/// decoded frames. Group complete coded blocks for I/O as mov.c does.
+fn audio_chunk_index(t: &TrackParseState, frames: u32, bytes: u32) -> Result<Vec<SampleEntry>> {
     let per_packet = if frames >= 160 { 1 } else { 1024 / frames };
     let mut output = Vec::new();
     let mut run = 0;
@@ -178,9 +172,9 @@ fn adpcm_chunk_index(
             .stsc
             .get(run)
             .filter(|r| r.0 <= number)
-            .ok_or_else(|| Error::invalid_data("mov", "missing ADPCM chunk mapping"))?;
+            .ok_or_else(|| Error::invalid_data("mov", "missing audio chunk mapping"))?;
         if !count.is_multiple_of(frames) {
-            return Err(Error::invalid_data("mov", "incomplete ADPCM chunk"));
+            return Err(Error::invalid_data("mov", "incomplete audio chunk"));
         }
         let mut groups = count / frames;
         let mut offset = chunk;
@@ -197,7 +191,7 @@ fn adpcm_chunk_index(
             });
             offset = offset
                 .checked_add(u64::from(take * bytes))
-                .ok_or_else(|| Error::invalid_data("mov", "ADPCM chunk offset overflow"))?;
+                .ok_or_else(|| Error::invalid_data("mov", "audio chunk offset overflow"))?;
             dts += i64::from(take * frames);
         }
     }
@@ -245,6 +239,8 @@ struct Mp4TrackState {
     probe_audio: bool,
     audio_edit_end: Option<i64>,
     pcm_indexed: bool,
+    linear_pcm_width: Option<u32>,
+    seek_skip: u32,
     track_id: TrackId,
     mp4_track_id: u32,
     is_video: bool,
@@ -256,6 +252,34 @@ struct Mp4TrackState {
     extra_side_data: Vec<SideData>,
     sent_extra_side_data: bool,
     last_dts: Option<i64>,
+}
+
+impl Mp4TrackState {
+    fn next_entry(&self) -> Option<SampleEntry> {
+        let mut entry = *self.samples.get(self.current_sample)?;
+        if let Some(width) = self.linear_pcm_width {
+            let bytes = self.seek_skip * width;
+            entry.offset += u64::from(bytes);
+            entry.size -= bytes;
+            entry.duration -= self.seek_skip;
+            entry.dts += i64::from(self.seek_skip);
+        }
+        Some(entry)
+    }
+
+    fn set_position(&mut self, index: usize, timestamp: i64) {
+        self.current_sample = index;
+        self.last_dts = None;
+        self.seek_skip = self
+            .samples
+            .get(index)
+            .filter(|_| self.linear_pcm_width.is_some())
+            .map_or(0, |s| {
+                timestamp
+                    .saturating_sub(s.dts)
+                    .clamp(0, i64::from(s.duration.saturating_sub(1))) as u32
+            });
+    }
 }
 
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
@@ -349,6 +373,14 @@ impl Mp4Demuxer {
             let pcm_indexed = matches!(&stsd.fourcc, b"ms\x00\x02" | b"ms\x00\x11")
                 && tps.fixed_sample_size == 1
                 && matches!(tps.stts.as_slice(), [(_, 1)]);
+            let linear_pcm_width = map_audio_codec(stsd)
+                .and_then(|(codec, _)| crate::muxer::pcm_bytes(codec, stsd.channel_count))
+                .filter(|&width| {
+                    width == tps.fixed_sample_size
+                        && width != 0
+                        && tps.ctts.is_empty()
+                        && matches!(tps.stts.as_slice(), [(_, 1)])
+                });
             let mut samples = if pcm_indexed {
                 let codec = if stsd.fourcc[3] == 2 {
                     CodecId::AdpcmMs
@@ -362,10 +394,14 @@ impl Mp4Demuxer {
                 );
                 a.bits_per_coded_sample = u32::from(stsd.sample_size);
                 a.block_align = stsd.block_align;
-                adpcm_chunk_index(
+                let block = wedeo_syntax::adpcm::WavBlock::from_audio(codec, &a)?.unwrap();
+                audio_chunk_index(
                     tps,
-                    wedeo_syntax::adpcm::WavBlock::from_audio(codec, &a)?.unwrap(),
+                    block.frames_per_block() as u32,
+                    block.block_bytes() as u32,
                 )?
+            } else if linear_pcm_width.is_some() {
+                audio_chunk_index(tps, 1, tps.fixed_sample_size)?
             } else {
                 build_sample_index(
                     &tps.stts,
@@ -377,7 +413,9 @@ impl Mp4Demuxer {
                     &tps.ctts,
                 )
             };
-            let nb_frames = if samples.is_empty() {
+            let nb_frames = if linear_pcm_width.is_some() {
+                Some(u64::from(tps.stts[0].0))
+            } else if samples.is_empty() {
                 None
             } else {
                 Some(samples.len() as u64)
@@ -565,11 +603,22 @@ impl Mp4Demuxer {
             } else {
                 None
             };
+            desc.start_time = if let Some((delay, _)) = desc.single_media_edit() {
+                Timestamp::new(delay)
+            } else {
+                Timestamp::from_option(
+                    samples
+                        .first()
+                        .map(|s| s.dts.saturating_add(i64::from(s.cts_offset))),
+                )
+            };
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
                 probe_audio,
                 audio_edit_end,
                 pcm_indexed,
+                linear_pcm_width,
+                seek_skip: 0,
                 track_id,
                 mp4_track_id,
                 is_video: tps.is_video(),
@@ -598,7 +647,7 @@ impl Mp4Demuxer {
                 header.time_base,
             ));
         }
-        header.start_time = Timestamp::new(0);
+        header.update_start_from_tracks();
         header.metadata = parsed_metadata;
         if !parsed_chapters.is_empty() {
             let movie_end_100ns = if movie_timescale > 0 && movie_duration > 0 {
@@ -639,7 +688,7 @@ impl Mp4Demuxer {
     }
 
     fn probe_audio_tracks(&mut self) -> Result<()> {
-        if !self.tracks.iter().any(|t| t.probe_audio) {
+        if !self.is_fragmented && !self.tracks.iter().any(|t| t.probe_audio) {
             return Ok(());
         }
         if self.io.is_seekable() && !self.is_fragmented {
@@ -666,7 +715,8 @@ impl Mp4Demuxer {
         } else {
             let mut replay = VecDeque::new();
             let mut bytes = 0;
-            while self.tracks.iter().any(|t| t.probe_audio)
+            while (self.tracks.iter().any(|t| t.probe_audio)
+                || self.is_fragmented && self.header.tracks.iter().any(|t| t.start_time.is_none()))
                 && replay.len() < 128
                 && bytes < 8 * 1024 * 1024
             {
@@ -674,10 +724,22 @@ impl Mp4Demuxer {
                 else {
                     break;
                 };
+                if self.is_fragmented
+                    && let Some(t) = self
+                        .header
+                        .tracks
+                        .iter_mut()
+                        .find(|t| t.id == p.track_id && t.start_time.is_none())
+                {
+                    t.start_time =
+                        p.pts
+                            .rescale(p.time_base, t.time_base, wedeo_core::Rounding::NearInf);
+                }
                 bytes += p.len();
                 replay.push_back(p);
             }
             self.replay = replay;
+            self.header.update_start_from_tracks();
         }
         Ok(())
     }
@@ -886,10 +948,9 @@ impl Mp4Demuxer {
             let mut best_key: i64 = i64::MAX;
 
             for (i, track) in self.tracks.iter().enumerate() {
-                if track.current_sample >= track.samples.len() {
+                let Some(sample) = track.next_entry() else {
                     continue;
-                }
-                let sample = &track.samples[track.current_sample];
+                };
                 let key = if seekable {
                     rescale_q(
                         sample.dts,
@@ -913,7 +974,7 @@ impl Mp4Demuxer {
                 return Ok(RecvStatus::Eof);
             };
 
-            let sample = self.tracks[track_idx].samples[self.tracks[track_idx].current_sample];
+            let sample = self.tracks[track_idx].next_entry().unwrap();
             if sample.size as usize > byte_limit {
                 return Ok(RecvStatus::NeedMore);
             }
@@ -982,6 +1043,7 @@ impl Mp4Demuxer {
             }
             track.current_sample += 1;
             track.last_dts = Some(sample.dts);
+            track.seek_skip = 0;
 
             let mut pkt = Packet::new(
                 Buffer::from_slice(&data),
@@ -1049,7 +1111,8 @@ impl Mp4Demuxer {
             }
             if !self.is_fragmented && track.current_sample == track.samples.len() {
                 let desc = &self.header.tracks[track_idx];
-                if desc.codec_id == CodecId::Opus
+                if matches!(desc.codec_id, CodecId::Opus | CodecId::Flac)
+                    && let Some(audio) = desc.params.audio()
                     && let Some((delay, edit)) = desc.single_media_edit()
                 {
                     let pts = pts_val
@@ -1060,7 +1123,7 @@ impl Mp4Demuxer {
                         let end = rescale_q(
                             pts.saturating_add(pkt.duration) - total,
                             pkt.time_base,
-                            Rational::new(1, 48000),
+                            Rational::new(1, audio.sample_rate as i32),
                         );
                         if end > 0 {
                             pkt.side_data.push(SideData::SampleTrim {
@@ -1187,7 +1250,7 @@ impl Demuxer for Mp4Demuxer {
             let pos = match track.samples.binary_search_by_key(&ts_in_track, |s| s.dts) {
                 Ok(i) => i,
                 Err(i) => {
-                    if target.backward {
+                    if target.backward || track.linear_pcm_width.is_some() {
                         i.saturating_sub(1)
                     } else {
                         i.min(track.samples.len() - 1)
@@ -1213,13 +1276,9 @@ impl Demuxer for Mp4Demuxer {
             kf
         };
 
-        track.current_sample = keyframe_idx;
-        track.last_dts = None;
+        track.set_position(keyframe_idx, ts_in_track);
 
-        let anchor_dts = track
-            .samples
-            .get(keyframe_idx)
-            .map_or(ts_in_track, |s| s.dts);
+        let anchor_dts = track.next_entry().map_or(ts_in_track, |s| s.dts);
 
         for (i, other) in self.tracks.iter_mut().enumerate() {
             if i == target_track_idx {
@@ -1231,8 +1290,7 @@ impl Demuxer for Mp4Demuxer {
                 Ok(k) => k,
                 Err(k) => k.saturating_sub(1),
             };
-            other.current_sample = idx;
-            other.last_dts = None;
+            other.set_position(idx, other_dts);
         }
 
         self.replay.clear();

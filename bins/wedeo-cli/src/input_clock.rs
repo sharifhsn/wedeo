@@ -1,0 +1,144 @@
+//! Apply FFmpeg's per-file timestamp offset once, before stream selection.
+use wedeo::core::*;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InputClock {
+    pub keep_origin: bool,
+    pub offset_us: i64,
+}
+
+impl InputClock {
+    pub fn open(self, reg: &Registry, path: &str, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+        let demux = if matches!(path, "-" | "pipe:0" | "pipe:") {
+            wedeo::open_demuxer(reg, Box::new(std::io::stdin()), None, policy)
+        } else {
+            crate::ops::open_demuxer_path(reg, path, policy)
+        }?;
+        self.apply(demux)
+    }
+
+    pub fn apply(self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
+        let source = demux.header();
+        let origin = source
+            .start_time
+            .rescale(source.time_base, TIME_BASE_Q, Rounding::NearInf)
+            .get()
+            .unwrap_or(0);
+        let offset = self
+            .offset_us
+            .checked_sub(if self.keep_origin { 0 } else { origin })
+            .ok_or_else(|| {
+                Error::invalid_argument("input clock", "offset exceeds timestamp range")
+            })?;
+
+        let mut header = source.clone();
+        let mut shifts = Vec::new();
+        for track in &mut header.tracks {
+            let mut shift = rescale_q(offset, TIME_BASE_Q, track.time_base);
+            if let Some((delay, mut media)) = track.single_media_edit() {
+                if delay > 0 && media.media_time.get() == Some(0) && track.params.audio().is_some()
+                {
+                    // A leading empty edit with no media preroll is a pure
+                    // presentation delay. The demuxer already puts terminal
+                    // discard on the corresponding packet.
+                    shift = shift.saturating_add(delay);
+                    track.edit_list.clear();
+                } else if shift != 0 {
+                    let delay = delay.saturating_add(shift);
+                    track.edit_list.clear();
+                    if delay > 0 {
+                        track.edit_list.push(EditSegment {
+                            media_time: Timestamp::NONE,
+                            duration: delay,
+                            time_base: track.time_base,
+                            rate: Rational::new(1, 1),
+                        });
+                    } else if delay < 0 {
+                        media.media_time = media
+                            .media_time
+                            .checked_sub(delay)
+                            .ok_or_else(|| Error::invalid_data("input clock", "edit overflow"))?;
+                        media.duration = media.duration.saturating_add(delay).max(0);
+                    }
+                    track.edit_list.push(media);
+                    shift = 0;
+                }
+            } else if !track.edit_list.is_empty() && shift != 0 {
+                return Err(Error::unsupported(
+                    "input clock",
+                    "cannot shift a multi-segment presentation edit",
+                ));
+            }
+            track.start_time = track
+                .start_time
+                .checked_add(rescale_q(offset, TIME_BASE_Q, track.time_base))
+                .unwrap_or(Timestamp::NONE);
+            if shift != 0 {
+                shifts.push((track.id, shift, track.time_base));
+            }
+        }
+        if offset == 0 && shifts.is_empty() {
+            return Ok(demux);
+        }
+        header.start_time = header
+            .start_time
+            .checked_add(rescale_q(offset, TIME_BASE_Q, header.time_base))
+            .unwrap_or(Timestamp::NONE);
+        for chapter in &mut header.chapters {
+            let shift = rescale_q(offset, TIME_BASE_Q, chapter.time_base);
+            chapter.start = chapter.start.checked_add(shift).unwrap_or(Timestamp::NONE);
+            chapter.end = chapter.end.checked_add(shift).unwrap_or(Timestamp::NONE);
+        }
+        Ok(Box::new(Shifted {
+            demux,
+            header,
+            offset,
+            shifts,
+        }))
+    }
+}
+struct Shifted {
+    demux: Box<dyn Demuxer>,
+    header: ContainerHeader,
+    offset: i64,
+    shifts: Vec<(TrackId, i64, Rational)>,
+}
+impl Demuxer for Shifted {
+    fn header(&self) -> &ContainerHeader {
+        &self.header
+    }
+    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        let mut status = self.demux.read_packet()?;
+        if let RecvStatus::Ready(p) = &mut status
+            && let Some(&(_, ticks, tb)) = self.shifts.iter().find(|(id, _, _)| *id == p.track_id)
+        {
+            let shift = rescale_q(ticks, tb, p.time_base);
+            for value in [&mut p.pts, &mut p.dts] {
+                if value.get().is_some() {
+                    *value = value.checked_add(shift).ok_or_else(|| {
+                        Error::invalid_data("input clock", "packet timestamp overflow")
+                    })?;
+                }
+            }
+        }
+        Ok(status)
+    }
+    fn seek(&mut self, mut target: SeekTarget) -> Result<()> {
+        let ticks = if let Some(track) = target.track {
+            self.shifts
+                .iter()
+                .find(|(id, _, _)| *id == track)
+                .map_or(0, |&(_, shift, tb)| rescale_q(shift, tb, target.time_base))
+        } else {
+            rescale_q(self.offset, TIME_BASE_Q, target.time_base)
+        };
+        target.timestamp = target
+            .timestamp
+            .checked_sub(ticks)
+            .unwrap_or(Timestamp::NONE);
+        self.demux.seek(target)
+    }
+    fn health(&self) -> &StreamHealth {
+        self.demux.health()
+    }
+}

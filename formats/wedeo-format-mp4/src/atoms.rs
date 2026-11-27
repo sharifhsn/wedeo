@@ -403,7 +403,14 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
 
 fn edit_duration(seg: &EditSegment, movie_tb: Rational) -> u64 {
     if seg.time_base.is_valid() {
-        rescale_q(seg.duration, seg.time_base, movie_tb).max(0) as u64
+        wedeo_core::rescale_q_rnd(
+            seg.duration,
+            seg.time_base,
+            movie_tb,
+            wedeo_core::Rounding::Up,
+            false,
+        )
+        .max(0) as u64
     } else {
         seg.duration.max(0) as u64
     }
@@ -553,7 +560,7 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
         content.extend_from_slice(&full_box(b"stsz", 0, 0, &[0u8; 8]));
         content.extend_from_slice(&full_box(b"stco", 0, 0, &empty));
     } else if let Some(chunks) = &track.pcm_chunk_counts {
-        let count = track.duration_ts as u32;
+        let count: u32 = chunks.iter().sum();
         let mut stts = 1u32.to_be_bytes().to_vec();
         stts.extend(count.to_be_bytes());
         stts.extend(1u32.to_be_bytes());
@@ -569,7 +576,7 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
         let mut stsc = ((runs.len() / 12) as u32).to_be_bytes().to_vec();
         stsc.extend(runs);
         content.extend(full_box(b"stsc", 0, 0, &stsc));
-        let mut stsz = 1u32.to_be_bytes().to_vec();
+        let mut stsz = track.pcm_frame_bytes.unwrap_or(1).to_be_bytes().to_vec();
         stsz.extend(count.to_be_bytes());
         content.extend(full_box(b"stsz", 0, 0, &stsz));
         content.extend(write_chunk_offsets(track));

@@ -116,17 +116,6 @@ impl OpenInput {
         self.packets.connect(builder, ids, contracts)
     }
 }
-fn open_input(
-    spec: &FfmpegInputSpec,
-    reg: &Registry,
-    policy: ErrorPolicy,
-) -> Result<Box<dyn Demuxer>> {
-    if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:") {
-        wedeo::open_demuxer(reg, Box::new(std::io::stdin()), None, policy)
-    } else {
-        ops::open_demuxer_path(reg, &spec.path, policy)
-    }
-}
 fn port(label: &str, opened: &[OpenInput]) -> Result<(usize, usize)> {
     let mut parts = label.split(':');
     let index = parts
@@ -392,7 +381,7 @@ pub fn build(
         {
             return Err(bad("multiple stdin inputs"));
         }
-        let demux = open_input(spec, reg, policy)?;
+        let demux = spec.clock.open(reg, &spec.path, policy)?;
         let mut header = demux.header().clone();
         spec.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {

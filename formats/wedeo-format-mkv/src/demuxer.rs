@@ -124,9 +124,19 @@ impl MkvDemuxer {
             })
             .map(|t| t.id)
             .collect();
+        let mut origins: Vec<_> = self
+            .header
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.params, StreamParams::Audio(_) | StreamParams::Video(_)))
+            .map(|t| t.id)
+            .collect();
         let mut replay = VecDeque::new();
         let mut bytes = 0;
-        while !waiting.is_empty() && replay.len() < 128 && bytes < 8 * 1024 * 1024 {
+        while (!waiting.is_empty() || !origins.is_empty())
+            && replay.len() < 128
+            && bytes < 8 * 1024 * 1024
+        {
             let RecvStatus::Ready(packet) = self.read_packet()? else {
                 break;
             };
@@ -165,9 +175,34 @@ impl MkvDemuxer {
                     }
                 }
             }
+            if let Some(pts) = packet.pts.get()
+                && !packet.flags.contains(PacketFlags::DISCARD)
+                && let Some(i) = origins.iter().position(|&id| id == packet.track_id)
+            {
+                let t = &self.header.tracks[packet.track_id.0 as usize];
+                let trim = t
+                    .params
+                    .audio()
+                    .filter(|a| a.sample_rate != 0)
+                    .map_or(0, |a| {
+                        rescale_q(
+                            i64::from(a.initial_padding),
+                            Rational::new(1, a.sample_rate as i32),
+                            packet.time_base,
+                        )
+                    });
+                let first = Timestamp::new(pts.saturating_add(trim)).rescale(
+                    packet.time_base,
+                    t.time_base,
+                    Rounding::NearInf,
+                );
+                self.header.tracks[packet.track_id.0 as usize].start_time = first;
+                origins.swap_remove(i);
+            }
             bytes += packet.len();
             replay.push_back(packet);
         }
+        self.header.update_start_from_tracks();
         replay.append(&mut self.pending_packets);
         self.pending_packets = replay;
         Ok(())
@@ -393,7 +428,6 @@ impl MkvDemuxer {
             let ticks = dur_ticks.round() as i64;
             self.header.duration = Some(rescale_q(ticks, self.segment_time_base, TIME_BASE_Q));
         }
-        self.header.start_time = Timestamp::new(0);
 
         // 5. If seekable and SeekHead points to Cues/Chapters/Tags/Attachments after Clusters,
         //    seek there, parse them, and restore our stream position at the first Cluster.

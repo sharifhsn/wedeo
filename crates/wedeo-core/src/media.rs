@@ -657,6 +657,8 @@ pub struct TrackDescriptor {
     pub codec_id: CodecId,
     pub codec_tag: u32,
     pub time_base: Rational,
+    /// First presentation timestamp in the track time base, when known.
+    pub start_time: Timestamp,
     pub duration: i64,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
@@ -710,6 +712,7 @@ impl TrackDescriptor {
             codec_tag: 0,
             time_base,
             duration: 0,
+            start_time: Timestamp::NONE,
             nb_frames: None,
             language: None,
             disposition: TrackDisposition::empty(),
@@ -745,6 +748,21 @@ impl ContainerHeader {
             time_base: crate::time::TIME_BASE_Q,
             metadata: Metadata::new(),
         }
+    }
+
+    /// Earliest observed audio/video presentation origin on the container clock.
+    pub fn update_start_from_tracks(&mut self) {
+        self.start_time = Timestamp::from_option(
+            self.tracks
+                .iter()
+                .filter(|t| matches!(t.params, StreamParams::Audio(_) | StreamParams::Video(_)))
+                .filter_map(|t| {
+                    t.start_time
+                        .rescale(t.time_base, self.time_base, crate::time::Rounding::NearInf)
+                        .get()
+                })
+                .min(),
+        );
     }
 
     pub fn track(&self, id: TrackId) -> Option<&TrackDescriptor> {

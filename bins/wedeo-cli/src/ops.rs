@@ -578,6 +578,8 @@ pub struct TrackInspectSummary {
     pub codec: String,
     pub time_base: String,
     pub duration: i64,
+    pub start_pts: Option<i64>,
+    pub start_sec: Option<f64>,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
     pub disposition: Vec<String>,
@@ -636,6 +638,8 @@ impl TrackInspectSummary {
             codec: t.codec_id.name().to_string(),
             time_base: t.time_base.to_string(),
             duration: t.duration,
+            start_pts: t.start_time.get(),
+            start_sec: t.start_time.get().map(|v| v as f64 * t.time_base.to_f64()),
             nb_frames: t.nb_frames,
             language: t.language.clone(),
             disposition: disp,
@@ -732,6 +736,8 @@ impl TrackInspectSummary {
             ("media_type", self.media_type.clone().into()),
             ("codec", self.codec.clone().into()),
             ("time_base", self.time_base.clone().into()),
+            ("start_pts", self.start_pts.into()),
+            ("start_sec", self.start_sec.into()),
             ("duration", self.duration.into()),
             ("nb_frames", self.nb_frames.into()),
             ("language", self.language.clone().into()),
@@ -820,6 +826,7 @@ pub struct InspectReport {
     pub verified_flac_frame_crcs: u64,
     pub decoded_tracks: Option<BTreeMap<u32, TrackProof>>,
     pub duration_sec: Option<f64>,
+    pub start_sec: Option<f64>,
     pub time_base: String,
     pub metadata: Vec<(String, String)>,
     pub tracks: Vec<TrackInspectSummary>,
@@ -1110,6 +1117,7 @@ impl InspectReport {
                 self.verified_flac_frame_crcs.into(),
             ),
             ("duration_sec", self.duration_sec.into()),
+            ("start_sec", self.start_sec.into()),
             ("time_base", self.time_base.clone().into()),
             ("metadata", JsonValue::Arr(meta)),
             ("tracks", JsonValue::Arr(tracks)),
@@ -1412,6 +1420,10 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         decoded_units,
         verified_flac_frame_crcs,
         duration_sec,
+        start_sec: hdr
+            .start_time
+            .get()
+            .map(|v| v as f64 * hdr.time_base.to_f64()),
         time_base: hdr.time_base.to_string(),
         metadata: hdr
             .metadata
@@ -1661,6 +1673,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
+    pub(crate) ffmpeg_input_clock: Option<crate::input_clock::InputClock>,
     pub ffmpeg_input_layouts: Option<crate::audio_layout::LayoutOptions>,
     pub output_layouts: crate::audio_layout::LayoutOptions,
     pub input_graph: Option<Box<crate::complex_audio::Request>>,
@@ -1750,6 +1763,7 @@ impl TranscodeReq {
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
             ffmpeg_input_layouts: None,
+            ffmpeg_input_clock: None,
             output_layouts: Default::default(),
             input_graph: None,
             stream_maps: Vec::new(),
@@ -2081,6 +2095,11 @@ fn build_transcode_graph(
         let demuxer = match source {
             Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
             None => open_demuxer_path(reg, &req.input, policy)?,
+        };
+        let demuxer = if let Some(clock) = req.ffmpeg_input_clock {
+            clock.apply(demuxer)?
+        } else {
+            demuxer
         };
         let mut hdr = demuxer.header().clone();
         if let Some(layouts) = &req.ffmpeg_input_layouts {
@@ -3322,6 +3341,7 @@ fn run_mixed_smart_cut(
 
 #[derive(Debug, Clone)]
 pub struct MuxReq {
+    pub(crate) input_clocks: Vec<crate::input_clock::InputClock>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
     pub no_video: bool,
     pub no_audio: bool,
@@ -3340,6 +3360,7 @@ pub struct MuxReq {
 impl MuxReq {
     pub fn new(output: impl Into<String>) -> Self {
         Self {
+            input_clocks: Vec::new(),
             stream_maps: Vec::new(),
             no_video: false,
             no_audio: false,
@@ -3460,9 +3481,13 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
     }
 
     let mut opened = Vec::new();
-    for (path, filter) in sources {
+    for (i, (path, filter)) in sources.into_iter().enumerate() {
         all_inputs.push(path.to_string());
-        let demuxer = open_demuxer_path(reg, path, policy)?;
+        let demuxer = if let Some(clock) = req.input_clocks.get(i) {
+            clock.open(reg, path, policy)?
+        } else {
+            open_demuxer_path(reg, path, policy)?
+        };
         let in_hdr = demuxer.header().clone();
         if req.preserve_all {
             for (k, v) in in_hdr.metadata.iter() {

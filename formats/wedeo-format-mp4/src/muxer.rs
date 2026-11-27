@@ -52,6 +52,7 @@ pub struct TrackState {
     pub sample_durations: Vec<u32>,
     pub chunk_offsets: Vec<u64>,
     pub pcm_chunk_counts: Option<Vec<u32>>,
+    pub pcm_frame_bytes: Option<u32>,
     pub sync_samples: Vec<u32>,
     pub cts_offsets: Vec<i32>,
     pub has_cts: bool,
@@ -454,6 +455,8 @@ impl Mp4Muxer {
                 sample_durations: Vec::new(),
                 chunk_offsets: Vec::new(),
                 pcm_chunk_counts: None,
+                pcm_frame_bytes: pcm_bytes(desc.codec_id, channels),
+
                 sync_samples: Vec::new(),
                 cts_offsets: Vec::new(),
                 has_cts: false,
@@ -553,6 +556,20 @@ impl Mp4Muxer {
                 last.saturating_add(samples),
             );
         }
+        let pcm_frames = if let Some(width) = track.pcm_frame_bytes {
+            if pkt.is_empty() || !pkt.len().is_multiple_of(width as usize) {
+                return Err(Error::invalid_data(
+                    "mov/pcm",
+                    "packet contains an incomplete PCM frame",
+                ));
+            }
+            Some(
+                u32::try_from(pkt.len() / width as usize)
+                    .map_err(|_| Error::invalid_data("mov/pcm", "PCM packet too large"))?,
+            )
+        } else {
+            None
+        };
         let duration = if track.codec_id == CodecId::Eac3 {
             // The final group can be shorter than 1536 samples. Converting its
             // coded length through Matroska milliseconds a second time loses
@@ -567,6 +584,20 @@ impl Mp4Muxer {
             rescale_q(count, Rational::new(1, track.sample_rate as i32), track_tb) as u32
         } else if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
+        } else if let Some(frames) = pcm_frames {
+            // Matroska may leave the duration implicit; its demux clock rounds down.
+            let ticks = rescale_q_rnd(
+                i64::from(frames),
+                track_tb,
+                pkt.time_base,
+                Rounding::Down,
+                false,
+            );
+            if ticks > 0 {
+                rescale_ts(ticks) as u32
+            } else {
+                frames
+            }
         } else if track.codec_id == CodecId::Alac {
             let config = wedeo_syntax::alac::magic_cookie(&track.extradata)?;
             let block = u32::from_be_bytes(config[..4].try_into().unwrap());
@@ -689,19 +720,21 @@ impl Mp4Muxer {
         } else {
             duration
         };
-        if matches!(
-            track.codec_id,
-            CodecId::Opus
-                | CodecId::Alac
-                | CodecId::Aac
-                | CodecId::Mp3
-                | CodecId::Mp2
-                | CodecId::Ac3
-                | CodecId::Eac3
-                | CodecId::Flac
-                | CodecId::AdpcmMs
-                | CodecId::AdpcmImaWav
-        ) {
+        if pcm_frames.is_some()
+            || matches!(
+                track.codec_id,
+                CodecId::Opus
+                    | CodecId::Alac
+                    | CodecId::Aac
+                    | CodecId::Mp3
+                    | CodecId::Mp2
+                    | CodecId::Ac3
+                    | CodecId::Eac3
+                    | CodecId::Flac
+                    | CodecId::AdpcmMs
+                    | CodecId::AdpcmImaWav
+            )
+        {
             if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
                     .ok()
@@ -719,6 +752,9 @@ impl Mp4Muxer {
             }
             track.first_audio_dts.get_or_insert(dts);
             track.last_audio_dts = Some(dts);
+        }
+        if let Some(frames) = pcm_frames {
+            track.audio_frame_samples = frames;
         }
         let payload = pkt.data.data();
         let canonical;
@@ -811,20 +847,27 @@ impl Mp4Muxer {
         }
 
         for track in &mut self.tracks {
-            if let Some(block) = track.wav_adpcm
-                && track.sample_rate <= 65535
+            let indexed_geometry = if let Some(width) = track.pcm_frame_bytes {
+                Some((width as usize, 1usize))
+            } else {
+                track
+                    .wav_adpcm
+                    .filter(|_| track.sample_rate <= 65535)
+                    .map(|b| (b.block_bytes(), b.frames_per_block()))
+            };
+            if let Some((bytes_per_block, frames_per_block)) = indexed_geometry
                 && track.timescale == track.sample_rate
                 && !track.has_cts
-                && track.duration_ts <= u64::from(u32::MAX)
                 && track.sample_count > 0
                 && track
                     .sample_sizes
                     .iter()
                     .zip(&track.sample_durations)
                     .all(|(&size, &ticks)| {
-                        (size as usize).is_multiple_of(block.block_bytes())
-                            && (size as usize / block.block_bytes()) * block.frames_per_block()
-                                == ticks as usize
+                        (size as usize).is_multiple_of(bytes_per_block)
+                            && (track.pcm_frame_bytes.is_some()
+                                || size as usize / bytes_per_block * frames_per_block
+                                    == ticks as usize)
                     })
             {
                 // movenc coalesces physically contiguous chunks below 1 MiB.
@@ -832,12 +875,12 @@ impl Mp4Muxer {
                 let mut offsets = Vec::new();
                 let mut counts: Vec<u32> = Vec::new();
                 let mut bytes = 0u64;
-                for ((&pos, &size), &frames) in track
-                    .chunk_offsets
-                    .iter()
-                    .zip(&track.sample_sizes)
-                    .zip(&track.sample_durations)
-                {
+                let mut samples = 0u32;
+                for (&pos, &size) in track.chunk_offsets.iter().zip(&track.sample_sizes) {
+                    let frames = (size as usize / bytes_per_block * frames_per_block) as u32;
+                    samples = samples.checked_add(frames).ok_or_else(|| {
+                        Error::unsupported("mov/pcm", "sample table exceeds 32-bit capacity")
+                    })?;
                     if offsets
                         .last()
                         .is_some_and(|&o| o + bytes == pos && bytes + u64::from(size) < 1 << 20)
@@ -976,9 +1019,23 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
     )
 }
 
+pub(crate) fn pcm_bytes(codec: CodecId, channels: u16) -> Option<u32> {
+    let width = match codec {
+        CodecId::PcmU8 | CodecId::PcmS8 => 1,
+        _ => u32::from(atoms::iso_pcm(codec)?.1 / 8),
+    };
+    (channels != 0).then_some(width * u32::from(channels))
+}
+
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
     if desc.codec_id == CodecId::Opus {
         return 48000;
+    }
+    if pcm_bytes(desc.codec_id, 1).is_some()
+        && let Some(a) = desc.params.audio()
+        && a.sample_rate != 0
+    {
+        return a.sample_rate;
     }
     if matches!(
         desc.codec_id,
