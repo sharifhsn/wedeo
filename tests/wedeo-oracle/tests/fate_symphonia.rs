@@ -835,6 +835,8 @@ fn audio_seek_primes_overlap_and_returns_the_exact_suffix() {
         ("libvorbis", "seek.ogg", 2, "128k"),
         ("mp2", "seek.mp2", 2, "192k"),
         ("mp2", "discrete.mp2", 1, "384k"),
+        ("libmp3lame", "indexed.mp3", 2, "128k"),
+        ("libmp3lame", "raw.mp3", 2, "128k"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(name);
@@ -853,6 +855,11 @@ fn audio_seek_primes_overlap_and_returns_the_exact_suffix() {
                 "-b:a",
                 kbps,
             ])
+            .args(if name == "raw.mp3" {
+                &["-write_xing", "0"][..]
+            } else {
+                &[]
+            })
             .arg(&path)
             .status()
             .unwrap();

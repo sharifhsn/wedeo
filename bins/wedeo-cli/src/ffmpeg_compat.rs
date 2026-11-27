@@ -308,10 +308,10 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-strict" => {
                 if let Some(next) = args.get(i + 1)
-                    && !next.starts_with('-')
+                    && (!next.starts_with('-') || next.parse::<i32>().is_ok())
                 {
                     i += 1;
-                    strict = matches!(next.as_str(), "strict" | "2" | "very" | "true");
+                    strict = matches!(next.as_str(), "strict" | "1" | "2" | "very" | "true");
                 } else {
                     strict = true;
                 }

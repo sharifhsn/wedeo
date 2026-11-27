@@ -388,7 +388,9 @@ impl Muxer for Writer {
 impl super::raw_audio::FrameInfo for mp::FrameHeader {
     const CODEC: CodecId = CodecId::Mp2;
     const CLOCK: Rational = Rational::new(1, 14112000);
-    const SAMPLES: i64 = SAMPLES as i64;
+    fn samples(&self) -> i64 {
+        SAMPLES as i64
+    }
     fn parse(b: &[u8]) -> Result<Self> {
         Self::parse_tolerant(b).map_err(bad)
     }

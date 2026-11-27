@@ -786,6 +786,7 @@ impl MkvDemuxer {
                         codec_id,
                         CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
                             | CodecId::AdpcmImaWav
@@ -801,6 +802,7 @@ impl MkvDemuxer {
                         codec_id,
                         CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
                             | CodecId::AdpcmImaWav
@@ -1538,6 +1540,7 @@ impl MkvDemuxer {
                         | CodecId::Opus
                         | CodecId::Aac
                         | CodecId::Ac3
+                        | CodecId::Mp3
                         | CodecId::Mp2
                         | CodecId::AdpcmMs
                         | CodecId::AdpcmImaWav
@@ -1750,6 +1753,7 @@ impl Demuxer for MkvDemuxer {
                 desc.codec_id,
                 CodecId::Aac
                     | CodecId::Ac3
+                    | CodecId::Mp3
                     | CodecId::Mp2
                     | CodecId::AdpcmMs
                     | CodecId::AdpcmImaWav

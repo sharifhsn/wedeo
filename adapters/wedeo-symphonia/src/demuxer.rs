@@ -315,6 +315,8 @@ struct TrackState {
     sym_id: u32,
     time_base: Rational,
     ogg_opus: Option<OggOpusClock>,
+    mp3_skip: Option<(u32, u32)>,
+    mp3_seek: Option<i64>,
     initial_trim_start: u32,
     remaining_trim_start: u32,
 }
@@ -368,17 +370,23 @@ impl SymphoniaDemuxer {
         let meta_opts = MetadataOptions::default();
         let hint = Hint::new();
 
-        let probed = symphonia::default::get_probe()
+        let mut probed = symphonia::default::get_probe()
             .format(&hint, mss, &fmt_opts, &meta_opts)
             .map_err(|e| from_symphonia(COMPONENT, e))?;
 
         let mut reader = probed.format;
 
-        let metadata = if let Some(rev) = reader.metadata().current() {
-            crate::metadata::convert_metadata(rev)
-        } else {
-            Metadata::new()
-        };
+        let mut metadata = Metadata::new();
+        if let Some(tags) = probed.metadata.get()
+            && let Some(rev) = tags.current()
+        {
+            metadata = crate::metadata::convert_metadata(rev);
+        }
+        if let Some(rev) = reader.metadata().current() {
+            for (key, value) in crate::metadata::convert_metadata(rev).iter() {
+                metadata.set(key, value);
+            }
+        }
 
         let (aac_start, aac_end) = parse_itunsmpb(&metadata);
 
@@ -410,11 +418,17 @@ impl SymphoniaDemuxer {
                 ap.initial_padding = clock.pre_skip as u32;
             }
             sym_to_track_idx.insert(sym_id, idx);
+            let mp3_skip = (desc.codec_id == CodecId::Mp3).then(|| {
+                let delay = desc.params.audio().map_or(0, |a| a.initial_padding);
+                (delay, delay)
+            });
             track_states.push(TrackState {
                 wedeo_id,
                 sym_id,
                 time_base,
                 ogg_opus,
+                mp3_skip,
+                mp3_seek: None,
                 initial_trim_start: aac_start,
                 remaining_trim_start: aac_start,
             });
@@ -489,6 +503,19 @@ impl Demuxer for SymphoniaDemuxer {
                     pkt.duration = sym_pkt.dur() as i64;
                     pkt.flags = PacketFlags::KEY;
 
+                    if let Some((_, remaining)) = &mut track_state.mp3_skip {
+                        let start = sym_pkt.trim_start();
+                        if start > 0 {
+                            // Symphonia clamps preroll timestamps to zero. Restore
+                            // coded PTS before remuxing and trim only on decode.
+                            pkt.pts = Timestamp::new(-i64::from((*remaining).max(start)));
+                            pkt.dts = pkt.pts;
+                            pkt.duration += i64::from(start);
+                            *remaining = remaining.saturating_sub(start);
+                        } else {
+                            *remaining = 0;
+                        }
+                    }
                     if let Some(clock) = &mut track_state.ogg_opus {
                         if clock.apply(&sym_pkt, &mut pkt) {
                             return Ok(RecvStatus::Ready(pkt));
@@ -509,6 +536,17 @@ impl Demuxer for SymphoniaDemuxer {
                         track_state.remaining_trim_start -= trim;
                     }
 
+                    if let Some(wanted) = track_state.mp3_seek {
+                        let start = pkt.pts.raw();
+                        let count = i64::from(sym_pkt.trim_start())
+                            + sym_pkt.dur() as i64
+                            + i64::from(trim_end);
+                        trim_start =
+                            trim_start.max(wanted.saturating_sub(start).clamp(0, count) as u32);
+                        if start.saturating_add(count) > wanted {
+                            track_state.mp3_seek = None;
+                        }
+                    }
                     if trim_start > 0 || trim_end > 0 {
                         pkt.side_data.push(SideData::SampleTrim {
                             skip_start: trim_start,
@@ -609,11 +647,18 @@ impl Demuxer for SymphoniaDemuxer {
                 "seek outside Opus presentation",
             ));
         }
+        // Layer III decoding uses preceding reservoir bytes, hybrid overlap
+        // and synthesis state. Decode preroll, then trim exactly to the sample.
+        let seek_ts = if track_state.mp3_skip.is_some() {
+            ts.saturating_sub(32 * 1152)
+        } else {
+            ts
+        };
         let seek_to = SeekTo::TimeStamp {
             ts: track_state
                 .ogg_opus
                 .as_ref()
-                .map_or(ts, |clock| clock.seek_granule(ts)),
+                .map_or(seek_ts, |clock| clock.seek_granule(ts)),
             track_id: sym_track_id,
         };
 
@@ -626,6 +671,10 @@ impl Demuxer for SymphoniaDemuxer {
             if let Some(clock) = &mut st.ogg_opus {
                 let target = wedeo_core::rescale_q(rescaled_ts.max(0), track_tb, st.time_base);
                 clock.reset(target as u64);
+            }
+            if let Some((initial, remaining)) = &mut st.mp3_skip {
+                *remaining = if seek_ts == 0 { *initial } else { 0 };
+                st.mp3_seek = Some(ts as i64);
             }
             st.remaining_trim_start = if ts == 0 { st.initial_trim_start } else { 0 };
         }

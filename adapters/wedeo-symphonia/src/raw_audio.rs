@@ -5,7 +5,7 @@ use wedeo_core::*;
 pub(crate) trait FrameInfo: Sized + Send {
     const CODEC: CodecId;
     const CLOCK: Rational;
-    const SAMPLES: i64;
+    fn samples(&self) -> i64;
     fn parse(data: &[u8]) -> Result<Self>;
     fn bytes(&self) -> usize;
     fn rate(&self) -> u32;
@@ -16,7 +16,9 @@ pub(crate) trait FrameInfo: Sized + Send {
 impl FrameInfo for wedeo_syntax::ac3::Header {
     const CODEC: CodecId = CodecId::Ac3;
     const CLOCK: Rational = Rational::new(1, 90000);
-    const SAMPLES: i64 = 1536;
+    fn samples(&self) -> i64 {
+        1536
+    }
     fn parse(d: &[u8]) -> Result<Self> {
         Self::parse(d)
     }
@@ -81,7 +83,7 @@ fn read_frame<H: FrameInfo>(
                 .map_err(|e| Error::io(H::CODEC.name(), &e))?;
             let size = id3_body(&tag)
                 .ok_or_else(|| Error::invalid_data(H::CODEC.name(), "invalid ID3 size"))?;
-            if H::CODEC == CodecId::Mp2
+            if matches!(H::CODEC, CodecId::Mp2 | CodecId::Mp3)
                 && let Some(meta) = metadata.as_deref_mut()
                 && size <= 16 * 1024 * 1024
             {
@@ -94,7 +96,7 @@ fn read_frame<H: FrameInfo>(
                     &mut symphonia::core::io::BufReader::new(&bytes),
                     &mut builder,
                 )
-                .map_err(|e| Error::invalid_data("mp2", e.to_string()))?;
+                .map_err(|e| Error::invalid_data(H::CODEC.name(), e.to_string()))?;
                 for (key, value) in crate::metadata::convert_metadata(&builder.metadata()).iter() {
                     meta.set(key, value);
                 }
@@ -116,7 +118,7 @@ fn read_frame<H: FrameInfo>(
         .map_err(|e| Error::io(H::CODEC.name(), &e))?;
     let mut p = Packet::new(Buffer::from_slice(&data), TrackId(0), H::CLOCK);
     p.pos = Some(pos);
-    p.duration = H::SAMPLES * i64::from(H::CLOCK.den) / i64::from(h.rate());
+    p.duration = h.samples() * i64::from(H::CLOCK.den) / i64::from(h.rate());
     p.flags |= PacketFlags::KEY;
     Ok(Some((h, p)))
 }
@@ -236,11 +238,13 @@ impl<H: FrameInfo> Demuxer for Reader<H> {
             wanted
         };
         self.trim_until = None;
-        let primer = H::CODEC == CodecId::Mp2 && target.backward;
+        let primer = matches!(H::CODEC, CodecId::Mp2 | CodecId::Mp3) && target.backward;
+        let preroll_frames = if H::CODEC == CodecId::Mp3 { 32 } else { 1 };
         let seek_tick = if primer {
             wanted
                 .saturating_sub(
-                    H::SAMPLES * i64::from(H::CLOCK.den) / i64::from(self.config.rate()),
+                    preroll_frames * self.config.samples() * i64::from(H::CLOCK.den)
+                        / i64::from(self.config.rate()),
                 )
                 .max(0)
         } else {

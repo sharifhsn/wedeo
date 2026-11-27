@@ -14,6 +14,7 @@ use crate::atoms;
 
 /// Per-track state accumulated during muxing.
 pub struct TrackState {
+    pub quicktime: bool,
     pub track_id: TrackId,
     pub codec_id: CodecId,
     pub media_type: MediaType,
@@ -36,6 +37,7 @@ pub struct TrackState {
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     audio_frame_samples: u32,
+    initial_audio_padding: u32,
     first_audio_dts: Option<i64>,
     last_audio_dts: Option<i64>,
     trailing_media_ticks: i64,
@@ -219,7 +221,9 @@ impl Muxer for Mp4Muxer {
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if track.time_base.is_valid() {
+            let den = if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+                u64::from(compute_timescale(track))
+            } else if track.time_base.is_valid() {
                 track.time_base.den as u64
             } else {
                 u64::from(compute_timescale(track))
@@ -350,6 +354,7 @@ impl Muxer for Mp4Muxer {
             validate_extradata(desc.codec_id, &extradata)?;
 
             self.tracks.push(TrackState {
+                quicktime: self.quicktime,
                 track_id: desc.id,
                 codec_id: desc.codec_id,
                 wav_adpcm,
@@ -371,14 +376,21 @@ impl Muxer for Mp4Muxer {
                 bits_per_sample,
                 bit_rate,
                 extradata,
+                initial_audio_padding: desc.params.audio().map_or(0, |a| a.initial_padding),
                 audio_frame_samples: desc
                     .params
                     .audio()
                     .filter(|a| {
-                        matches!(desc.codec_id, CodecId::Ac3 | CodecId::Aac)
-                            && a.sample_rate == timescale
+                        matches!(
+                            desc.codec_id,
+                            CodecId::Ac3 | CodecId::Aac | CodecId::Mp3 | CodecId::Mp2
+                        ) && a.sample_rate == timescale
                     })
-                    .map_or(0, |a| a.frame_size),
+                    .map_or(0, |a| match desc.codec_id {
+                        CodecId::Mp3 if a.sample_rate <= 24000 => 576,
+                        CodecId::Mp3 | CodecId::Mp2 => 1152,
+                        _ => a.frame_size,
+                    }),
                 first_audio_dts: None,
                 last_audio_dts: None,
                 trailing_media_ticks: 0,
@@ -460,6 +472,21 @@ impl Muxer for Mp4Muxer {
         let track = &mut self.tracks[track_idx];
         let samples = i64::from(track.audio_frame_samples);
         let input_dts = pkt.dts.get().or(pkt.pts.get());
+        if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3)
+            && track.last_audio_dts.is_none()
+            && track.edit_list.is_empty()
+            && track.initial_audio_padding != 0
+            && let Some(ts) = input_dts
+        {
+            let start = -rescale_q(
+                i64::from(track.initial_audio_padding),
+                Rational::new(1, track.sample_rate as i32),
+                track_tb,
+            );
+            if rescale_q(start, track_tb, pkt.time_base) == ts {
+                dts = start;
+            }
+        }
         if samples > 0
             && let (Some(ts), Some(last)) = (input_dts, track.last_audio_dts)
         {
@@ -546,11 +573,13 @@ impl Muxer for Mp4Muxer {
         // movenc represents AAC and AC-3 tail padding in elst while stts and
         // mdhd measure whole coded syncframes. Keep incoming raw clock
         // rounding when the packet carries no end-discard information.
-        let duration = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Opus)
-            && !self.fragmented
+        let duration = if matches!(
+            track.codec_id,
+            CodecId::Aac | CodecId::Ac3 | CodecId::Opus | CodecId::Mp3 | CodecId::Mp2
+        ) && !self.fragmented
         {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
-            track.trailing_media_ticks = pkt
+            let end_trim = pkt
                 .side_data
                 .iter()
                 .filter_map(|side| match side {
@@ -561,6 +590,15 @@ impl Muxer for Mp4Muxer {
                 })
                 .max()
                 .unwrap_or(0);
+            if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3) && samples > 0 {
+                track.trailing_media_ticks = if end_trim == samples {
+                    track.trailing_media_ticks + end_trim
+                } else {
+                    end_trim
+                };
+            } else {
+                track.trailing_media_ticks = end_trim;
+            }
             if track.trailing_media_ticks > 0 {
                 let coded_ticks = if track.codec_id == CodecId::Opus {
                     i64::from(duration) + track.trailing_media_ticks
@@ -581,6 +619,8 @@ impl Muxer for Mp4Muxer {
             CodecId::Opus
                 | CodecId::Alac
                 | CodecId::Aac
+                | CodecId::Mp3
+                | CodecId::Mp2
                 | CodecId::Ac3
                 | CodecId::Flac
                 | CodecId::AdpcmMs
@@ -832,6 +872,8 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::Av1
             | CodecId::Vp9
             | CodecId::Aac
+            | CodecId::Mp3
+            | CodecId::Mp2
             | CodecId::Alac
             | CodecId::Opus
             | CodecId::Flac
@@ -890,6 +932,8 @@ fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
         desc.codec_id,
         CodecId::Alac
             | CodecId::Aac
+            | CodecId::Mp3
+            | CodecId::Mp2
             | CodecId::Ac3
             | CodecId::Flac
             | CodecId::AdpcmMs

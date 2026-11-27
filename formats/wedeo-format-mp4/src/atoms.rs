@@ -594,7 +594,15 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
 fn write_stsd(track: &TrackState) -> Vec<u8> {
     let entry = match track.codec_id {
         CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9 => write_visual_entry(track),
-        CodecId::Aac => write_mp4a_entry(track),
+        CodecId::Mp2 | CodecId::Mp3 if track.quicktime => {
+            let tag = if track.codec_id == CodecId::Mp2 {
+                b".mp2"
+            } else {
+                b".mp3"
+            };
+            mp4_box(tag, &write_audio_header(track, 16))
+        }
+        CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 => write_mp4a_entry(track),
         CodecId::Alac => write_alac_entry(track),
         CodecId::AdpcmImaQt | CodecId::AdpcmMs | CodecId::AdpcmImaWav => write_adpcm_entry(track),
         CodecId::Opus => write_opus_entry(track),
@@ -931,10 +939,22 @@ fn write_descriptor(tag: u8, content: &[u8]) -> Vec<u8> {
 }
 
 fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
-    let dec_specific = write_descriptor(0x05, &track.extradata);
+    let dec_specific = if track.extradata.is_empty() {
+        Vec::new()
+    } else {
+        write_descriptor(0x05, &track.extradata)
+    };
 
     let mut dec_config_content = Vec::with_capacity(13 + dec_specific.len());
-    dec_config_content.push(0x40);
+    dec_config_content.push(if matches!(track.codec_id, CodecId::Mp3 | CodecId::Mp2) {
+        if track.sample_rate > 24000 {
+            0x6b
+        } else {
+            0x69
+        }
+    } else {
+        0x40
+    });
     dec_config_content.push(0x15);
     dec_config_content.extend_from_slice(&[0u8; 3]);
     let max_bitrate = if track.bit_rate > 0 {

@@ -807,9 +807,9 @@ pub fn parse_stsd(io: &mut BufByteSource, payload_size: u64) -> Result<StsdEntry
         | b"apcn" | b"apcs" | b"apco" | b"ap4h" => {
             parse_visual_sample_entry(io, fourcc, entry_payload)?
         }
-        b"ms\x00\x02" | b"ms\x00\x11" | b"mp4a" | b"ima4" | b"alac" | b"Opus" | b"fLaC"
-        | b"ac-3" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"raw "
-        | b"NONE" | b"ulaw" | b"alaw" | b"ipcm" | b"fpcm" | b"lpcm" => {
+        b"ms\x00\x02" | b"ms\x00\x11" | b"mp4a" | b".mp2" | b".mp3" | b"ima4" | b"alac"
+        | b"Opus" | b"fLaC" | b"ac-3" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32"
+        | b"fl64" | b"raw " | b"NONE" | b"ulaw" | b"alaw" | b"ipcm" | b"fpcm" | b"lpcm" => {
             parse_audio_sample_entry(io, fourcc, entry_payload)?
         }
         b"tx3g" | b"wvtt" | b"stpp" | b"c608" => {

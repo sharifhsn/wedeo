@@ -141,11 +141,12 @@ pub struct SymphoniaDecoderWrapper {
     pending_skip: usize,
     alac_reorder: bool,
     vorbis: bool,
+    mp3: bool,
     sample_rate: u32,
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
-    aac_edit: Option<(i64, EditSegment)>,
+    media_edit: Option<(i64, EditSegment)>,
     ima4_media_range: Option<(i64, i64)>,
     ctx: CodecContext,
     health: StreamHealth,
@@ -300,6 +301,7 @@ impl SymphoniaDecoderWrapper {
             drained: false,
             pending_skip: 0,
             vorbis: track.codec_id == CodecId::Vorbis,
+            mp3: track.codec_id == CodecId::Mp3,
             alac_reorder: track.codec_id == CodecId::Alac && audio.channel_layout.nb_channels >= 7,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
@@ -323,7 +325,7 @@ impl SymphoniaDecoderWrapper {
                 }
                 _ => None,
             },
-            aac_edit: if track.codec_id == CodecId::Aac {
+            media_edit: if matches!(track.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2) {
                 track.single_media_edit()
             } else {
                 None
@@ -524,7 +526,9 @@ impl Decoder for SymphoniaDecoderWrapper {
             }
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
-            if (self.vorbis || matches!(self.inner, Backend::ImaQt(_) | Backend::Mp2(_)))
+            if (self.vorbis
+                || self.mp3
+                || matches!(self.inner, Backend::ImaQt(_) | Backend::Mp2(_)))
                 && trim_start != 0
             {
                 let ticks = rescale_q(
@@ -544,7 +548,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             let trim_end = trim_end.saturating_add(pad_frames);
             // Decode preroll to establish the AAC overlap state. Empty edits
             // shift presentation time without inserting silent PCM into this track.
-            if let (Some((delay, edit)), Some(pts)) = (self.aac_edit, pkt.pts.get()) {
+            if let (Some((delay, edit)), Some(pts)) = (self.media_edit, pkt.pts.get()) {
                 let start = rescale_q(edit.media_time.raw(), edit.time_base, effective_tb);
                 let offset = pts.saturating_sub(start);
                 let samples = Rational::new(1, effective_sr as i32);

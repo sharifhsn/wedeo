@@ -1,0 +1,110 @@
+"""Qualify native Layer III through gapless files, pipes and complete container transfers."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from check_ac3 import run, sample_array
+from check_aac_encode import snr
+from check_alac import source
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wedeo", type=Path, required=True)
+    parser.add_argument("--oracle", type=Path, default=Path("target/ffmpeg-oracle/ffmpeg"))
+    args = parser.parse_args()
+    ff = [args.oracle, "-v", "error", "-xerror", "-y"]
+    wd = [args.wedeo, "ffmpeg", "-y"]
+
+    def read(path):
+        return run(*ff, "-i", path, "-f", "f32le", "pipe:1")
+
+    def hashes(path):
+        data = run(args.oracle.with_name("ffprobe"), "-v", "error", "-select_streams", "a:0",
+                   "-show_entries", "packet=data_hash", "-show_data_hash", "sha256", "-of", "json", path)
+        return [p["data_hash"] for p in json.loads(data)["packets"]]
+
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        wav, encoded, decoded, ref, copied = (root / n for n in ("input.wav", "encoded", "decoded.wav", "ref", "copy"))
+        for rate, mask, n, options, fmt in [
+            (8000, 4, 2713, [], "mp3"), (22050, 3, 7397, ["-b:a", "64k"], "matroska"),
+            (44100, 3, 56037, ["-b:a", "128k"], "mp3"), (48000, 3, 24097, ["-q:a", "3"], "mp4"),
+            (16000, 4, 9535, ["-reservoir", "0"], "mov"), (48000, 4, 1, [], "mp3"),
+            (11025, 4, 3737, ["-strict", "-1"], "mp4"),
+        ]:
+            ch = mask.bit_count()
+            source(wav, 16, mask, n, rate)
+            run(*wd, "-i", "pipe:0", "-c:a", "libmp3lame", *options, "-f", fmt, encoded,
+                data=wav.read_bytes())
+            y = sample_array("f", read(encoded))
+            run(*wd, "-i", encoded, "-c:a", "pcm_f32le", decoded)
+            native = sample_array("f", read(decoded))
+            assert len(y) == len(native) == n * ch, (rate, fmt, n, len(y), len(native))
+            if n > 1:
+                x = sample_array("f", read(wav))
+                for k in range(ch):
+                    assert snr(x[k::ch], y[k::ch]) > 16, (fmt, rate, k)
+                    assert snr(y[k::ch], native[k::ch]) > 88, (fmt, rate, k)
+        # Test a fractional-byte CBR rate across multiple padding cycles.
+        source(wav, 16, 3, 112037, 44100)
+        for exe, path in [(wd, encoded), (ff, ref)]:
+            run(*exe, "-i", wav, "-c:a", "libmp3lame", "-b:a", "128k", "-f", "mp3", path)
+        def clock(path):
+            return json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
+                                  "packet=pts,dts,duration,size:packet_side_data=skip_samples,discard_padding",
+                                  "-of", "json", path))["packets"]
+        assert clock(encoded) == clock(ref)
+        # QuickTime's .mp2 and the shared MP4 MPEG-audio descriptor require
+        # packet header inspection to negotiate the correct layer and speakers.
+        for fmt in ("mov", "mp4"):
+            source(wav, 16, 4, 9553, 22050)
+            run(*ff, "-i", wav, "-c:a", "mp2", "-f", fmt, ref)
+            run(*wd, "-i", ref, "-c:a", "pcm_f32le", decoded)
+            x, y = sample_array("f", read(ref)), sample_array("f", read(decoded))
+            assert len(x) == len(y) == 9553 and snr(x, y) > 90
+        # The source is independently encoded. Its packet and signal hashes
+        # must survive the entire round trip, including the second demuxer.
+        source(wav, 16, 3, 56037, 44100)
+        run(*ff, "-i", wav, "-c:a", "libmp3lame", "-metadata", "title=Window", "-f", "mp3", ref)
+        original = read(ref)
+        original_packets = hashes(ref)
+        for fmt in ("matroska", "mp4", "mov", "mp3"):
+            run(*wd, "-i", ref, "-c", "copy", "-f", fmt, encoded)
+            run(*wd, "-i", encoded, "-c", "copy", "-metadata", "title=Window", "-f", "mp3", copied)
+            assert hashes(encoded) == hashes(copied) == original_packets, fmt
+            assert read(encoded) == read(copied) == original, fmt
+            report = json.loads(run(args.wedeo, "inspect", "--verify", "--json", copied))
+            assert report["health"]["is_clean"]
+            assert {"key": "title", "value": "Window"} in report["metadata"]
+        # stdout cannot rewrite an Info/Xing frame after EOS. FFmpeg reads
+        # the same full coded windows from either unindexed stream.
+        for exe, path in [(wd, encoded), (ff, ref)]:
+            path.write_bytes(run(*exe, "-i", wav, "-c:a", "libmp3lame", "-f", "mp3", "pipe:1"))
+        assert len(read(encoded)) == len(read(ref)) > len(original)
+        encoded_pcm = read(encoded)
+        run(*wd, "-i", encoded, "-c", "copy", "-f", "mp3", copied)
+        assert hashes(encoded) == hashes(copied) and read(copied) == encoded_pcm
+        for version in (0, 3, 4):
+            run(*wd, "-i", wav, "-c:a", "mp3", "-metadata", "title=Étude", "-id3v2_version", str(version),
+                "-write_xing", "0", "-f", "mp3", copied)
+            first = copied.read_bytes()[:4]
+            if version:
+                assert first == b"ID3" + bytes([version])
+            else:
+                assert first[:3] != b"ID3"
+            assert len(read(copied)) == len(encoded_pcm)
+            if version:
+                meta = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error",
+                                      "-show_entries", "format_tags=title", "-of", "json", copied))
+                assert meta["format"]["tags"]["title"] == "Étude"
+        bad = subprocess.run([*wd, "-i", wav, "-c:a", "mp3", "-q:a", "99", "-f", "mp3", copied],
+                             capture_output=True, timeout=30)
+        assert bad.returncode and b"quality" in bad.stderr
+    print("Layer III file/pipe encoding, gapless trims, independently decoded PCM, stream-copy clocks and ID3 passed.")
+
+
+if __name__ == "__main__":
+    main()

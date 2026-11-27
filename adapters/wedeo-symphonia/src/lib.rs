@@ -33,6 +33,7 @@ mod ima;
 pub(crate) mod io_bridge;
 pub mod metadata;
 pub mod mp2;
+pub mod mp3;
 mod ogg;
 mod ogg_end;
 mod ogg_vorbis;
@@ -60,6 +61,9 @@ pub fn register_symphonia(reg: &mut Registry) {
     reg.register_encoder(std::sync::Arc::new(vorbis_encoder::Config::default()));
     reg.register_demuxer(std::sync::Arc::new(ogg_vorbis::Factory));
     reg.register_demuxer(std::sync::Arc::new(mp2::Factory));
+    reg.register_encoder(std::sync::Arc::new(mp3::Config::default()));
+    reg.register_muxer(std::sync::Arc::new(mp3::Format));
+    reg.register_demuxer(std::sync::Arc::new(mp3::Format));
     reg.register_encoder(std::sync::Arc::new(mp2::Factory));
     reg.register_muxer(std::sync::Arc::new(mp2::Factory));
     ac3::register(reg);

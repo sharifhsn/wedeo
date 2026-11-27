@@ -2264,6 +2264,11 @@ fn build_transcode_graph(
                             .iter()
                             .min_by_key(|r| r.abs_diff(ap.sample_rate))
                             .unwrap()
+                    } else if out_codec_id == CodecId::Mp3 {
+                        *wedeo::codecs::symphonia::mp3::RATES
+                            .iter()
+                            .min_by_key(|r| r.abs_diff(ap.sample_rate))
+                            .unwrap()
                     } else if out_codec_id == CodecId::Mp2 {
                         *wedeo::codecs::symphonia::mp2::RATES
                             .iter()
@@ -2284,7 +2289,9 @@ fn build_transcode_graph(
                     .channels
                     .map(ChannelLayout::default_for_count)
                     .unwrap_or_else(|| {
-                        if out_codec_id == CodecId::Mp2 && ap.channel_layout.nb_channels > 2 {
+                        if matches!(out_codec_id, CodecId::Mp2 | CodecId::Mp3)
+                            && ap.channel_layout.nb_channels > 2
+                        {
                             ChannelLayout::stereo()
                         } else if out_codec_id == CodecId::Ac3 && ap.channel_layout.nb_channels > 6
                         {
@@ -2317,6 +2324,7 @@ fn build_transcode_graph(
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                let mp3_config;
                 let opus_config;
                 let vorbis_config;
                 let enc_factory: &dyn wedeo::core::EncoderFactory = if out_codec_id == CodecId::Opus
@@ -2326,6 +2334,14 @@ fn build_transcode_graph(
                     )?;
                     opus_config.configure(&mut out_ap, req.audio_bitrate.unwrap_or(0))?;
                     &opus_config
+                } else if out_codec_id == CodecId::Mp3 {
+                    mp3_config =
+                        wedeo::codecs::symphonia::mp3::Config::from_options(&req.codec_options)?;
+                    wedeo::codecs::symphonia::mp3::configure(
+                        &mut out_ap,
+                        req.audio_bitrate.unwrap_or(0),
+                    )?;
+                    &mp3_config
                 } else if out_codec_id == CodecId::Vorbis {
                     let quality = req
                         .codec_options
@@ -2562,7 +2578,11 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let muxer = muxer_factory.create(sink)?;
+    let muxer = if out_fmt == "mp3" {
+        wedeo::codecs::symphonia::mp3::create_muxer(sink, &req.codec_options)?
+    } else {
+        muxer_factory.create(sink)?
+    };
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
 
@@ -3489,7 +3509,7 @@ fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleF
             _ => SampleFormat::S32,
         };
     }
-    if matches!(codec, CodecId::Ac3 | CodecId::Aac) {
+    if matches!(codec, CodecId::Ac3 | CodecId::Aac | CodecId::Mp3) {
         return SampleFormat::F32;
     }
     if matches!(

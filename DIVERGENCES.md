@@ -655,3 +655,45 @@ decoded PCM, speaker-specific signal error, full stream copy and pipes.
 Elementary seeking primes the synthesis filter before returning a partial
 packet. Free-format MPEG audio and MPEG multichannel extensions remain
 outside the measured encoder contract.
+
+## MPEG Audio Layer III
+
+The native CLI encodes mono or stereo MP3 at the nine MPEG-1, MPEG-2 and
+MPEG-2.5 sampling rates. The same encoder supplies raw MP3, Matroska, classic
+MP4 and QuickTime MOV. Examples:
+
+```sh
+wedeo ffmpeg -i input.wav -c:a libmp3lame -b:a 128k output.mp3
+wedeo ffmpeg -i input.wav -c:a mp3 -q:a 3 output.mka
+wedeo ffmpeg -i input.mp3 -c copy output.mp4
+```
+
+The `libmp3lame` CLI spelling selects Wedeo's Rust encoder. The analysis,
+quantization, Huffman coding and bit-reservoir assembly come from
+`rusty_mp3`. Wedeo bounds reservoir assembly to eight frames and drains
+the analysis and decoder delay at EOF. The reservoir operates on MPEG-1 CBR
+through 256 kb/s. VBR, MPEG-2/2.5 and 320 kb/s use independent access units.
+ABR and exhaustive option and perceptual equivalence remain open.
+
+A seekable MP3 output receives an Info/Xing frame with the actual coded
+length, seek table, delay, padding and checksums. Forward-only output, or
+`-write_xing 0`, carries the complete coded windows. ID3 text metadata
+supports `-id3v2_version 3`, `4` or `0`. An unindexed stream has no exact
+gapless duration. The native reader consumes its last physical access unit
+even when a bitrate-based size estimate rounds down.
+
+MP4's MPEG audio object type can describe both Layer II and Layer III.
+Wedeo reads the first indexed access unit to determine the actual layer,
+sampling rate and speaker count. The Matroska and MOV adapters retain
+encoder delay and tail padding across copies. Some MP4 edit lists place
+whole packets outside the audible interval; FFmpeg can omit those packets
+from its default report. Compare physical payloads with `-ignore_editlist 1`
+and check the normal decoded presentation separately.
+
+On a 48 kHz, one-sample MP3 Matroska encode, FFmpeg n9.1 presents 47 samples
+from either writer. Wedeo applies both trims and returns one. On the tested
+reference-authored low-rate MP3 files, FFmpeg n9.1's own raw output can
+present 529 more samples than its Matroska output. Wedeo carries the full
+encoder and decoder delay in its file tag. The process gate checks signal
+per channel, CBR packet sizes and clocks, container round trips, and tagged
+and unindexed file or pipe output. See `scripts/check_mp3.py`.

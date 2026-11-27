@@ -242,7 +242,8 @@ impl Muxer for MkvMuxer {
             let fixed_samples = match track.codec_id {
                 CodecId::Ac3 => 1536,
                 CodecId::Mp2 => 1152,
-                CodecId::Opus
+                CodecId::Mp3
+                | CodecId::Opus
                 | CodecId::Vorbis
                 | CodecId::Alac
                 | CodecId::Aac
@@ -252,7 +253,7 @@ impl Muxer for MkvMuxer {
                 _ => 0,
             };
             let media_type = track.params.media_type();
-            let edit = (track.codec_id == CodecId::Aac)
+            let edit = matches!(track.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2)
                 .then(|| track.single_media_edit())
                 .flatten();
             let padding = track.params.audio().map_or(0, |a| {
@@ -493,6 +494,7 @@ impl Muxer for MkvMuxer {
                                 | CodecId::Vorbis
                                 | CodecId::Aac
                                 | CodecId::Ac3
+                                | CodecId::Mp3
                                 | CodecId::Mp2
                                 | CodecId::AdpcmMs
                                 | CodecId::AdpcmImaWav
@@ -828,6 +830,7 @@ impl Muxer for MkvMuxer {
                             | CodecId::Vorbis
                             | CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
                             | CodecId::AdpcmImaWav

@@ -242,8 +242,8 @@ impl TrackParseState {
 // ---------------------------------------------------------------------------
 
 struct Mp4TrackState {
-    probe_aac: bool,
-    aac_edit_end: Option<i64>,
+    probe_audio: bool,
+    audio_edit_end: Option<i64>,
     pcm_indexed: bool,
     track_id: TrackId,
     mp4_track_id: u32,
@@ -526,12 +526,15 @@ impl Mp4Demuxer {
                     .duration
                     .min(end.saturating_sub(last.dts).clamp(0, i64::from(u32::MAX)) as u32);
             }
-            let probe_aac = desc.codec_id == CodecId::Aac
-                && desc
-                    .params
-                    .audio()
-                    .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
-            let aac_edit_end = if !is_fragmented && desc.codec_id == CodecId::Aac {
+            let probe_audio = matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
+                || desc.codec_id == CodecId::Aac
+                    && desc
+                        .params
+                        .audio()
+                        .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
+            let audio_edit_end = if !is_fragmented
+                && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2)
+            {
                 desc.single_media_edit()
                     .filter(|(delay, _)| *delay == 0)
                     .map(|(_, edit)| edit.media_time.raw().saturating_add(edit.duration))
@@ -540,8 +543,8 @@ impl Mp4Demuxer {
             };
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
-                probe_aac,
-                aac_edit_end,
+                probe_audio,
+                audio_edit_end,
                 pcm_indexed,
                 track_id,
                 mp4_track_id,
@@ -606,31 +609,30 @@ impl Mp4Demuxer {
             trex_defaults,
             eof: false,
         };
-        demuxer.probe_aac_tracks()?;
+        demuxer.probe_audio_tracks()?;
         Ok(demuxer)
     }
 
-    fn probe_aac_tracks(&mut self) -> Result<()> {
-        if !self.tracks.iter().any(|t| t.probe_aac) {
+    fn probe_audio_tracks(&mut self) -> Result<()> {
+        if !self.tracks.iter().any(|t| t.probe_audio) {
             return Ok(());
         }
         if self.io.is_seekable() && !self.is_fragmented {
             // A delayed soundtrack can first appear far beyond the stream lookahead.
-            // Read just one indexed access unit per ambiguous AAC track.
+            // Read just one indexed access unit per ambiguous audio track.
             let original = self.io.tell();
             for (desc, track) in self.header.tracks.iter_mut().zip(&mut self.tracks) {
-                if track.probe_aac
+                if track.probe_audio
                     && let Some(first) = track.samples.first()
                     && first.size <= 65536
                 {
                     let mut data = vec![0; first.size as usize];
                     if self.io.seek_abs(first.offset).is_ok()
                         && self.io.read_exact_bytes(&mut data).is_ok()
-                        && let StreamParams::Audio(a) = &mut desc.params
                     {
-                        wedeo_syntax::aac::discover_sbr(a, &data);
+                        refine_audio(desc, &data)?;
                     }
-                    track.probe_aac = false;
+                    track.probe_audio = false;
                 }
             }
             self.io
@@ -639,7 +641,7 @@ impl Mp4Demuxer {
         } else {
             let mut replay = VecDeque::new();
             let mut bytes = 0;
-            while self.tracks.iter().any(|t| t.probe_aac)
+            while self.tracks.iter().any(|t| t.probe_audio)
                 && replay.len() < 128
                 && bytes < 8 * 1024 * 1024
             {
@@ -897,8 +899,10 @@ impl Mp4Demuxer {
 
             // A presentation can end inside the penultimate coded access unit.
             // mov.c omits subsequent AAC packets from its edited audio index.
-            let edit_end = self.tracks[track_idx].aac_edit_end;
-            if edit_end.is_some_and(|end| pts_val >= end) {
+            let edit_end = self.tracks[track_idx].audio_edit_end;
+            if self.header.tracks[track_idx].codec_id == CodecId::Aac
+                && edit_end.is_some_and(|end| pts_val >= end)
+            {
                 self.tracks[track_idx].current_sample += 1;
                 continue;
             }
@@ -947,11 +951,9 @@ impl Mp4Demuxer {
             }
 
             let track = &mut self.tracks[track_idx];
-            if track.probe_aac
-                && let StreamParams::Audio(a) = &mut self.header.tracks[track_idx].params
-            {
-                wedeo_syntax::aac::discover_sbr(a, &data);
-                track.probe_aac = false;
+            if track.probe_audio {
+                refine_audio(&mut self.header.tracks[track_idx], &data)?;
+                track.probe_audio = false;
             }
             track.current_sample += 1;
             track.last_dts = Some(sample.dts);
@@ -972,15 +974,18 @@ impl Mp4Demuxer {
                     || edit_end.is_some_and(|end| pts_val.saturating_add(pkt.duration) >= end))
             {
                 let desc = &self.header.tracks[track_idx];
-                if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
-                    && let Some(audio) = desc.params.audio()
+                if matches!(
+                    desc.codec_id,
+                    CodecId::Aac | CodecId::Ac3 | CodecId::Mp3 | CodecId::Mp2
+                ) && let Some(audio) = desc.params.audio()
                     && audio.frame_size > 0
                     && audio.sample_rate > 0
                     && pkt.duration > 0
                 {
                     let mut keep_ticks = pkt.duration;
                     if let Some((delay, edit)) = desc.single_media_edit()
-                        && (desc.codec_id == CodecId::Aac || delay > 0)
+                        && (matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
+                            || delay > 0)
                     {
                         // mov.c bounds the final packet in presentation time.
                         // On a delayed track the packet can start beyond the
@@ -991,7 +996,9 @@ impl Mp4Demuxer {
                             .saturating_sub(edit.media_time.raw())
                             .saturating_add(delay);
                         let total = desc.duration.min(delay.saturating_add(edit.duration));
-                        if pts >= total {
+                        if pts >= total && matches!(desc.codec_id, CodecId::Mp3 | CodecId::Mp2) {
+                            keep_ticks = 0;
+                        } else if pts >= total {
                             keep_ticks = rescale_q(
                                 i64::from(audio.frame_size),
                                 Rational::new(1, audio.sample_rate as i32),
@@ -1211,8 +1218,64 @@ fn map_video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
     }
 }
 
+// ISO BMFF object types 0x69 and 0x6b describe MPEG audio, including
+// both Layer II and III. The access unit carries the actual layer and layout.
+fn refine_audio(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
+    let StreamParams::Audio(a) = &mut desc.params else {
+        return Ok(());
+    };
+    if desc.codec_id == CodecId::Aac {
+        wedeo_syntax::aac::discover_sbr(a, data);
+        return Ok(());
+    }
+    let Some(h) = data.get(..4) else {
+        return Err(Error::invalid_data(
+            "mp4/demuxer",
+            "short MPEG audio header",
+        ));
+    };
+    let version = (h[1] >> 3) & 3;
+    let layer = (h[1] >> 1) & 3;
+    let rate_index = usize::from((h[2] >> 2) & 3);
+    if h[0] != 255
+        || h[1] & 224 != 224
+        || version == 1
+        || !(1..=2).contains(&layer)
+        || rate_index == 3
+    {
+        return Err(Error::invalid_data(
+            "mp4/demuxer",
+            "invalid MPEG audio header",
+        ));
+    }
+    desc.codec_id = if layer == 1 {
+        CodecId::Mp3
+    } else {
+        CodecId::Mp2
+    };
+    a.sample_rate = [44100, 48000, 32000][rate_index]
+        >> match version {
+            0 => 2,
+            2 => 1,
+            _ => 0,
+        };
+    a.frame_size = if layer == 1 && version != 3 {
+        576
+    } else {
+        1152
+    };
+    a.channel_layout = if h[3] >> 6 == 3 {
+        ChannelLayout::mono()
+    } else {
+        ChannelLayout::stereo()
+    };
+    Ok(())
+}
+
 fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
     match &stsd.fourcc {
+        b".mp2" => Some((CodecId::Mp2, SampleFormat::F32)),
+        b".mp3" => Some((CodecId::Mp3, SampleFormat::F32)),
         b"mp4a" => match stsd.esds_object_type {
             Some(0x69 | 0x6B) => Some((CodecId::Mp3, SampleFormat::F32Planar)),
             Some(0xA5) => Some((CodecId::Ac3, SampleFormat::F32Planar)),

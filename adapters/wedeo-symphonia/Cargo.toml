@@ -11,6 +11,7 @@ description = "Segregated Symphonia fallback audio adapter for wedeo"
 workspace = true
 
 [dependencies]
+rusty_mp3 = "=1.2.2"
 rusty_vorbis = "=0.1.5"
 vorbis-enc = "=0.1.1"
 ogg = { version = "=0.9.2", default-features = false }
