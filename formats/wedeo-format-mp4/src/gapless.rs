@@ -5,22 +5,58 @@ use wedeo_core::{
     Timestamp, TrackDescriptor, rescale_q,
 };
 
+pub(crate) fn packet_timed(codec: CodecId) -> bool {
+    matches!(
+        codec,
+        CodecId::Aac
+            | CodecId::Mp2
+            | CodecId::Mp3
+            | CodecId::Ac3
+            | CodecId::Eac3
+            | CodecId::Opus
+            | CodecId::Vorbis
+    )
+}
+pub(crate) fn opus_ticks(data: &[u8]) -> Result<u32> {
+    opus1::packet::nb_samples(data, opus1::SampleRate::Hz48000)
+        .map(|n| n as u32)
+        .map_err(|_| Error::invalid_data("mp4/opus", "invalid Opus packet duration"))
+}
+pub(crate) fn variable_window(codec: CodecId) -> bool {
+    matches!(codec, CodecId::Eac3 | CodecId::Opus | CodecId::Vorbis)
+}
+pub(crate) fn valid_coded(codec: CodecId, coded: u64, frame: u32) -> bool {
+    coded > 0
+        && coded <= i64::MAX as u64
+        && (variable_window(codec) || frame > 0 && coded.is_multiple_of(u64::from(frame)))
+}
+pub(super) fn check_window(desc: &TrackDescriptor, p: &Packet, samples: u32) -> Result<()> {
+    if desc.indexed_gapless().is_some()
+        && variable_window(desc.codec_id)
+        && p.duration != i64::from(samples)
+    {
+        return Err(Error::invalid_data(
+            "mp4/gapless",
+            "fragment duration conflicts with coded audio window",
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn valid_padding(codec: CodecId, frame: u32, padding: u32) -> bool {
     match codec {
-        CodecId::Aac => padding < frame,
         // Layer III can end in a partly used frame plus a padding-only flush frame.
         CodecId::Mp3 => padding < frame.saturating_mul(2),
-        CodecId::Mp2 => padding < frame,
+        CodecId::Aac | CodecId::Mp2 | CodecId::Ac3 => padding < frame,
+        CodecId::Eac3 => padding < 1536,
+        CodecId::Opus => padding < 5760,
+        CodecId::Vorbis => padding <= 4096,
         _ => false,
     }
 }
 
 pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AudioGapless> {
     let a = track.params.audio()?;
-    if !matches!(track.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
-        || track.time_base != Rational::new(1, a.sample_rate as i32)
-        || a.frame_size == 0
-    {
+    if !packet_timed(track.codec_id) || track.time_base != Rational::new(1, a.sample_rate as i32) {
         return None;
     }
     let mut fields = value.split_ascii_whitespace();
@@ -35,7 +71,7 @@ pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AudioGapl
         || !valid_padding(track.codec_id, a.frame_size, gap.padding)
         || gap.presentation == 0
         || i64::try_from(coded).ok()? != track.duration
-        || !coded.is_multiple_of(u64::from(a.frame_size))
+        || !valid_coded(track.codec_id, coded, a.frame_size)
     {
         return None;
     }
@@ -152,10 +188,8 @@ pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Optio
 // A fragment boundary alone does not end the track. Only shorten a decoded
 // window that crosses the explicit edit end. Its trun can be more precise
 // than the original edit's movie timescale.
-pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bool) {
-    if !matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
-        || (report && desc.indexed_gapless().is_none())
-    {
+pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bool, frame: u32) {
+    if !packet_timed(desc.codec_id) || (report && desc.indexed_gapless().is_none()) {
         return;
     }
     let Some((_, edit)) = desc.single_media_edit() else {
@@ -164,17 +198,17 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
     let Some(audio) = desc.params.audio() else {
         return;
     };
-    if audio.sample_rate == 0 || audio.frame_size == 0 {
+    if audio.sample_rate == 0 || frame == 0 {
         return;
     }
     if edit.duration == 0 {
         if !report
             && pkt.time_base == Rational::new(1, audio.sample_rate as i32)
-            && (0..i64::from(audio.frame_size)).contains(&pkt.duration)
+            && (0..i64::from(frame)).contains(&pkt.duration)
         {
             pkt.side_data.push(SideData::SampleTrim {
                 skip_start: 0,
-                skip_end: audio.frame_size - pkt.duration as u32,
+                skip_end: frame - pkt.duration as u32,
             });
         }
         return;
@@ -185,11 +219,11 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
         .saturating_add(edit.duration)
         .saturating_sub(pkt.pts.raw());
     let tb = Rational::new(1, audio.sample_rate as i32);
-    let coded = i64::from(audio.frame_size);
-    if remaining <= 0 && matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+    let coded = i64::from(frame);
+    if remaining <= 0 && desc.codec_id != CodecId::Aac {
         pkt.side_data.push(SideData::SampleTrim {
             skip_start: 0,
-            skip_end: audio.frame_size,
+            skip_end: frame,
         });
     } else if remaining > 0 && rescale_q(remaining, pkt.time_base, tb) < coded {
         let keep = if pkt.duration > 0 {
@@ -204,6 +238,56 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
                 skip_end: end as u32,
             });
         }
+    }
+}
+
+/// mov_fix_index aligns Vorbis in-points to the next complete window.
+/// Earlier windows establish overlap. FFmpeg can store a short last trun
+/// and a finite edit on the same packet; apply its discard only once.
+pub(super) fn trim_vorbis_fragment(
+    desc: &TrackDescriptor,
+    samples: &[SampleEntry],
+    pkt: &mut Packet,
+    window: i64,
+    report: bool,
+) {
+    if report {
+        trim_fragment(desc, pkt, true, window as u32);
+        return;
+    }
+    let Some((_, edit)) = desc.single_media_edit() else {
+        return;
+    };
+    let start = edit.media_time.raw();
+    let pts = pkt.pts.raw();
+    if pts < start || (edit.duration > 0 && pts >= start.saturating_add(edit.duration)) {
+        pkt.flags.insert(PacketFlags::DISCARD);
+        return;
+    }
+    let i = samples.partition_point(|s| s.dts < start);
+    let Some(aligned) = samples.get(i) else {
+        return;
+    };
+    let keep = if edit.duration > 0 {
+        let remaining = aligned
+            .dts
+            .saturating_add(edit.duration)
+            .saturating_sub(pts);
+        if pkt.duration > remaining {
+            window.saturating_sub(pkt.duration.saturating_sub(remaining))
+        } else {
+            pkt.duration
+        }
+    } else {
+        pkt.duration
+            .saturating_add(aligned.dts.saturating_sub(start))
+    }
+    .clamp(0, window);
+    if keep < window {
+        pkt.side_data.push(SideData::SampleTrim {
+            skip_start: 0,
+            skip_end: (window - keep) as u32,
+        });
     }
 }
 
@@ -247,30 +331,32 @@ pub(super) fn check_extent(
     desc: &TrackDescriptor,
     samples: &[SampleEntry],
 ) -> Result<()> {
+    let fixed = !variable_window(desc.codec_id);
     let frame = desc.params.audio().map_or(0, |a| a.frame_size);
-    if frame == 0 || (samples.len() as u64).checked_mul(u64::from(frame)) != gap.coded() {
-        return Err(Error::invalid_data(
-            "mp4/gapless",
-            "fragment sample count differs from gapless declaration",
-        ));
-    }
+    let mut ticks = 0i64;
     for (i, s) in samples.iter().enumerate() {
+        let short_tail = i + 1 == samples.len()
+            && (frame.saturating_sub(gap.padding)..=frame).contains(&s.duration);
         if s.size == 0
             || s.duration == 0
             || s.cts_offset != 0
-            || i64::try_from(i)
-                .ok()
-                .and_then(|i| i.checked_mul(i64::from(frame)))
-                != Some(s.dts)
-            || (s.duration != frame
-                && !(i + 1 == samples.len()
-                    && (frame.saturating_sub(gap.padding)..=frame).contains(&s.duration)))
+            || s.dts != ticks
+            || (fixed && s.duration != frame && !short_tail)
         {
             return Err(Error::invalid_data(
                 "mp4/gapless",
                 "fragment sample clock differs from gapless declaration",
             ));
         }
+        ticks = ticks
+            .checked_add(i64::from(if fixed { frame } else { s.duration }))
+            .ok_or_else(|| Error::invalid_data("mp4/gapless", "coded clock overflow"))?;
+    }
+    if Some(ticks as u64) != gap.coded() {
+        return Err(Error::invalid_data(
+            "mp4/gapless",
+            "fragment sample count differs from gapless declaration",
+        ));
     }
     Ok(())
 }

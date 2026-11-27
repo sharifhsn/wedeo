@@ -1,4 +1,4 @@
-//! Timing of freshly encoded fixed-size AAC and MPEG audio access units.
+//! Presentation timing for coded audio windows in fragmented MP4.
 use super::{FragmentTrackData, TrackState};
 use crate::demuxer::gapless::valid_padding;
 use wedeo_core::{
@@ -16,6 +16,7 @@ impl TrackState {
         pkt: &Packet,
         dts: &mut i64,
         duration: u32,
+        frame: u32,
     ) -> Result<u32> {
         let end = pkt
             .side_data
@@ -26,7 +27,12 @@ impl TrackState {
             })
             .max()
             .unwrap_or(0);
-        let frame = self.audio_frame_samples;
+        let end = u32::try_from(rescale_q(
+            i64::from(end),
+            Rational::new(1, self.sample_rate as i32),
+            Rational::new(1, self.timescale as i32),
+        ))
+        .map_err(|_| invalid("audio discard exceeds track timebase"))?;
         if end > frame {
             return Err(invalid("discard exceeds coded frame"));
         }
@@ -49,27 +55,33 @@ impl TrackState {
     /// AU if its presentation PTS is already beyond the reported extent.
     pub(super) fn finish_delayed_audio(&self, frag: &mut FragmentTrackData) {
         let first = self.first_dts.unwrap_or(0);
-        if !self.packet_trim || first <= 0 || frag.samples.is_empty() {
+        if !self.packet_trim || first <= 0 || self.codec_id == CodecId::Eac3 {
             return;
         }
         let coded = self.duration_ts;
-        let frame = u64::from(self.audio_frame_samples);
         let Some(end) = coded
             .checked_sub(self.trailing_media_ticks as u64)
             .filter(|&n| n > 0)
         else {
             return;
         };
-        let last = (end - 1) / frame;
-        let from_back = coded / frame - last;
-        if let Some(i) = frag.samples.len().checked_sub(from_back as usize) {
-            let pts = (first as u64).saturating_add(last * frame);
-            let extent = coded.min((first as u64).saturating_add(end));
-            frag.samples[i].duration = if pts >= extent {
-                self.audio_frame_samples
-            } else {
-                frame.min(extent - pts) as u32
+        let extent = coded.min((first as u64).saturating_add(end));
+        let mut cursor = coded;
+        for sample in frag.samples.iter_mut().rev() {
+            let frame = u64::from(sample.coded_duration);
+            let Some(start) = cursor.checked_sub(frame) else {
+                return;
             };
+            if start < end {
+                let pts = (first as u64).saturating_add(start);
+                sample.duration = if pts >= extent {
+                    sample.coded_duration
+                } else {
+                    frame.min(extent - pts) as u32
+                };
+                break;
+            }
+            cursor = start;
         }
     }
 
@@ -84,7 +96,21 @@ impl TrackState {
         eof: bool,
     ) -> Result<()> {
         let predicted = match self.audio_extent {
-            Some(wedeo_core::AudioExtent::Encoded(g)) => Some(g),
+            Some(wedeo_core::AudioExtent::Encoded(g)) => {
+                // Opus accepts five PCM rates; dOps and the MP4 media clock
+                // always use 48 kHz. All permitted ratios are integral.
+                let scale = self
+                    .timescale
+                    .checked_div(self.sample_rate)
+                    .filter(|&s| s != 0 && self.timescale.is_multiple_of(self.sample_rate));
+                scale.and_then(|s| {
+                    Some(AudioGapless {
+                        priming: g.priming.checked_mul(s)?,
+                        padding: g.padding.checked_mul(s)?,
+                        presentation: g.presentation.checked_mul(u64::from(s))?,
+                    })
+                })
+            }
             _ => None,
         };
         if eof && frag.samples.is_empty() {
@@ -108,7 +134,7 @@ impl TrackState {
         let uniform = frag
             .samples
             .iter()
-            .all(|s| s.cts_offset == 0 && s.duration <= frame);
+            .all(|s| s.cts_offset == 0 && s.duration <= s.coded_duration);
         let standard = single_audio && uniform && skip == media && skip < 16384;
         let kept = frag
             .samples
@@ -143,7 +169,7 @@ impl TrackState {
                         && g.presentation > 0
                         && valid_padding(self.codec_id, frame, g.padding)
                         && g.coded().is_some_and(|n| {
-                            n <= i64::MAX as u64 && n.is_multiple_of(u64::from(frame))
+                            crate::demuxer::gapless::valid_coded(self.codec_id, n, frame)
                         })
                 })
         } else {
@@ -180,7 +206,7 @@ impl TrackState {
         if let Some(g) = gap {
             self.indexed_gapless = Some(g);
             for s in &mut frag.samples {
-                s.duration = frame;
+                s.duration = s.coded_duration;
             }
         }
         Ok(())

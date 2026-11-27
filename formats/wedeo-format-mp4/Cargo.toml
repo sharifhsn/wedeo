@@ -11,6 +11,7 @@ description = "Native ISOBMFF/MP4/MOV demuxer and faststart/auto-fMP4 muxer for 
 workspace = true
 
 [dependencies]
+opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, features = ["adpcm", "alac","ac3", "flac"] }
 

@@ -171,6 +171,10 @@ impl Ac3Encoder {
     }
 }
 impl Encoder for Ac3Encoder {
+    fn gapless_for_input(&self, samples: u64) -> Option<AudioGapless> {
+        AudioGapless::for_encode(samples, self.samples as u32, 256, 256)
+    }
+
     fn extradata(&self) -> &[u8] {
         &self.config
     }

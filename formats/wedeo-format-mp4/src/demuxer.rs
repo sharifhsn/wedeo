@@ -712,7 +712,7 @@ impl Mp4Demuxer {
                 gapless::apply_declared(&mut desc, value);
             }
             if is_fragmented
-                && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
+                && gapless::packet_timed(desc.codec_id)
                 && desc
                     .single_media_edit()
                     .is_some_and(|(_, edit)| edit.duration == 0)
@@ -1330,7 +1330,22 @@ impl Mp4Demuxer {
                 }
             }
             if self.is_fragmented {
-                gapless::trim_fragment(&self.header.tracks[track_idx], &mut pkt, self.probe_order);
+                let desc = &self.header.tracks[track_idx];
+                let frame = match desc.codec_id {
+                    CodecId::Opus if desc.single_media_edit().is_some() => {
+                        gapless::opus_ticks(pkt.data.data())?
+                    }
+                    // EC3 groups are trimmed as they are split into syncframes.
+                    CodecId::Eac3 | CodecId::Vorbis => 0,
+                    _ => desc.params.audio().map_or(0, |a| a.frame_size),
+                };
+                if desc.codec_id == CodecId::Opus {
+                    gapless::check_window(desc, &pkt, frame)?;
+                }
+                if desc.codec_id == CodecId::Eac3 && desc.indexed_gapless().is_some() {
+                    gapless::check_window(desc, &pkt, crate::ec3::samples(pkt.data.data())?)?;
+                }
+                gapless::trim_fragment(desc, &mut pkt, self.probe_order, frame);
             }
             if !self.is_fragmented && last_presented {
                 let desc = &self.header.tracks[track_idx];
@@ -1466,6 +1481,16 @@ impl Mp4Demuxer {
                 let desc = &self.header.tracks[track_idx];
                 let audio = desc.params.audio().unwrap();
                 let sample_tb = Rational::new(1, audio.sample_rate as i32);
+                if self.is_fragmented {
+                    gapless::check_window(desc, &pkt, duration as u32)?;
+                    gapless::trim_vorbis_fragment(
+                        desc,
+                        &track.samples,
+                        &mut pkt,
+                        duration,
+                        self.probe_order,
+                    );
+                }
                 if pkt.duration <= 0 {
                     pkt.duration = rescale_q(duration, sample_tb, pkt.time_base);
                 }

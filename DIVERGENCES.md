@@ -905,11 +905,13 @@ Output programs can use explicit stream PIDs, titles, languages and PCR interval
 
 FFmpeg 9.1 reads the MPEG audio remainder but only initializes the leading skip automatically for AAC in an empty-moov file. `ffmpeg -ss 0 -i fragment.mp4 -f s16le output.pcm` also applies the declared MPEG audio skip on tested regular-grid copies. For consumers that require ordinary FFmpeg playback, `wedeo ffmpeg -i source.mp4 -c copy -movflags +faststart -f mp4 pipe:1` writes a classic front-loaded index. That layout buffers the media before emitting the full movie. Multiple independent tracks and irregular audible final-frame clocks are ineligible for the shared iTunes declaration. [Runtime regression](scripts/check_mpeg_audio_fragments.py)
 
-### Fresh AAC, MP2 and MP3 encodes
+### Fresh fragmented audio encodes
 
 A fresh fragmented encode carries the encoder’s priming and actual terminal discard. The writer emits `ftyp` immediately, then writes the initialization segment when the first media fragment is ready. File and stdin sources use the same bounded fragment buffer. A complete encode that fits in this buffer can declare its exact presentation at EOS. For unchanged-rate, unfiltered PCM with a known byte extent, the encoder can also declare the full extent before emitting a longer stream. Wedeo checks the emitted coded count and terminal padding against that declaration.
 
 For a longer raw pipe with unknown length, an open media edit and the final sample durations preserve exact native PCM. Copying that stream to `+faststart` closes its edit using the completed index. Use faststart for ordinary FFmpeg playback when the source length is unknown. FFmpeg 9.1 reads the known-length AAC declaration directly and applies declared Layer II/III priming on a zero seek. The native reader honors the edits directly. [Runtime checks](scripts/check_mpeg_audio_fragments.py)
+
+AC-3, E-AC-3, Opus and Vorbis also preserve native decoded presentation. E-AC-3 uses the block count of each conversion group, including a short final group. Opus packet durations come from their TOC at the MP4 clock of 48 kHz. Vorbis uses the overlap of adjacent transform windows. A tagged fragment validates each variable packet window against its trun duration as well as checking the complete track at EOS. Vorbis can determine the final padding after observing the encoded windows; a long live Vorbis output uses an open edit. A faststart copy closes that edit for independent playback. Default FFmpeg empty-moov playback can still expose Dolby priming. [Runtime checks](scripts/check_mpeg_audio_fragments.py)
 
 ## Edited AAC and fragmented MP4
 

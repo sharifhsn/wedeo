@@ -92,7 +92,51 @@ def main():
             delivery.write_bytes(run(*wd, "-i", frag, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", "-"))
             assert b"moof" not in top_level(delivery.read_bytes()) and hashes(delivery) == hashes(classic)
             assert pcm(wd, delivery) == reference and pcm(ff, delivery) == pcm(ff, classic)
-    print("Fresh AAC and MPEG audio, file and pipe EOS, packet copies, repeat copies and incomplete fragment checks passed.")
+        for codec, rate, count, options in (
+            ("ac3", 48000, 96037, []),
+            ("eac3", 48000, 48133, ["-b:a", "2400k"]),
+            ("opus", 16000, 16137, ["-frame_duration", "5"]),
+            ("vorbis", 44100, 44137, []),
+        ):
+            source(wav, 16, 3, count, rate)
+            enc = ["-c:a", codec, *options, "-strict", "-1", "-f", "mp4"]
+            run(*wd, "-i", wav, *enc, classic)
+            masters = [pcm(tool, classic) for tool in (wd, ff)]
+            packets = hashes(classic)
+            for inputs, data in ((["-i", wav], None),
+                                 (["-f", "s16le", "-ar", str(rate), "-ac", "2", "-i", "pipe:0"], pcm(ff, wav))):
+                wire = run(*wd, *inputs, *enc, "pipe:1", data=data)
+                frag.write_bytes(wire)
+                assert b"moof" in top_level(wire) and b"iTunSMPB" in wire
+                assert hashes(frag) == packets and pcm(wd, frag) == masters[0]
+                if codec in ("opus", "vorbis"):
+                    assert pcm(ff, frag) == masters[1]
+                proof = json.loads(run(args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", frag))
+                assert proof["decoded_tracks"][0]["audio_sample_frames"] == len(masters[0]) // 4
+                delivery = folder/"delivery.mp4"
+                run(*wd, "-i", frag, "-c", "copy", "-movflags", "+faststart", delivery)
+                assert hashes(delivery) == packets and [pcm(tool, delivery) for tool in (wd, ff)] == masters
+            if codec in ("eac3", "opus", "vorbis"):
+                # Preserve the aggregate duration while changing two individual
+                # trun samples. A container-only extent check would pass.
+                changed = bytearray(wire)
+                at = changed.index(b"trun")
+                assert int.from_bytes(changed[at+4:at+8], "big") == 0x701
+                assert int.from_bytes(changed[at+8:at+12], "big") >= 2
+                for word, delta in ((at+16, 1), (at+28, -1)):
+                    changed[word:word+4] = (int.from_bytes(changed[word:word+4], "big") + delta).to_bytes(4, "big")
+                bad = subprocess.run([args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", "pipe:0"],
+                                     input=changed, capture_output=True, timeout=30)
+                assert bad.returncode and b"coded audio window" in bad.stderr, (codec, bad.stderr)
+        # Reference movenc shortens the last Vorbis table duration as well
+        # as its edit. Applying that tail twice drops 127 of these samples.
+        source(wav, 16, 3, 577, 48000)
+        run(*ff, "-i", wav, "-c:a", "libvorbis", "-q:a", "4", "-strict", "-1", classic)
+        wire = run(*wd, "-i", classic, "-c", "copy", "-f", "mp4", "-")
+        frag.write_bytes(wire)
+        assert hashes(classic) == hashes(frag) and pcm(wd, classic) == pcm(wd, frag)
+        assert len(pcm(wd, frag)) == 577 * 4
+    print("Fresh MPEG, Dolby, Opus and Vorbis audio, packet copies, sample timing and fragment integrity checks passed.")
 
 
 

@@ -76,6 +76,7 @@ pub struct TrackState {
 /// One sample inside a `moof` fragment.
 #[derive(Debug, Clone, Copy)]
 pub struct FragmentSample {
+    coded_duration: u32,
     pub duration: u32,
     pub size: u32,
     pub cts_offset: i32,
@@ -536,10 +537,12 @@ impl Mp4Muxer {
                 packet_trim: self.fragmented
                     && !self.quicktime
                     && desc.indexed_gapless().is_none()
-                    && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
+                    && super::demuxer::gapless::packet_timed(desc.codec_id)
                     && desc.params.audio().is_some_and(|a| {
-                        a.sample_rate == timescale
-                            && a.frame_size > 0
+                        (a.sample_rate == timescale || desc.codec_id == CodecId::Opus)
+                            && (a.frame_size > 0
+                                || desc.codec_id == CodecId::Opus
+                                || desc.codec_id == CodecId::Vorbis)
                             && ((a.initial_padding > 0 && desc.edit_list.is_empty())
                                 || matches!(
                                     desc.audio_extent,
@@ -666,7 +669,7 @@ impl Mp4Muxer {
             || !super::demuxer::gapless::valid_padding(desc.codec_id, frame, gap.padding)
             || !gap
                 .coded()
-                .is_some_and(|n| n <= i64::MAX as u64 && n.is_multiple_of(u64::from(frame)))
+                .is_some_and(|n| super::demuxer::gapless::valid_coded(desc.codec_id, n, frame))
             || !desc
                 .params
                 .audio()
@@ -807,14 +810,11 @@ impl Mp4Muxer {
             // The final group can be shorter than 1536 samples. Converting its
             // coded length through Matroska milliseconds a second time loses
             // real samples even when the edit list uses an exact sample tick.
-            let mut bytes = pkt.data.data();
-            let mut count = 0;
-            while !bytes.is_empty() {
-                let h = wedeo_syntax::ac3::EnhancedHeader::parse(bytes)?;
-                count += h.blocks as i64 * 256;
-                bytes = &bytes[h.unit_bytes(bytes)?..];
-            }
-            rescale_q(count, Rational::new(1, track.sample_rate as i32), track_tb) as u32
+            rescale_q(
+                i64::from(crate::ec3::samples(pkt.data.data())?),
+                Rational::new(1, track.sample_rate as i32),
+                track_tb,
+            ) as u32
         } else if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
         } else if let Some(frames) = pcm_frames {
@@ -916,8 +916,12 @@ impl Mp4Muxer {
                 | CodecId::Mp2
                 | CodecId::Eac3
         ) && !self.fragmented
-            && (track.codec_id != CodecId::Vorbis || track.edit_list.is_empty())
-        {
+            && (track.codec_id != CodecId::Vorbis
+                || track.edit_list.is_empty()
+                || matches!(
+                    track.audio_extent,
+                    Some(wedeo_core::AudioExtent::OpenEdit | wedeo_core::AudioExtent::Indexed(_))
+                )) {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
             let end_trim = pkt
                 .side_data
@@ -964,7 +968,7 @@ impl Mp4Muxer {
                 } else if track.codec_id == CodecId::Eac3 {
                     i64::from(duration)
                 } else if track.codec_id == CodecId::Opus {
-                    i64::from(duration) + track.trailing_media_ticks
+                    i64::from(super::demuxer::gapless::opus_ticks(pkt.data.data())?)
                 } else if track.codec_id == CodecId::Ac3 {
                     rescale_q(1536, sample_tb, track_tb)
                 } else {
@@ -990,8 +994,18 @@ impl Mp4Muxer {
         {
             dts = expected;
         }
+        let coded_frame = if track.packet_trim || track.indexed_gapless.is_some() {
+            match track.codec_id {
+                CodecId::Eac3 => duration,
+                CodecId::Opus => super::demuxer::gapless::opus_ticks(pkt.data.data())?,
+                CodecId::Vorbis => vorbis_frames.unwrap_or(0) as u32,
+                _ => track.audio_frame_samples,
+            }
+        } else {
+            track.audio_frame_samples
+        };
         let duration = if track.packet_trim {
-            track.packet_duration(pkt, &mut dts, duration)?
+            track.packet_duration(pkt, &mut dts, duration, coded_frame)?
         } else {
             duration
         };
@@ -1046,6 +1060,9 @@ impl Mp4Muxer {
         }
         if let Some(frames) = pcm_frames {
             track.audio_frame_samples = frames;
+        }
+        if track.packet_trim || track.indexed_gapless.is_some() {
+            track.audio_frame_samples = coded_frame;
         }
         let payload = pkt.data.data();
         let canonical;
@@ -1125,6 +1142,7 @@ impl Mp4Muxer {
                 ft.base_decode_time = dts;
             }
             ft.samples.push(FragmentSample {
+                coded_duration: coded_frame,
                 duration,
                 size: data.len() as u32,
                 cts_offset,

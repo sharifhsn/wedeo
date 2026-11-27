@@ -80,6 +80,22 @@ impl Group {
     }
 }
 
+pub(crate) fn samples(mut data: &[u8]) -> Result<u32> {
+    let mut count = 0;
+    while !data.is_empty() {
+        let h = EnhancedHeader::parse(data)?;
+        count += h.blocks as u32 * 256;
+        if count > 1536 {
+            return Err(Error::invalid_data(
+                "mp4/ec3",
+                "conversion group exceeds six blocks",
+            ));
+        }
+        data = &data[h.unit_bytes(data)?..];
+    }
+    Ok(count)
+}
+
 pub(crate) fn split(
     desc: &TrackDescriptor,
     p: Packet,
@@ -113,12 +129,14 @@ pub(crate) fn split(
         unit.duration = rescale_q(h.blocks as i64 * 256, tb, p.time_base);
         // An interior stts interval can be a rounded Matroska or 90 kHz tick.
         // Only the last sample duration or a real presentation edit can trim PCM.
-        let mut keep = if final_sample && p.duration > 0 {
+        let mut keep = if (final_sample && p.duration > 0)
+            || matches!(desc.audio_extent, Some(wedeo_core::AudioExtent::OpenEdit))
+        {
             (p.duration - offset).clamp(0, unit.duration)
         } else {
             unit.duration
         };
-        if let Some((_, edit)) = desc.single_media_edit() {
+        if let Some((_, edit)) = desc.single_media_edit().filter(|(_, e)| e.duration > 0) {
             let edit_end = rescale_q(
                 edit.media_time.raw().saturating_add(edit.duration),
                 edit.time_base,

@@ -913,6 +913,7 @@ dependencies = [
 name = "wedeo-format-mp4"
 version = "0.3.1"
 dependencies = [
+ "opus1",
  "tempfile",
  "wedeo-core",
  "wedeo-syntax",

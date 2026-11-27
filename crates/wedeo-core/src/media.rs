@@ -777,6 +777,8 @@ pub type AacGapless = AudioGapless;
 pub enum AudioExtent {
     Pcm(u64),
     Encoded(AudioGapless),
+    /// A stored, single-soundtrack gapless declaration.
+    Indexed(AudioGapless),
     /// A fragmented track has an open edit whose duration is finalized at EOS.
     OpenEdit,
 }
@@ -835,13 +837,19 @@ impl TrackDescriptor {
         match self.codec_id {
             CodecId::Aac => self.indexed_aac_gapless,
             CodecId::Mp2 | CodecId::Mp3 => self.indexed_mpeg_audio_gapless,
-            _ => None,
+            _ => match self.audio_extent {
+                Some(AudioExtent::Indexed(g)) => Some(g),
+                _ => None,
+            },
         }
     }
     pub fn set_indexed_gapless(&mut self, value: Option<AudioGapless>) {
         match self.codec_id {
             CodecId::Aac => self.indexed_aac_gapless = value,
             CodecId::Mp2 | CodecId::Mp3 => self.indexed_mpeg_audio_gapless = value,
+            _ if value.is_some() || matches!(self.audio_extent, Some(AudioExtent::Indexed(_))) => {
+                self.audio_extent = value.map(AudioExtent::Indexed)
+            }
             _ => {}
         }
     }
