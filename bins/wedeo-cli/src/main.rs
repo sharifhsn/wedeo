@@ -77,6 +77,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         }
         "studio" => cmd_studio(rest),
         "inspect" => cmd_inspect(&reg, rest),
+        "frame-rgba8" => frame_rgb24::rgba8(&reg, rest),
         "frame-rgb24" => frame_rgb24::run(&reg, rest),
         "explain" => cmd_explain(&reg, rest),
         "transcode" => cmd_transcode(&reg, rest),
@@ -114,6 +115,7 @@ Usage:
 Commands:
   studio        Open the browser studio (use --url to print the link)
   inspect       Inspect container AST, tracks, colorimetry, packets/GOP/NALs, and StreamHealth
+  frame-rgba8   Export one static PNG as straight, tightly packed RGBA8
   frame-rgb24   Write packed RGB pixels from a PNG, JPEG, or first decoded video picture
   explain       Compile pipeline via wedeo-graph without running (nodes, bridges, GPU notes)
   transcode     Transcode or remux media preserving tracks, metadata, chapters, and rotation
@@ -248,6 +250,12 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
         println!("{}", report.to_json());
     } else {
         print!("{}", report.format_human());
+    }
+    if verify && !report.verified {
+        return Err(Error::invalid_data(
+            "inspect",
+            format!("verification failed ({})", report.verification_status),
+        ));
     }
     Ok(())
 }

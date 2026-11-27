@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "mpegts", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -31,7 +31,10 @@ symphonia = ["dep:wedeo-symphonia"]
 rav1e = ["dep:wedeo-rav1e"]
 rav1d = ["dep:wedeo-rav1d"]
 
+png = ["dep:png"]
+
 [dependencies]
+png = { version = "=0.18.1", optional = true }
 wedeo-core.workspace = true
 wedeo-audio-ops = { workspace = true, optional = true }
 wedeo-video-ops = { workspace = true, optional = true }

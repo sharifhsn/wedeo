@@ -82,14 +82,61 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
     }
     let image = first_picture(reg, path)?;
     let (width, height) = image.dimensions();
+    write_pixels(image.as_raw(), width, height, 3, "rgb24")
+}
+
+pub(crate) fn rgba8(reg: &Registry, args: &[String]) -> Result<()> {
+    const USAGE: &str = "Usage: wedeo frame-rgba8 <png-file|pipe:0>\nWrites stored top-down RGBA8 pixels to stdout and JSON dimensions to stderr.";
+    let [path] = args else {
+        return Err(Error::invalid_argument("frame-rgba8", USAGE));
+    };
+    if matches!(path.as_str(), "-h" | "--help") {
+        println!("{USAGE}");
+        return Ok(());
+    }
+    let mut reader = if let Some(src) = crate::input_clock::stdin_source(path) {
+        VideoReader::from_source(reg, src, ErrorPolicy::Strict)?
+    } else {
+        VideoReader::open_with_policy(reg, path, ErrorPolicy::Strict)?
+    };
+    if reader.header().format_name != "png" {
+        return Err(Error::unsupported("frame-rgba8", "expected a static PNG"));
+    }
+    let frame = reader
+        .next_frame()?
+        .ok_or_else(|| Error::invalid_data("frame-rgba8", "PNG produced no picture"))?;
+    let plane = frame
+        .planes()
+        .and_then(|p| p.first())
+        .ok_or_else(|| Error::internal("frame-rgba8", "missing RGBA plane"))?;
+    if frame.layout != PixelLayout::RGBA8
+        || plane.origin_offset != 0
+        || plane.stride != frame.width as isize * 4
+        || plane.buffer.len() != frame.width as usize * frame.height as usize * 4
+    {
+        return Err(Error::internal(
+            "frame-rgba8",
+            "unexpected PNG pixel layout",
+        ));
+    }
+    if reader.next_frame()?.is_some() {
+        return Err(Error::invalid_data(
+            "frame-rgba8",
+            "expected one PNG picture",
+        ));
+    }
+    write_pixels(plane.buffer.data(), frame.width, frame.height, 4, "rgba8")
+}
+
+fn write_pixels(bytes: &[u8], width: u32, height: u32, channels: u32, format: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout
-        .write_all(image.as_raw())
+        .write_all(bytes)
         .and_then(|()| stdout.flush())
-        .map_err(|e| Error::io(NAME, &e))?;
+        .map_err(|e| Error::io("frame export", &e))?;
     eprintln!(
-        "{{\"width\":{width},\"height\":{height},\"stride\":{},\"pixel_format\":\"rgb24\"}}",
-        width * 3
+        "{{\"width\":{width},\"height\":{height},\"stride\":{},\"pixel_format\":\"{format}\"}}",
+        width * channels
     );
     Ok(())
 }

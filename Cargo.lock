@@ -2740,6 +2740,7 @@ dependencies = [
 name = "wedeo"
 version = "0.3.1"
 dependencies = [
+ "png",
  "wedeo-audio-ops",
  "wedeo-codec-h264",
  "wedeo-codec-pcm",

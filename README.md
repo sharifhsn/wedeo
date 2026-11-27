@@ -143,6 +143,17 @@ wedeo frame-rgb24 texture.png > texture.rgb 2> texture.json
 
 On success, stdout contains exactly `width × height × 3` bytes. Start at the top left and read unsigned 8-bit red, green, blue triples across each row. The JSON object on stderr gives `width`, `height`, `stride` in bytes, and `pixel_format` (`rgb24`). Stills honor EXIF orientation and discard alpha without compositing. The output limit is 33,554,432 pixels. Check the exit status before consuming either stream.
 
+For a static PNG texture with transparency, use the RGBA8 reader:
+
+```sh
+wedeo frame-rgba8 texture.png > texture.rgba 2> texture.json
+wedeo inspect --verify --json texture.png
+```
+
+Each row contains `width × 4` bytes, in stored top-to-bottom order, with straight red, green, blue and alpha samples. RGB values under fully transparent pixels are preserved. The export also accepts `pipe:0`. It expands grayscale, palette and transparency values to RGBA8 and rejects animated or 16-bit PNGs. It applies no orientation or color-profile transform. The encoded-input limit is 256 MiB and the decoded limit is 33,554,432 pixels.
+
+For a valid PNG, inspection reports `format_name: "png"`, `verified: true` and one decoded unit. Audio/video verification requires a clean drain and output from every declared audio/video track. Unsupported or empty tracks cannot produce a successful verification. With `--verify`, check the process exit code before accepting output. `--decoded-proof` alone returns a diagnostic report even when a track has no decoder or no output.
+
 ### What happens to the second audio track?
 
 In a two-second test clip with one H.264 video track and two distinct AAC audio tracks, FFmpeg 7.1.5 selected one video and one audio track for `-c copy`. Wedeo 0.3.1 copied all three to Matroska. FFmpeg also copied all three with `-map 0 -c copy`. We compared the SHA-256 of every encoded packet in stream order: 48 video packets and 95 packets per audio track. This example checks track selection and payloads; timestamps and container metadata have separate semantics.

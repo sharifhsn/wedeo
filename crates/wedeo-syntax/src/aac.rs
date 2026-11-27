@@ -506,7 +506,8 @@ impl ElementaryFramer for AacAdtsFramer {
             // A complete single ADTS frame is more specific than the generic
             // MPEG sync fallback, including when the probe ends in the next header.
             1 if start == 0 && (pos == head.len() || head.get(pos..) == Some(&[0xff])) => 65,
-            1 => 25,
+            1 if start == 0 => 25,
+            1 => 0,
             2 => 60,
             _ => 90,
         }

@@ -830,6 +830,7 @@ pub struct InspectReport {
     pub format_name: String,
     pub level: InspectLevel,
     pub verified: bool,
+    pub verification_status: &'static str,
     pub decoded_units: u64,
     pub verified_flac_frame_crcs: u64,
     pub decoded_tracks: Option<BTreeMap<u32, TrackProof>>,
@@ -1119,6 +1120,7 @@ impl InspectReport {
             ("format_name", self.format_name.clone().into()),
             ("level", self.level.as_str().into()),
             ("verified", self.verified.into()),
+            ("verification_status", self.verification_status.into()),
             ("decoded_units", self.decoded_units.into()),
             (
                 "verified_flac_frame_crcs",
@@ -1222,6 +1224,17 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
                 new.flac_crcs = old.flac_crcs;
                 *old = new;
             }
+            if matches!(report.verification_status, "verified" | "no_output") {
+                report.verified =
+                    report.health.is_clean && !physical.values().any(|p| p.status == "no_output");
+                report.verification_status = if !report.health.is_clean {
+                    "unclean"
+                } else if report.verified {
+                    "verified"
+                } else {
+                    "no_output"
+                };
+            }
         }
     }
     Ok(report)
@@ -1292,20 +1305,23 @@ pub(crate) fn inspect_open(
     let mut decoded_units = 0u64;
     let mut verified_flac_frame_crcs = 0u64;
     let mut agg_health = StreamHealth::new();
+    let mut unsupported = false;
+    let mut no_output = false;
 
     if need_packet_loop {
-        let mut decoders: BTreeMap<u32, Box<dyn Decoder>> = BTreeMap::new();
+        let mut decoders: BTreeMap<u32, (Box<dyn Decoder>, u64)> = BTreeMap::new();
         if verify {
             let pool = BufferPool::new();
             for t in &hdr.tracks {
-                let mut proof = proofs.as_mut().and_then(|m| m.get_mut(&t.id.0));
-                if let Some(p) = proof.as_deref_mut()
-                    && !matches!(t.params.media_type(), MediaType::Audio | MediaType::Video)
-                {
-                    p.status = "unsupported_media_type";
+                let proof = proofs.as_mut().and_then(|m| m.get_mut(&t.id.0));
+                if !matches!(t.params.media_type(), MediaType::Audio | MediaType::Video) {
+                    if let Some(p) = proof {
+                        p.status = "unsupported_media_type";
+                    }
                     continue;
                 }
                 let Some(factory) = reg.find_decoder(t.codec_id) else {
+                    unsupported = true;
                     if t.codec_id == CodecId::Flac && proof.is_none() {
                         return Err(Error::unsupported(
                             "inspect",
@@ -1323,10 +1339,11 @@ pub(crate) fn inspect_open(
                         if let Some(p) = proof {
                             p.status = "no_output";
                         }
-                        decoders.insert(t.id.0, dec);
+                        decoders.insert(t.id.0, (dec, 0));
                     }
                     Err(e) if t.codec_id == CodecId::Flac => return Err(e),
                     Err(_) => {
+                        unsupported = true;
                         if let Some(p) = proof {
                             p.status = "decoder_open_failed";
                         }
@@ -1439,9 +1456,9 @@ pub(crate) fn inspect_open(
                     }
 
                     // Decode if --verify
-                    if verify && let Some(dec) = decoders.get_mut(&pkt.track_id.0) {
+                    if verify && let Some((dec, units)) = decoders.get_mut(&pkt.track_id.0) {
                         let p = proofs.as_mut().and_then(|m| m.get_mut(&pkt.track_id.0));
-                        decoded_units += submit_inspect(dec.as_mut(), Some(&pkt), p)?;
+                        *units += submit_inspect(dec.as_mut(), Some(&pkt), p)?;
                     }
 
                     pkt_idx += 1;
@@ -1464,9 +1481,12 @@ pub(crate) fn inspect_open(
         }
 
         if verify {
-            for (id, dec) in &mut decoders {
+            unsupported |= decoders.is_empty();
+            for (id, (dec, units)) in &mut decoders {
                 let mut proof = proofs.as_mut().and_then(|m| m.get_mut(id));
-                decoded_units += submit_inspect(dec.as_mut(), None, proof.as_deref_mut())?;
+                *units += submit_inspect(dec.as_mut(), None, proof.as_deref_mut())?;
+                decoded_units += *units;
+                no_output |= *units == 0;
                 if hdr
                     .track(TrackId(*id))
                     .is_some_and(|track| track.codec_id == CodecId::Flac)
@@ -1484,11 +1504,23 @@ pub(crate) fn inspect_open(
 
     agg_health.merge(demuxer.health());
 
+    let verification_status = if !verify {
+        "not_requested"
+    } else if unsupported {
+        "unsupported"
+    } else if no_output {
+        "no_output"
+    } else if !agg_health.is_clean() {
+        "unclean"
+    } else {
+        "verified"
+    };
     Ok(InspectReport {
         input: req.input.clone(),
         format_name: hdr.format_name.to_string(),
         level: req.level,
-        verified: verify,
+        verified: verification_status == "verified",
+        verification_status,
         decoded_tracks: proofs,
         decoded_units,
         verified_flac_frame_crcs,
@@ -1530,14 +1562,14 @@ fn submit_inspect(
                     }
                     count += 1;
                 }
-                RecvStatus::NeedMore if accepted && pkt.is_none() && proof.is_some() => {
+                RecvStatus::NeedMore if accepted && pkt.is_none() => {
                     return Err(Error::invalid_data(
                         "decoded proof",
                         "decoder requested input after EOS",
                     ));
                 }
                 RecvStatus::NeedMore => break,
-                RecvStatus::Eof if proof.is_some() && (!accepted || pkt.is_some()) => {
+                RecvStatus::Eof if !accepted || pkt.is_some() => {
                     return Err(Error::invalid_data(
                         "decoded proof",
                         "decoder ended before EOS",

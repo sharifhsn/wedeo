@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+#[cfg(feature = "png")]
+mod png;
 mod reader;
 pub use reader::{open_demuxer, open_demuxer_with_purpose, open_packet_demuxer};
 pub mod video;
@@ -220,6 +222,9 @@ mod raw_demuxers {
 /// and raw elementary stream demuxers (zero external adapters).
 pub fn native_registry() -> Registry {
     let mut reg = Registry::new();
+
+    #[cfg(feature = "png")]
+    png::register(&mut reg);
 
     // Native container formats first (highest probe priority).
     #[cfg(feature = "mpegts")]

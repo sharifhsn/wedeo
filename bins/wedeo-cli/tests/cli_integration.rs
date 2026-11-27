@@ -610,6 +610,8 @@ fn decoded_proof_accounts_for_unrendered_subtitle_track() {
     );
     let json = String::from_utf8(out.stdout).unwrap();
     assert!(json.contains("\"media_type\": \"subtitle\""));
+    assert!(json.contains("\"verified\": false"));
+    assert!(json.contains("\"verification_status\": \"unsupported\""));
     for status in ["unsupported_media_type", "no_decoder", "no_output"] {
         assert!(
             json.contains(&format!("\"status\": \"{status}\"")),
@@ -677,6 +679,75 @@ fn frame_rgb24_file_fed_textures() {
     std::fs::remove_file(truncated).unwrap();
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn png_export_preserves_straight_alpha_and_verification_drains_one_picture() {
+    let path = workspace_root().join("bins/wedeo-cli/tests/textures/corners.png");
+    let decode = Command::new(wedeo_bin())
+        .arg("frame-rgba8")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(
+        decode.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decode.stderr)
+    );
+    assert_eq!(
+        decode.stdout,
+        [
+            255, 0, 0, 255, 0, 255, 0, 128, 0, 0, 255, 0, 16, 32, 48, 255, 64, 80, 96, 255, 112,
+            128, 144, 255
+        ]
+    );
+    let info: serde_json::Value = serde_json::from_slice(&decode.stderr).unwrap();
+    assert_eq!(
+        info,
+        serde_json::json!({"width":3,"height":2,"stride":12,"pixel_format":"rgba8"})
+    );
+    let verify = Command::new(wedeo_bin())
+        .args(["inspect", "--decoded-proof", "--json"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    let j: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert_eq!(j["format_name"], "png");
+    assert_eq!(j["verified"], true);
+    assert_eq!(j["decoded_units"], 1);
+    assert_eq!(j["decoded_tracks"][0]["video_pictures"], 1);
+
+    let damaged = temp_path("truncated.png");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.truncate(bytes.len() - 12); // all pixels present, terminal chunk absent
+    std::fs::write(&damaged, bytes).unwrap();
+    for args in [&["frame-rgba8"][..], &["inspect", "--verify", "--json"][..]] {
+        let out = Command::new(wedeo_bin())
+            .args(args)
+            .arg(&damaged)
+            .output()
+            .unwrap();
+        assert!(!out.status.success() && out.stdout.is_empty());
+    }
+    std::fs::remove_file(damaged).unwrap();
+}
+
+#[test]
+fn inspect_verify_rejects_an_empty_audio_presentation() {
+    let wav = temp_path("empty.wav");
+    create_synthetic_wav(&wav, 16000, 0);
+    let out = Command::new(wedeo_bin())
+        .args(["inspect", "--verify", "--json"])
+        .arg(&wav)
+        .output()
+        .unwrap();
+    std::fs::remove_file(wav).unwrap();
+    assert!(!out.status.success());
+    let j: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(j["verification_status"], "no_output");
+    assert_eq!(j["verified"], false);
+    assert_eq!(j["decoded_units"], 0);
 }
 
 #[test]
