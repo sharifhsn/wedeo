@@ -18,6 +18,14 @@ def run(*args, data=None):
     return r.stdout
 
 
+def failed_verification(binary, path, status):
+    result = subprocess.run([binary, "inspect", "--verify", "--json", path], capture_output=True, timeout=60)
+    assert result.returncode, path
+    report = json.loads(result.stdout)
+    assert report["verified"] is False and report["verification_status"] == status, report
+    return report
+
+
 def sample_array(kind, data):
     values = array.array(kind)
     values.frombytes(data)
@@ -123,7 +131,7 @@ def main():
         changed = bytearray(master)
         changed[int(ref[0]["size"])-1] ^= 1
         damaged.write_bytes(changed)
-        bad = json.loads(run(wd, "inspect", damaged, "--verify", "--json"))
+        bad = failed_verification(wd, damaged, "unclean")
         assert not bad["health"]["is_clean"] and bad["health"]["corrupt_packets"] > 0
         damaged.write_bytes(master[:-1])
         assert subprocess.run([wd, "inspect", damaged, "--verify", "--json"], capture_output=True, timeout=60).returncode != 0

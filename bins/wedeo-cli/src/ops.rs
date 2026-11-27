@@ -1508,10 +1508,10 @@ pub(crate) fn inspect_open(
         "not_requested"
     } else if unsupported {
         "unsupported"
-    } else if no_output {
-        "no_output"
     } else if !agg_health.is_clean() {
         "unclean"
+    } else if no_output {
+        "no_output"
     } else {
         "verified"
     };

@@ -9,12 +9,7 @@ import subprocess
 import tempfile
 import wave
 
-
-def run(*args, data=None):
-    command = subprocess.run(args, input=data, capture_output=True, timeout=60)
-    if command.returncode:
-        raise RuntimeError(f"{args}: {command.stderr.decode(errors='replace')}")
-    return command.stdout
+from check_ac3 import failed_verification, run
 
 
 def main():
@@ -169,7 +164,7 @@ def main():
         damaged[start + 1] = (damaged[start + 1] & 128) | 89
         bad = d / "bad.aifc"
         bad.write_bytes(damaged)
-        audit = json.loads(run(wd, "inspect", bad, "--verify", "--json"))
+        audit = failed_verification(wd, bad, "unclean")
         assert not audit["health"]["is_clean"] and audit["health"]["corrupt_packets"] > 0
         print(f"{n} container/rate/channel cases matched packet bytes, sample clocks and decoded PCM; invalid step index refused")
 

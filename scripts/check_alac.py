@@ -9,7 +9,7 @@ import struct
 import subprocess
 import tempfile
 
-from check_ac3 import run
+from check_ac3 import failed_verification, run
 
 
 def source(path, bits, mask, count, rate=44100):
@@ -84,7 +84,7 @@ def main():
         source(wav, 16, 3, 0)
         for fmt in ("mp4", "matroska", "caf"):
             run(*wd, "-i", wav, "-c:a", "alac", "-f", fmt, out)
-            report = json.loads(run(args.wedeo, "inspect", out, "--verify", "--json"))
+            report = failed_verification(args.wedeo, out, "no_output")
             assert report["decoded_units"] == 0 and len(report["tracks"]) == 1
             if fmt != "caf":
                 streams, units = info(out)

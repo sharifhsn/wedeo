@@ -9,11 +9,7 @@ import subprocess
 import tempfile
 
 
-def run(*args, data=None):
-    process = subprocess.run(args, input=data, capture_output=True, timeout=60)
-    if process.returncode:
-        raise RuntimeError(f"{args}: {process.stderr.decode(errors='replace')}")
-    return process.stdout
+from check_ac3 import failed_verification, run
 
 
 def verify_case(wd, ff, directory, fmt, width, layout, channels, rate):
@@ -98,9 +94,10 @@ def main():
         changed[28] ^= 1
         damaged = directory / "crc.wv"
         damaged.write_bytes(changed)
-        for path, expected in [(clean, True), (damaged, False)]:
-            audit = json.loads(run(args.wedeo, "inspect", path, "--verify", "--json"))
-            assert audit["health"]["is_clean"] is expected, (path, audit)
+        audit = json.loads(run(args.wedeo, "inspect", clean, "--verify", "--json"))
+        assert audit["verified"] and audit["health"]["is_clean"]
+        damaged_report = failed_verification(args.wedeo, damaged, "unclean")
+        assert not damaged_report["health"]["is_clean"]
         invalid = directory / "incomplete.wv"
         first_size = int.from_bytes(changed[4:8], "little") + 8
         invalid.write_bytes(clean.read_bytes()[:first_size - 1])
