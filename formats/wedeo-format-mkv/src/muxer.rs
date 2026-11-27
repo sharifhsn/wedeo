@@ -241,6 +241,7 @@ impl Muxer for MkvMuxer {
             let (codec_str, pcm_bits) = matroska_from_codec_id(track.codec_id, self.webm_only)?;
             let fixed_samples = match track.codec_id {
                 CodecId::Ac3 => 1536,
+                CodecId::Eac3 => track.params.audio().map_or(0, |a| a.frame_size),
                 CodecId::Mp2 => 1152,
                 CodecId::Mp3
                 | CodecId::Opus
@@ -494,6 +495,7 @@ impl Muxer for MkvMuxer {
                                 | CodecId::Vorbis
                                 | CodecId::Aac
                                 | CodecId::Ac3
+                                | CodecId::Eac3
                                 | CodecId::Mp3
                                 | CodecId::Mp2
                                 | CodecId::AdpcmMs
@@ -830,6 +832,7 @@ impl Muxer for MkvMuxer {
                             | CodecId::Vorbis
                             | CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Eac3
                             | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
@@ -992,6 +995,9 @@ fn normalize_packet_payload(
     length_size: Option<u8>,
     data: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if codec_id == CodecId::Eac3 {
+        return wedeo_syntax::ac3::EnhancedHeader::parse(data)?.canonical(data);
+    }
     if codec_id == CodecId::Ac3 {
         return wedeo_syntax::ac3::Header::parse(data)?.canonical(data);
     }

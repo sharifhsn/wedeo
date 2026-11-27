@@ -80,6 +80,7 @@ pub enum CodecId {
     Mp3,
     Aac,
     Ac3,
+    Eac3,
     Vorbis,
     Flac,
     Alac,
@@ -140,6 +141,7 @@ impl CodecId {
             Self::Mp3 => "mp3",
             Self::Aac => "aac",
             Self::Ac3 => "ac3",
+            Self::Eac3 => "eac3",
             Self::Vorbis => "vorbis",
             Self::Flac => "flac",
             Self::Alac => "alac",
@@ -199,6 +201,7 @@ impl CodecId {
             "mp3" | "libmp3lame" => Self::Mp3,
             "aac" | "libfdk_aac" => Self::Aac,
             "ac3" => Self::Ac3,
+            "eac3" => Self::Eac3,
             "vorbis" | "libvorbis" => Self::Vorbis,
             "flac" => Self::Flac,
             "alac" => Self::Alac,
@@ -260,6 +263,7 @@ impl CodecId {
             | Self::Mp3
             | Self::Aac
             | Self::Ac3
+            | Self::Eac3
             | Self::Vorbis
             | Self::Flac
             | Self::Alac

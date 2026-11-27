@@ -7,9 +7,17 @@ use std::{collections::VecDeque, sync::Arc};
 use wedeo_core::*;
 use wedeo_syntax::ac3::Config;
 
-pub(super) struct Factory;
+pub(super) struct Factory(pub CodecId);
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
+        if self.0 == CodecId::Eac3 {
+            return &EncoderDescriptor {
+                codec_id: CodecId::Eac3,
+                name: "eac3",
+                long_name: "Dolby Digital Plus",
+                media_type: MediaType::Audio,
+            };
+        }
         &EncoderDescriptor {
             codec_id: CodecId::Ac3,
             name: "ac3",
@@ -35,6 +43,18 @@ impl EncoderFactory for Factory {
         }
         let rate = u32::try_from(a.bit_rate).map_err(|_| super::bad("invalid bit rate"))?;
         let cfg = Config::for_encode(a.sample_rate, &a.channel_layout, rate)?;
+        let enhanced = t.codec_id == CodecId::Eac3;
+        let bitrate = if !enhanced || rate == 0 {
+            cfg.bitrate()
+        } else {
+            rate
+        };
+        let (blocks, base_bytes) = if enhanced {
+            wedeo_syntax::ac3::EnhancedHeader::encode_geometry(a.sample_rate, bitrate)?
+        } else {
+            (6, cfg.frame_bytes(false))
+        };
+        let samples = blocks * 256;
         let ch = a.channel_layout.nb_channels as usize;
         let transform = DctPlanner::<f32>::new().plan_mdct(256, |_| {
             window()
@@ -46,12 +66,19 @@ impl EncoderFactory for Factory {
         Ok(Box::new(Ac3Encoder {
             id: t.id,
             cfg,
-            dac3: cfg.dac3(),
-            frames: FrameEncoder::new(cfg),
+            config: if enhanced {
+                Vec::new()
+            } else {
+                cfg.dac3().to_vec()
+            },
+            bitrate,
+            base_bytes,
+            samples,
+            frames: FrameEncoder::new(cfg, enhanced, blocks),
             scratch: vec![0.0; transform.get_scratch_len()],
             transform,
             history: vec![[0.0; 256]; ch],
-            input: vec![vec![0.; 1536]; ch],
+            input: vec![vec![0.; samples]; ch],
             used: 0,
             total: 0,
             sent: 0,
@@ -65,7 +92,10 @@ impl EncoderFactory for Factory {
 struct Ac3Encoder {
     id: TrackId,
     cfg: Config,
-    dac3: [u8; 3],
+    config: Vec<u8>,
+    bitrate: u32,
+    base_bytes: usize,
+    samples: usize,
     frames: FrameEncoder,
     transform: Arc<dyn Mdct<f32>>,
     scratch: Vec<f32>,
@@ -97,11 +127,13 @@ impl Ac3Encoder {
                 }
             }
         }
-        let large = self.cfg.rate() == 44100 && self.frame_balance < 0;
-        let size = self.cfg.frame_bytes(large);
-        let bytes = self.frames.encode(size, large)?;
-        self.frame_balance +=
-            size as i64 * 8 * i64::from(self.cfg.rate()) - 1536 * i64::from(self.cfg.bitrate());
+        let large = self.frame_balance < 0;
+        let size = self.base_bytes + 2 * usize::from(large);
+        let bytes = self
+            .frames
+            .encode(size, large, self.sent / self.samples as i64)?;
+        self.frame_balance += size as i64 * 8 * i64::from(self.cfg.rate())
+            - self.samples as i64 * i64::from(self.bitrate);
         let tb = Rational::new(1, self.cfg.rate() as i32);
         let mut packet = Packet::new(Buffer::from_slice(&bytes), self.id, tb);
         packet.pts = Timestamp::new(
@@ -112,11 +144,11 @@ impl Ac3Encoder {
         );
         packet.dts = packet.pts;
         let tail = if final_block {
-            (self.sent + 1536 - self.total - 256).clamp(0, 1536)
+            (self.sent + self.samples as i64 - self.total - 256).clamp(0, self.samples as i64)
         } else {
             0
         };
-        packet.duration = 1536 - tail;
+        packet.duration = self.samples as i64 - tail;
         if self.sent == 0 || tail != 0 {
             packet.side_data.push(SideData::SampleTrim {
                 skip_start: if self.sent == 0 { 256 } else { 0 },
@@ -124,7 +156,7 @@ impl Ac3Encoder {
             });
         }
         packet.flags |= PacketFlags::KEY;
-        self.sent += 1536;
+        self.sent += self.samples as i64;
         self.used = 0;
         self.queue.push_back(packet);
         Ok(())
@@ -132,7 +164,7 @@ impl Ac3Encoder {
 }
 impl Encoder for Ac3Encoder {
     fn extradata(&self) -> &[u8] {
-        &self.dac3
+        &self.config
     }
     fn send_unit(&mut self, unit: Option<&MediaUnit>, _: EncodeHint) -> Result<SendStatus> {
         if !self.queue.is_empty() {
@@ -141,7 +173,7 @@ impl Encoder for Ac3Encoder {
         let Some(unit) = unit else {
             if !self.eos && self.total > 0 {
                 while self.sent < self.total + 256 {
-                    self.finish_frame(self.sent + 1536 >= self.total + 256)?;
+                    self.finish_frame(self.sent + self.samples as i64 >= self.total + 256)?;
                 }
             }
             self.eos = true;
@@ -189,7 +221,7 @@ impl Encoder for Ac3Encoder {
             }
             self.used += 1;
             self.total += 1;
-            if self.used == 1536 {
+            if self.used == self.samples {
                 self.finish_frame(false)?;
             }
         }

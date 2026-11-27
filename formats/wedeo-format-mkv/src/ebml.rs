@@ -914,6 +914,7 @@ pub fn codec_id_from_matroska(codec_str: &str, bit_depth: u32) -> CodecId {
         "A_MPEG/L2" => CodecId::Mp2,
         "A_MPEG/L3" => CodecId::Mp3,
         "A_AC3" => CodecId::Ac3,
+        "A_EAC3" => CodecId::Eac3,
         "A_WAVPACK4" => CodecId::WavPack,
         "A_PCM/INT/LIT" => match bit_depth {
             8 => CodecId::PcmU8,
@@ -985,6 +986,7 @@ pub fn matroska_from_codec_id(codec_id: CodecId, webm_only: bool) -> Result<(&'s
         CodecId::Mp2 => Ok(("A_MPEG/L2", 0)),
         CodecId::Mp3 => Ok(("A_MPEG/L3", 0)),
         CodecId::Ac3 => Ok(("A_AC3", 0)),
+        CodecId::Eac3 => Ok(("A_EAC3", 0)),
         CodecId::WavPack => Ok(("A_WAVPACK4", 0)),
         CodecId::PcmU8 => Ok(("A_PCM/INT/LIT", 8)),
         CodecId::PcmS8 => Ok(("A_PCM/INT/BIG", 8)),

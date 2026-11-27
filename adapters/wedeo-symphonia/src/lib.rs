@@ -27,6 +27,7 @@ pub mod channel_layout;
 pub mod codec_map;
 pub mod decoder;
 pub mod demuxer;
+mod eac3;
 pub mod error;
 mod flac;
 mod ima;

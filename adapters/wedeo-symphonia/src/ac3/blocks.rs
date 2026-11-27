@@ -4,6 +4,10 @@ use oxideav_core::bits::BitReader;
 use oxideav_core::{Error, Result};
 
 use oxideav_ac3::bsi::Bsi;
+use oxideav_ac3::eac3::{
+    audfrm::{self, AudFrm},
+    bsi as ebsi,
+};
 use oxideav_ac3::syncinfo::SyncInfo;
 use oxideav_ac3::tables::{
     BAPTAB, BNDSZ, BNDTAB, DBPBTAB, FASTDEC, FASTGAIN, FLOORTAB, HTH, LATAB, MASKTAB,
@@ -15,6 +19,104 @@ pub(super) mod synthesis;
 use super::noise::Dither;
 use oxideav_ac3::audblk::{Ac3State, BLOCKS_PER_FRAME, MAX_FBW, N_COEFFS};
 
+struct Signal {
+    acmod: u8,
+    nfchans: u8,
+    nchans: u8,
+    lfeon: bool,
+    rate_code: u8,
+    rate_shift: u8,
+    compr: Option<u8>,
+    compr_ch2: Option<u8>,
+}
+struct Enhanced<'a> {
+    frame: &'a AudFrm,
+    first_coords: [bool; MAX_FBW],
+    first_leak: bool,
+    first_bands: bool,
+    independent: bool,
+}
+pub(super) fn decode_enhanced(
+    state: &mut Ac3State,
+    noise: &mut Dither,
+    raw: &[u8],
+    out: &mut [f32],
+) -> Result<()> {
+    let mut br = BitReader::new(&raw[2..]);
+    let b = ebsi::parse_with(&mut br)?;
+    let f = audfrm::parse_with(&mut br, &b)?;
+    // The Annex E parser can synthesize spectral extension, enhanced
+    // coupling and hybrid transforms. Keep its overlap state for streams
+    // announcing hybrid transforms or transient-processing metadata.
+    if f.aht_phase_b_pending || f.transproce || f.spxattene {
+        return oxideav_ac3::eac3::dsp::decode_indep_audblks(
+            &b,
+            &f,
+            &mut br,
+            state,
+            out,
+            &mut Vec::new(),
+        );
+    }
+    // SPX and enhanced coupling can first appear partway through a frame.
+    // Restoring overlap, dither and the bit cursor makes retry transparent.
+    let saved = state.clone();
+    let saved_noise = noise.clone();
+    let block_start = br.bit_position();
+    let sig = Signal {
+        acmod: b.acmod,
+        nfchans: b.nfchans,
+        nchans: b.nchans,
+        lfeon: b.lfeon,
+        rate_code: if b.fscod == 3 { b.fscod2 } else { b.fscod },
+        rate_shift: u8::from(b.fscod == 3),
+        compr: b.compr.map(|v| v.raw()),
+        compr_ch2: b.compr_ch2.map(|v| v.raw()),
+    };
+    let mut flags = Enhanced {
+        frame: &f,
+        first_coords: [true; MAX_FBW],
+        first_leak: true,
+        first_bands: true,
+        independent: b.strmtyp == ebsi::StreamType::Independent,
+    };
+    state.sdcycod = 2;
+    state.fdcycod = 1;
+    state.sgaincod = 1;
+    state.dbpbcod = 2;
+    state.floorcod = 7;
+    state.snroffst_coarse = f.frmcsnroffst;
+    state.fsnroffst.fill(f.frmfsnroffst);
+    state.lfefsnroffst = f.frmfsnroffst;
+    state.cpl_fsnroffst = f.frmfsnroffst;
+    state.fgaincod.fill(4);
+    state.lfefgaincod = 4;
+    state.cpl_fgaincod = 4;
+    let result = decode_blocks(
+        state,
+        noise,
+        &sig,
+        &mut br,
+        usize::from(b.num_blocks),
+        Some(&mut flags),
+        out,
+    );
+    if matches!(result, Err(Error::Unsupported(_))) {
+        *state = saved;
+        *noise = saved_noise;
+        let mut reader = BitReader::new(&raw[2..]);
+        reader.skip(block_start as u32)?;
+        return oxideav_ac3::eac3::dsp::decode_indep_audblks(
+            &b,
+            &f,
+            &mut reader,
+            state,
+            out,
+            &mut Vec::new(),
+        );
+    }
+    result
+}
 pub(super) fn decode_frame(
     state: &mut Ac3State,
     noise: &mut Dither,
@@ -25,11 +127,32 @@ pub(super) fn decode_frame(
 ) -> Result<()> {
     let mut br = BitReader::new(&raw[5..]);
     br.skip(bsi.bits_consumed as u32)?;
+    let sig = Signal {
+        acmod: bsi.acmod,
+        nfchans: bsi.nfchans,
+        nchans: bsi.nchans,
+        lfeon: bsi.lfeon,
+        rate_code: si.fscod,
+        rate_shift: bsi.bsid.saturating_sub(8),
+        compr: bsi.compr.map(|v| v.raw()),
+        compr_ch2: bsi.compr_ch2.map(|v| v.raw()),
+    };
+    decode_blocks(state, noise, &sig, &mut br, BLOCKS_PER_FRAME, None, out)
+}
+fn decode_blocks(
+    state: &mut Ac3State,
+    noise: &mut Dither,
+    bsi: &Signal,
+    br: &mut BitReader<'_>,
+    blocks: usize,
+    mut enhanced: Option<&mut Enhanced<'_>>,
+    out: &mut [f32],
+) -> Result<()> {
     state.deltnseg.fill(0);
     let channels = bsi.nchans as usize;
-    for block in 0..BLOCKS_PER_FRAME {
+    for block in 0..blocks {
         state.blkidx = block;
-        parse_block(noise, state, si, bsi, &mut br)?;
+        parse_block(noise, state, bsi, br, enhanced.as_deref_mut())?;
         synthesis::synthesize(state, bsi);
         for (i, dst) in out[block * 256 * channels..][..256 * channels]
             .chunks_exact_mut(channels)
@@ -59,31 +182,30 @@ fn rematrix_bands(coupled: bool, begin: u8) -> usize {
 fn parse_block(
     noise: &mut Dither,
     state: &mut Ac3State,
-    si: &SyncInfo,
-    bsi: &Bsi,
+    bsi: &Signal,
     br: &mut BitReader,
+    mut enhanced: Option<&mut Enhanced>,
 ) -> Result<()> {
+    let e = enhanced.as_ref().map(|x| x.frame);
     let nfchans = bsi.nfchans as usize;
     let acmod = bsi.acmod;
     let blk = state.blkidx;
 
     // §5.4.3.1 blksw[ch] — per-channel block-switch flag (1 bit each).
     for channel in &mut state.channels[..nfchans] {
-        let v = br.read_u32(1)? != 0;
-        channel.blksw = v;
+        channel.blksw = e.is_none_or(|f| f.blkswe) && br.read_u32(1)? != 0;
     }
     // §5.4.3.2 dithflag[ch] — per-channel dither flag (1 bit each).
     for channel in &mut state.channels[..nfchans] {
-        let v = br.read_u32(1)? != 0;
-        channel.dithflag = v;
+        channel.dithflag = e.is_some_and(|f| !f.dithflage) || br.read_u32(1)? != 0;
     }
 
     // The frame-level §5.4.2.10 heavy-compression words, consulted only
     // when the DRC control surface is in RF mode (§7.7.2.1). `compr`
     // drives ch1 (and every fbw channel for acmod != 0); `compr_ch2`
     // drives ch2 in 1+1 dual mono.
-    let compr_ch1 = bsi.compr.map(|c| c.raw());
-    let compr_ch2 = bsi.compr_ch2.map(|c| c.raw());
+    let compr_ch1 = bsi.compr;
+    let compr_ch2 = bsi.compr_ch2;
     // §5.4.3.3 dynrnge — dynamic-range word present (1 bit).
     let dynrnge = br.read_u32(1)? != 0;
     if dynrnge {
@@ -118,14 +240,28 @@ fn parse_block(
     }
 
     // §5.4.3.7 cplstre — coupling strategy present (1 bit).
-    let cplstre = br.read_u32(1)? != 0;
+    if e.is_some() && (blk == 0 || br.read_u32(1)? != 0) && br.read_u32(1)? != 0 {
+        return Err(Error::Unsupported("E-AC-3 spectral extension".into()));
+    }
+    let cplstre = if let Some(f) = e {
+        f.cplstre_blk[blk]
+    } else {
+        br.read_u32(1)? != 0
+    };
     if cplstre {
         // §5.4.3.8 cplinu — coupling in use (1 bit).
-        state.cpl_in_use = br.read_u32(1)? != 0;
+        state.cpl_in_use = if let Some(f) = e {
+            f.cplinu_blk[blk]
+        } else {
+            br.read_u32(1)? != 0
+        };
         if state.cpl_in_use {
             // §5.4.3.9 chincpl[ch] — per-channel coupling membership (1 bit).
+            if e.is_some() && br.read_u32(1)? != 0 {
+                return Err(Error::Unsupported("E-AC-3 enhanced coupling".into()));
+            }
             for channel in &mut state.channels[..nfchans] {
-                let v = br.read_u32(1)? != 0;
+                let v = e.is_some() && acmod == 2 || br.read_u32(1)? != 0;
                 channel.in_coupling = v;
             }
             // §5.4.3.10 phsflginu — phase flags in use (only in 2/0 mode).
@@ -156,9 +292,17 @@ fn parse_block(
             state.cpl_nsubbnd = nsub as usize;
             // §5.4.3.13 cplbndstrc[sbnd] — 1 bit per subband for sbnd >= 1.
             state.cpl_bndstrc[0] = false;
-            for band in &mut state.cpl_bndstrc[1..state.cpl_nsubbnd] {
-                let v = br.read_u32(1)? != 0;
-                *band = v;
+            let explicit = e.is_none() || br.read_u32(1)? != 0;
+            for i in 1..state.cpl_nsubbnd {
+                if explicit {
+                    state.cpl_bndstrc[i] = br.read_u32(1)? != 0;
+                } else if enhanced.as_ref().is_some_and(|x| x.first_bands) {
+                    state.cpl_bndstrc[i] =
+                        matches!(usize::from(state.cpl_begf) + i, 8 | 10 | 11 | 13..=17);
+                }
+            }
+            if let Some(x) = enhanced.as_deref_mut() {
+                x.first_bands = false;
             }
             // Mantissa-domain coupling range: bins [37 + 12*cplbegf,
             // 37 + 12*(cplendf+3)) per §7.4.2.
@@ -172,6 +316,16 @@ fn parse_block(
         }
     }
 
+    if let Some(x) = enhanced.as_deref_mut() {
+        if !state.cpl_in_use {
+            x.first_leak = true;
+        }
+        for (first, ch) in x.first_coords.iter_mut().zip(&state.channels[..nfchans]) {
+            if !state.cpl_in_use || !ch.in_coupling {
+                *first = true;
+            }
+        }
+    }
     // §5.4.3.14 cplcoe[ch], §5.4.3.15 mstrcplco[ch], §5.4.3.16 cplcoexp,
     // §5.4.3.17 cplcomant, §5.4.3.18 phsflg[bnd].
     if state.cpl_in_use {
@@ -179,7 +333,10 @@ fn parse_block(
         for ch in 0..nfchans {
             if state.channels[ch].in_coupling {
                 // §5.4.3.14 cplcoe[ch] — coupling coordinates present (1 bit).
-                let cplcoe = br.read_u32(1)? != 0;
+                let cplcoe = enhanced
+                    .as_deref_mut()
+                    .is_some_and(|x| std::mem::take(&mut x.first_coords[ch]))
+                    || br.read_u32(1)? != 0;
                 if cplcoe {
                     any = true;
                     // §5.4.3.15 mstrcplco[ch] — master coupling coord (2 bits).
@@ -213,7 +370,7 @@ fn parse_block(
     // §5.4.3.19 rematstr — rematrix strategy (only in 2/0 mode).
     // §5.4.3.20 rematflg[rbnd] — per-band rematrix flag.
     if acmod == 0x2 {
-        let rematstr = br.read_u32(1)? != 0;
+        let rematstr = e.is_some() && blk == 0 || br.read_u32(1)? != 0;
         if rematstr {
             let n_remat = rematrix_bands(state.cpl_in_use, state.cpl_begf);
             for flag in &mut state.rematflg[..n_remat] {
@@ -229,14 +386,20 @@ fn parse_block(
     let mut cplexpstr = 0u8;
     let mut chexpstr = [0u8; MAX_FBW];
     let mut lfeexpstr = 0u8;
-    if state.cpl_in_use {
-        cplexpstr = br.read_u32(2)? as u8;
-    }
-    for value in &mut chexpstr[..nfchans] {
-        *value = br.read_u32(2)? as u8;
-    }
-    if bsi.lfeon {
-        lfeexpstr = br.read_u32(1)? as u8;
+    if let Some(f) = e {
+        cplexpstr = f.cplexpstr_blk[blk];
+        chexpstr = f.chexpstr_blk_ch[blk];
+        lfeexpstr = f.lfeexpstr[blk];
+    } else {
+        if state.cpl_in_use {
+            cplexpstr = br.read_u32(2)? as u8;
+        }
+        for value in &mut chexpstr[..nfchans] {
+            *value = br.read_u32(2)? as u8;
+        }
+        if bsi.lfeon {
+            lfeexpstr = br.read_u32(1)? as u8;
+        }
     }
     // chbwcod — only for non-coupled independent fbw channels with new exponents.
     let mut chbwcod = [0u8; MAX_FBW];
@@ -356,7 +519,7 @@ fn parse_block(
     // §5.4.3.30 baie — bit-allocation info exists (1 bit).
     // §5.4.3.31-35 sdcycod/fdcycod/sgaincod/dbpbcod/floorcod parametric
     // masking words, present iff baie.
-    let baie = br.read_u32(1)? != 0;
+    let baie = e.is_none_or(|f| f.bamode) && br.read_u32(1)? != 0;
     if baie {
         state.sdcycod = br.read_u32(2)? as u8;
         state.fdcycod = br.read_u32(2)? as u8;
@@ -365,30 +528,67 @@ fn parse_block(
         state.floorcod = br.read_u32(3)? as u8;
     }
     // §5.4.3.36 snroffste — SNR-offset block flag (1 bit).
-    let snroffste = br.read_u32(1)? != 0;
-    if snroffste {
-        // §5.4.3.37 csnroffst — coarse SNR offset (6 bits).
-        state.snroffst_coarse = br.read_u32(6)? as u8;
-        if state.cpl_in_use {
-            // §5.4.3.38 cplfsnroffst (4 bits), §5.4.3.39 cplfgaincod (3 bits).
-            state.cpl_fsnroffst = br.read_u32(4)? as u8;
-            state.cpl_fgaincod = br.read_u32(3)? as u8;
+    if let Some(f) = e {
+        if f.snroffststr != 0 && (blk == 0 || br.read_u32(1)? != 0) {
+            state.snroffst_coarse = br.read_u32(6)? as u8;
+            if f.snroffststr == 1 {
+                let fine = br.read_u32(4)? as u8;
+                state.fsnroffst.fill(fine);
+                state.cpl_fsnroffst = fine;
+                state.lfefsnroffst = fine;
+            } else {
+                if state.cpl_in_use {
+                    state.cpl_fsnroffst = br.read_u32(4)? as u8;
+                }
+                for v in &mut state.fsnroffst[..nfchans] {
+                    *v = br.read_u32(4)? as u8;
+                }
+                if bsi.lfeon {
+                    state.lfefsnroffst = br.read_u32(4)? as u8;
+                }
+            }
         }
-        for ch in 0..nfchans {
-            // §5.4.3.40 fsnroffst[ch] (4 bits), §5.4.3.41 fgaincod[ch] (3 bits).
-            state.fsnroffst[ch] = br.read_u32(4)? as u8;
-            state.fgaincod[ch] = br.read_u32(3)? as u8;
+        if f.frmfgaincode && br.read_u32(1)? != 0 {
+            if state.cpl_in_use {
+                state.cpl_fgaincod = br.read_u32(3)? as u8;
+            }
+            for v in &mut state.fgaincod[..nfchans] {
+                *v = br.read_u32(3)? as u8;
+            }
+            if bsi.lfeon {
+                state.lfefgaincod = br.read_u32(3)? as u8;
+            }
         }
-        if bsi.lfeon {
-            // §5.4.3.42 lfefsnroffst (4 bits), §5.4.3.43 lfefgaincod (3 bits).
-            state.lfefsnroffst = br.read_u32(4)? as u8;
-            state.lfefgaincod = br.read_u32(3)? as u8;
+        if enhanced.as_ref().is_some_and(|x| x.independent) && br.read_u32(1)? != 0 {
+            br.skip(10)?;
+        }
+    } else {
+        let snroffste = br.read_u32(1)? != 0;
+        if snroffste {
+            // §5.4.3.37 csnroffst — coarse SNR offset (6 bits).
+            state.snroffst_coarse = br.read_u32(6)? as u8;
+            if state.cpl_in_use {
+                // §5.4.3.38 cplfsnroffst (4 bits), §5.4.3.39 cplfgaincod (3 bits).
+                state.cpl_fsnroffst = br.read_u32(4)? as u8;
+                state.cpl_fgaincod = br.read_u32(3)? as u8;
+            }
+            for ch in 0..nfchans {
+                // §5.4.3.40 fsnroffst[ch] (4 bits), §5.4.3.41 fgaincod[ch] (3 bits).
+                state.fsnroffst[ch] = br.read_u32(4)? as u8;
+                state.fgaincod[ch] = br.read_u32(3)? as u8;
+            }
+            if bsi.lfeon {
+                // §5.4.3.42 lfefsnroffst (4 bits), §5.4.3.43 lfefgaincod (3 bits).
+                state.lfefsnroffst = br.read_u32(4)? as u8;
+                state.lfefgaincod = br.read_u32(3)? as u8;
+            }
         }
     }
     // §5.4.3.44 cplleake — coupling leak init flag (1 bit).
     // §5.4.3.45 cplfleak (3 bits), §5.4.3.46 cplsleak (3 bits).
     if state.cpl_in_use {
-        let cplleake = br.read_u32(1)? != 0;
+        let cplleake =
+            enhanced.is_some_and(|x| std::mem::take(&mut x.first_leak)) || br.read_u32(1)? != 0;
         if cplleake {
             state.cpl_fleak = br.read_u32(3)? as u8;
             state.cpl_sleak = br.read_u32(3)? as u8;
@@ -401,7 +601,7 @@ fn parse_block(
     // allocation. Critical for transient blocks where the encoder uses
     // dba to lift the masking floor in low-energy bands so they don't
     // get assigned mantissa bits the encoder needs for the burst peak.
-    let deltbaie = br.read_u32(1)? != 0;
+    let deltbaie = e.is_none_or(|f| f.dbaflde) && br.read_u32(1)? != 0;
     if deltbaie {
         let cpl_idx = MAX_FBW;
         let mut cpldeltbae = 0u32;
@@ -461,7 +661,7 @@ fn parse_block(
     // §5.4.3.58 skiple — skip-length-exists flag (1 bit).
     // §5.4.3.59 skipl — skip length in *bytes* (9 bits).
     // §5.4.3.60 skipfld — `skipl × 8` skip-data bits.
-    let skiple = br.read_u32(1)? != 0;
+    let skiple = e.is_none_or(|f| f.skipflde) && br.read_u32(1)? != 0;
     if skiple {
         let skipl = br.read_u32(9)?;
         br.skip(skipl * 8)?;
@@ -475,8 +675,8 @@ fn parse_block(
             ch,
             0,
             end,
-            si.fscod,
-            bsi.bsid.saturating_sub(8),
+            bsi.rate_code,
+            bsi.rate_shift,
             state.fsnroffst[ch],
             state.fgaincod[ch],
             false,
@@ -490,8 +690,8 @@ fn parse_block(
             MAX_FBW,
             start,
             end,
-            si.fscod,
-            bsi.bsid.saturating_sub(8),
+            bsi.rate_code,
+            bsi.rate_shift,
             state.cpl_fsnroffst,
             state.cpl_fgaincod,
             true,
@@ -504,8 +704,8 @@ fn parse_block(
             lfe_ch,
             0,
             7,
-            si.fscod,
-            bsi.bsid.saturating_sub(8),
+            bsi.rate_code,
+            bsi.rate_shift,
             state.lfefsnroffst,
             state.lfefgaincod,
             false,

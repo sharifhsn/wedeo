@@ -1,0 +1,81 @@
+"""Check Enhanced AC-3 across frame sizes, speaker layouts, elementary streams and Matroska."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from check_ac3 import run, sample_array
+from check_aac_encode import signal, snr, swapped
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wedeo", type=Path, required=True)
+    parser.add_argument("--oracle", type=Path, default=Path("target/ffmpeg-oracle/ffmpeg"))
+    args = parser.parse_args()
+    ff = [args.oracle, "-y", "-v", "error", "-xerror", "-err_detect", "crccheck+explode"]
+    wd = [args.wedeo, "ffmpeg", "-y"]
+
+    def pcm(path, raw=False):
+        return run(*ff, *(["-f", "eac3"] if raw else []), "-i", path, "-f", "f32le", "pipe:1")
+
+    def packets(path, raw=False):
+        result = run(args.oracle.with_name("ffprobe"), "-v", "error", *(["-f", "eac3"] if raw else []),
+                     "-show_entries", "packet=pts,dts,duration,size:packet_side_data=skip_samples,discard_padding",
+                     "-of", "json", path)
+        return json.loads(result)["packets"]
+
+    with tempfile.TemporaryDirectory() as directory:
+        d = Path(directory)
+        wav, out, ref, decoded = [d / f for f in ("in.wav", "out", "ref", "decoded.wav")]
+        for sr, layout, ch, bps, blocks in [
+            (32000, "mono", 1, 96000, 6), (44100, "stereo", 2, 192000, 6),
+            (48000, "3.0", 3, 320000, 6), (48000, "5.1(side)", 6, 448000, 6),
+            (48000, "stereo", 2, 1152000, 3), (48000, "stereo", 2, 2500000, 2),
+            (48000, "stereo", 2, 4000000, 1),
+        ]:
+            count = 6477
+            samples = signal(count, sr, ch, 3 if ch == 6 else None)
+            run(*ff, "-f", "s16le", "-ar", str(sr), "-ch_layout", layout, "-i", "pipe:0",
+                "-c:a", "pcm_s16le", wav, data=samples.tobytes() if sys.byteorder == "little" else swapped(samples))
+            for fmt in ("eac3", "matroska"):
+                raw = fmt == "eac3"
+                options = ["-c:a", "eac3", "-b:a", str(bps), "-f", fmt]
+                run(*ff, "-i", wav, *options, ref)
+                if raw:
+                    out.write_bytes(run(*wd, "-i", "pipe:0", *options, "pipe:1", data=wav.read_bytes()))
+                    assert [1, 2, 3, 6][(out.read_bytes()[4] >> 4) & 3] == blocks
+                else:
+                    run(*wd, "-i", wav, *options, out)
+                packet_list = packets(out, raw)
+                assert packet_list == packets(ref, raw), (fmt, layout, bps)
+                for path in [out, ref]:
+                    expected = sample_array("f", pcm(path, raw))
+                    run(*wd, "-i", path, "-c:a", "pcm_f32le", decoded)
+                    actual = sample_array("f", pcm(decoded))
+                    length = len(packet_list) * blocks * 256 if raw else count
+                    assert len(expected) == len(actual) == length * ch
+                    for i in range(ch):
+                        assert snr(expected[i::ch], actual[i::ch]) > 110, (layout, i)
+                        master = [v / 32768 for v in samples[i::ch]]
+                        start = 256 if raw else 0
+                        assert snr(master, expected[i::ch][start:start + count]) > 17, (layout, i)
+                if raw:
+                    coded = out.read_bytes()
+                    assert run(*wd, "-i", "pipe:0", "-c", "copy", "-f", "eac3", "pipe:1", data=coded) == coded
+                    boxed = d / "copy.mka"
+                    run(*wd, "-i", out, "-c", "copy", boxed)
+                    assert run(*wd, "-i", boxed, "-c", "copy", "-f", "eac3", "pipe:1") == coded
+        for data in (coded[:-1], coded[:-1] + bytes([coded[-1] ^ 1])):
+            out.write_bytes(data)
+            proc = subprocess.run([args.wedeo, "inspect", "--verify", "--json", out], capture_output=True)
+            assert proc.returncode or not json.loads(proc.stdout)["health"]["is_clean"], len(data)
+            strict = subprocess.run([args.wedeo, "inspect", "--verify", "--strict", "--json", out], capture_output=True)
+            assert strict.returncode and b"error:" in strict.stderr.lower(), (len(data), strict.stderr)
+    print("E-AC-3 encode and decode, all four block counts, complete clocks and PCM, raw/MKV copy and CRC controls passed.")
+
+
+if __name__ == "__main__":
+    main()

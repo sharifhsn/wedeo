@@ -697,3 +697,25 @@ present 529 more samples than its Matroska output. Wedeo carries the full
 encoder and decoder delay in its file tag. The process gate checks signal
 per channel, CBR packet sizes and clocks, container round trips, and tagged
 and unindexed file or pipe output. See `scripts/check_mp3.py`.
+
+## Enhanced AC-3
+
+The native `eac3` encoder writes independent Dolby Digital Plus syncframes
+to elementary files, stdout and Matroska. It shares the AC-3 analysis
+filterbank, bit allocation and quantizers. Annex E has a distinct syncframe
+header, frame-level exponent strategies, block syntax and CRC. An example:
+
+```sh
+wedeo ffmpeg -i soundtrack.wav -c:a eac3 -b:a 448k presentation.mka
+wedeo ffmpeg -i presentation.mka -c copy restored.eac3
+```
+
+The encoder chooses one, two, three or six 256-sample blocks following the
+bitrate and sample-rate limits in FFmpeg's `ac3enc.c`. It carries the
+256-sample analysis delay, drains through EOF and budgets mantissas against
+the actual byte count of each frame. It supports the three full sampling
+rates and the AC-3 speaker layouts through 5.1. Standard independent-stream
+decoding uses the OxideAV Annex E BSI and frame parsers, with Wedeo's shared
+AC-3 dither, exponent reconstruction, coupling and float synthesis.
+`scripts/check_eac3.py` compares both encoders with independent full
+decoders and verifies packet clocks, integer rounding boundaries and CRC.

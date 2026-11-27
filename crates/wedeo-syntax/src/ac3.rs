@@ -129,17 +129,7 @@ impl Header {
     /// Container syncframes use network byte order. Raw files may instead
     /// contain little-endian 16-bit words.
     pub fn canonical(self, data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
-        if self.bytes != data.len() {
-            return Err(invalid());
-        }
-        if !self.swapped {
-            return Ok(std::borrow::Cow::Borrowed(data));
-        }
-        let mut bytes = data.to_vec();
-        for word in bytes.as_chunks_mut::<2>().0 {
-            word.swap(0, 1);
-        }
-        Ok(std::borrow::Cow::Owned(bytes))
+        canonical(data, self.bytes, self.swapped)
     }
     pub fn parse(data: &[u8]) -> Result<Self> {
         let mut head: [u8; 8] = data.get(..8).ok_or_else(invalid)?.try_into().unwrap();
@@ -177,4 +167,100 @@ impl Header {
             swapped,
         })
     }
+}
+
+/// E-AC-3 frame geometry from the independent syncframe header (A/52 Annex E).
+#[derive(Clone, Copy)]
+pub struct EnhancedHeader {
+    pub bytes: usize,
+    pub rate: u32,
+    pub blocks: usize,
+    pub mode: u8,
+    pub lfe: bool,
+    pub stream_type: u8,
+    pub substream: u8,
+    pub swapped: bool,
+}
+impl EnhancedHeader {
+    pub fn canonical(self, data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+        canonical(data, self.bytes, self.swapped)
+    }
+    pub fn parse(b: &[u8]) -> Result<Self> {
+        let mut h: [u8; 6] = b
+            .get(..6)
+            .ok_or_else(|| Error::invalid_data("eac3", "short syncframe header"))?
+            .try_into()
+            .unwrap();
+        let swapped = h[..2] == [0x77, 0x0b];
+        if swapped {
+            for w in h.as_chunks_mut::<2>().0 {
+                w.swap(0, 1);
+            }
+        }
+        let bsid = h[5] >> 3;
+        let code = usize::from(h[4] >> 6);
+        let n = usize::from((h[4] >> 4) & 3);
+        let size = 2 * (1 + usize::from(u16::from_be_bytes([h[2] & 7, h[3]])));
+        if h[..2] != [0x0b, 0x77]
+            || !(11..=16).contains(&bsid)
+            || h[2] >> 6 == 3
+            || size < 8
+            || (code == 3 && n == 3)
+        {
+            return Err(Error::invalid_data(
+                "eac3",
+                "invalid enhanced syncframe header",
+            ));
+        }
+        Ok(Self {
+            bytes: size,
+            rate: if code == 3 { RATES[n] / 2 } else { RATES[code] },
+            blocks: if code == 3 { 6 } else { [1, 2, 3, 6][n] },
+            mode: (h[4] >> 1) & 7,
+            lfe: h[4] & 1 != 0,
+            stream_type: h[2] >> 6,
+            substream: (h[2] >> 3) & 7,
+            swapped,
+        })
+    }
+    pub fn params(self) -> AudioStreamParams {
+        let mut a = AudioStreamParams::new(
+            self.rate,
+            SampleFormat::F32Planar,
+            ChannelLayout::from_wav_channel_mask(
+                MASK[self.mode as usize] | if self.lfe { 8 } else { 0 },
+            ),
+        );
+        a.frame_size = self.blocks as u32 * 256;
+        a.bit_rate = (self.bytes as i64 * 8 * i64::from(self.rate)) / i64::from(a.frame_size);
+        a
+    }
+    /// (number of blocks, byte size before fractional-word adjustment), as in ac3enc.c.
+    pub fn encode_geometry(rate: u32, bitrate: u32) -> Result<(usize, usize)> {
+        for blocks in [6, 3, 2, 1] {
+            let samples = 256 * blocks;
+            if bitrate <= 2048 * rate / samples * 16 && bitrate >= rate.div_ceil(samples) * 16 {
+                let words = u64::from(bitrate / 16) * u64::from(samples) / u64::from(rate);
+                return Ok((blocks as usize, 2 * words as usize));
+            }
+        }
+        Err(Error::invalid_argument(
+            "eac3",
+            "bitrate outside the E-AC-3 frame-size range",
+        ))
+    }
+}
+
+fn canonical(data: &[u8], size: usize, swapped: bool) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if size != data.len() {
+        return Err(invalid());
+    }
+    if !swapped {
+        return Ok(std::borrow::Cow::Borrowed(data));
+    }
+    let mut bytes = data.to_vec();
+    for word in bytes.as_chunks_mut::<2>().0 {
+        word.swap(0, 1);
+    }
+    Ok(std::borrow::Cow::Owned(bytes))
 }

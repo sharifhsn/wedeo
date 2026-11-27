@@ -94,25 +94,29 @@ impl Default for Envelope {
 }
 pub(super) struct FrameEncoder {
     cfg: Config,
+    enhanced: bool,
+    blocks: usize,
     pub(super) spectra: Vec<[[f32; BINS]; BLOCKS]>,
     bands: Vec<Vec<Envelope>>,
     state: Box<Ac3State>,
     rematrix: [[bool; 4]; BLOCKS],
 }
 impl FrameEncoder {
-    pub(super) fn new(cfg: Config) -> Self {
+    pub(super) fn new(cfg: Config, enhanced: bool, blocks: usize) -> Self {
         let channels = cfg.layout().nb_channels as usize;
         let mut state = Box::<Ac3State>::default();
         state.sdcycod = 2;
         state.fdcycod = 1;
         state.sgaincod = 1;
-        state.dbpbcod = 3;
+        state.dbpbcod = if enhanced { 2 } else { 3 };
         state.floorcod = 7;
         Self {
             cfg,
+            enhanced,
+            blocks,
             rematrix: [[false; 4]; BLOCKS],
             spectra: vec![[[0.; BINS]; BLOCKS]; channels],
-            bands: vec![vec![Envelope::default(); BLOCKS]; channels],
+            bands: vec![vec![Envelope::default(); blocks]; channels],
             state,
         }
     }
@@ -126,7 +130,7 @@ impl FrameEncoder {
         let [left, right, ..] = self.spectra.as_mut_slice() else {
             unreachable!()
         };
-        for blk in 0..BLOCKS {
+        for blk in 0..self.blocks {
             for (band, range) in [(13, 25), (25, 37), (37, 61), (61, 253)]
                 .into_iter()
                 .enumerate()
@@ -170,7 +174,7 @@ impl FrameEncoder {
             }
             let mut anchors = vec![0];
             if !lfe && !stationary {
-                for blk in 1..BLOCKS {
+                for blk in 1..self.blocks {
                     let diff: u32 = (0..end)
                         .map(|k| u32::from(row[blk].exp[k].abs_diff(row[blk - 1].exp[k])))
                         .sum();
@@ -179,7 +183,7 @@ impl FrameEncoder {
                     }
                 }
             }
-            anchors.push(BLOCKS);
+            anchors.push(self.blocks);
             for range in anchors.windows(2) {
                 let (start, stop) = (range[0], range[1]);
                 let stride = if lfe || stop - start >= 4 {
@@ -247,7 +251,62 @@ impl FrameEncoder {
             }
         }
     }
-    fn header(&self, b: &mut BitWriter, large: bool) {
+    fn enhanced_header(&self, b: &mut BitWriter, size: usize, snr: u16, number: i64) {
+        b.write_u32(0x0b77, 16);
+        b.write_u32(0, 5); // independent program zero
+        b.write_u32((size / 2 - 1) as u32, 11);
+        b.write_u32(self.cfg.rate_code().into(), 2);
+        b.write_u32(
+            match self.blocks {
+                1 => 0,
+                2 => 1,
+                3 => 2,
+                _ => 3,
+            },
+            2,
+        );
+        b.write_u32(self.cfg.mode.into(), 3);
+        b.write_bit(self.cfg.lfe);
+        b.write_u32(16, 5);
+        b.write_u32(31, 5);
+        b.write_u32(0, 3); // compression, mixing and informational metadata
+        if self.blocks != 6 {
+            b.write_bit(number % 6 == 0);
+        }
+        b.write_bit(false); // additional BSI
+        if self.blocks == 6 {
+            b.write_bit(true);
+            b.write_bit(false);
+        } // explicit exponents, no AHT
+        b.write_u32(0, 10); // common frame SNR; implicit allocation, fast gain and dither
+        if self.cfg.mode > 1 {
+            b.write_u32(0, self.blocks as u32);
+        }
+        for blk in 0..self.blocks {
+            for row in &self.bands[..self.fbw()] {
+                b.write_u32(strategy(row[blk].stride), 2);
+            }
+        }
+        if self.cfg.lfe {
+            for band in &self.bands[self.fbw()] {
+                b.write_bit(band.stride != 0);
+            }
+        }
+        if self.blocks == 6 {
+            b.write_u32(0, 5 * self.fbw() as u32);
+        } else {
+            b.write_bit(false);
+        }
+        b.write_u32(u32::from(snr), 10);
+        if self.blocks > 1 {
+            b.write_bit(false);
+        }
+    }
+    fn header(&self, b: &mut BitWriter, large: bool, size: usize, snr: u16, number: i64) {
+        if self.enhanced {
+            self.enhanced_header(b, size, snr, number);
+            return;
+        }
         b.write_u32(0x0b77, 16);
         b.write_u32(0, 16);
         b.write_u32(u32::from(self.cfg.rate_code()), 2);
@@ -271,36 +330,37 @@ impl FrameEncoder {
     }
     fn block_header(&self, b: &mut BitWriter, blk: usize, width: u8, snr: u16) {
         let nf = self.fbw();
-        b.write_u32(0, nf as u32);
-        b.write_u32((1 << nf) - 1, nf as u32);
-        b.write_bit(false);
-        b.write_bit(blk == 0);
-        if blk == 0 {
+        if self.enhanced {
+            b.write_u32(0, 2);
+        }
+        // dynamic range and spectral extension
+        else {
+            b.write_u32(0, nf as u32);
+            b.write_u32((1 << nf) - 1, nf as u32);
             b.write_bit(false);
+            b.write_bit(blk == 0);
+            if blk == 0 {
+                b.write_bit(false);
+            }
         }
         if self.cfg.mode == 2 {
             let changed = blk == 0 || self.rematrix[blk] != self.rematrix[blk - 1];
-            b.write_bit(changed);
+            if !self.enhanced || blk > 0 {
+                b.write_bit(changed);
+            }
             if changed {
                 for v in self.rematrix[blk] {
                     b.write_bit(v);
                 }
             }
         }
-        for (ch, row) in self.bands.iter().enumerate() {
-            let stride = row[blk].stride;
-            if ch == nf {
-                b.write_bit(stride != 0);
-            } else {
-                b.write_u32(
-                    match stride {
-                        0 => 0,
-                        1 => 1,
-                        2 => 2,
-                        _ => 3,
-                    },
-                    2,
-                );
+        if !self.enhanced {
+            for (ch, row) in self.bands.iter().enumerate() {
+                if ch == nf {
+                    b.write_bit(row[blk].stride != 0);
+                } else {
+                    b.write_u32(strategy(row[blk].stride), 2);
+                }
             }
         }
         for row in &self.bands[..nf] {
@@ -320,6 +380,10 @@ impl FrameEncoder {
                 }
             }
         }
+        if self.enhanced {
+            b.write_bit(false);
+            return;
+        } // no converter SNR override
         b.write_bit(blk == 0);
         if blk == 0 {
             b.write_u32(2, 2);
@@ -368,7 +432,7 @@ impl FrameEncoder {
         }
         total
     }
-    pub(super) fn encode(&mut self, size: usize, large: bool) -> Result<Vec<u8>> {
+    pub(super) fn encode(&mut self, size: usize, large: bool, number: i64) -> Result<Vec<u8>> {
         let mut width = BANDWIDTH[self.fbw() - 1][self.cfg.rate_code() as usize]
             [self.cfg.bitrate_code() as usize];
         self.stereo_rematrix(73 + 3 * usize::from(width));
@@ -376,8 +440,8 @@ impl FrameEncoder {
         let budget = loop {
             self.prepare(width, stationary);
             let mut side = BitWriter::new();
-            self.header(&mut side, large);
-            for blk in 0..BLOCKS {
+            self.header(&mut side, large, size, 0, number);
+            for blk in 0..self.blocks {
                 self.block_header(&mut side, blk, width, 0);
             }
             if let Some(free) = (size * 8).checked_sub(side.bit_position() as usize + 18)
@@ -404,8 +468,8 @@ impl FrameEncoder {
             }
         }
         let mut b = BitWriter::new();
-        self.header(&mut b, large);
-        for blk in 0..BLOCKS {
+        self.header(&mut b, large, size, snr, number);
+        for blk in 0..self.blocks {
             self.block_header(&mut b, blk, width, snr);
             let mut words = Vec::new();
             let mut groups = [(0usize, 0u32); 3];
@@ -446,7 +510,7 @@ impl FrameEncoder {
         }
         let mut bytes = b.into_bytes();
         bytes.resize(size, 0);
-        write_checksums(&mut bytes);
+        write_checksums(&mut bytes, self.enhanced);
         Ok(bytes)
     }
 }
@@ -500,15 +564,20 @@ const fn crc_tables() -> ([u16; 256], [u16; 256]) {
     }
     (forward, backward)
 }
-fn write_checksums(frame: &mut [u8]) {
+fn write_checksums(frame: &mut [u8], enhanced: bool) {
     const TABLES: ([u16; 256], [u16; 256]) = crc_tables();
-    let middle = oxideav_ac3::crc::crc1_boundary_bytes(frame.len()).unwrap();
     let mut crc = 0u16;
-    for &byte in frame[2..middle].iter().rev() {
-        crc = (crc >> 8) ^ TABLES.1[(crc & 255) as usize] ^ (u16::from(byte) << 8);
-    }
-    frame[2..4].copy_from_slice(&crc.to_be_bytes());
-    crc = 0;
+    let middle = if enhanced {
+        2
+    } else {
+        let middle = oxideav_ac3::crc::crc1_boundary_bytes(frame.len()).unwrap();
+        for &byte in frame[2..middle].iter().rev() {
+            crc = (crc >> 8) ^ TABLES.1[(crc & 255) as usize] ^ (u16::from(byte) << 8);
+        }
+        frame[2..4].copy_from_slice(&crc.to_be_bytes());
+        crc = 0;
+        middle
+    };
     let end = frame.len() - 2;
     for &byte in &frame[middle..end] {
         crc = (crc << 8) ^ TABLES.0[((crc >> 8) as u8 ^ byte) as usize];
@@ -518,4 +587,13 @@ fn write_checksums(frame: &mut [u8]) {
         crc ^= 0x8005;
     }
     frame[end..].copy_from_slice(&crc.to_be_bytes());
+}
+
+fn strategy(stride: usize) -> u32 {
+    match stride {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        _ => 3,
+    }
 }

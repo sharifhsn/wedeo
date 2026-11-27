@@ -2274,7 +2274,7 @@ fn build_transcode_graph(
                             .iter()
                             .min_by_key(|r| r.abs_diff(ap.sample_rate))
                             .unwrap()
-                    } else if out_codec_id == CodecId::Ac3 {
+                    } else if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3) {
                         wedeo::syntax::ac3::Config::nearest_rate(ap.sample_rate)
                     } else if out_codec_id == CodecId::Aac {
                         *wedeo::syntax::aac::MPEG4_AUDIO_SAMPLE_RATES[..13]
@@ -2293,7 +2293,8 @@ fn build_transcode_graph(
                             && ap.channel_layout.nb_channels > 2
                         {
                             ChannelLayout::stereo()
-                        } else if out_codec_id == CodecId::Ac3 && ap.channel_layout.nb_channels > 6
+                        } else if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3)
+                            && ap.channel_layout.nb_channels > 6
                         {
                             ChannelLayout::from_wav_channel_mask(0x60f)
                         } else {
@@ -2390,7 +2391,7 @@ fn build_transcode_graph(
                     out_ap.frame_size = 1024;
                     out_ap.initial_padding = 1024;
                 }
-                if out_codec_id == CodecId::Ac3 {
+                if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3) {
                     let requested =
                         u32::try_from(req.audio_bitrate.unwrap_or(0)).map_err(|_| {
                             Error::invalid_argument("transcode", "invalid AC-3 bit rate")
@@ -2401,7 +2402,19 @@ fn build_transcode_graph(
                         requested,
                     )?;
                     out_ap.bit_rate = i64::from(cfg.bitrate());
-                    out_ap.frame_size = 1536;
+                    out_ap.frame_size = if out_codec_id == CodecId::Eac3 {
+                        if requested != 0 {
+                            out_ap.bit_rate = i64::from(requested);
+                        }
+                        wedeo::syntax::ac3::EnhancedHeader::encode_geometry(
+                            dst_sr,
+                            out_ap.bit_rate as u32,
+                        )?
+                        .0 as u32
+                            * 256
+                    } else {
+                        1536
+                    };
                     out_ap.initial_padding = 256;
                 }
                 if out_codec_id == CodecId::Alac {
@@ -3509,7 +3522,10 @@ fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleF
             _ => SampleFormat::S32,
         };
     }
-    if matches!(codec, CodecId::Ac3 | CodecId::Aac | CodecId::Mp3) {
+    if matches!(
+        codec,
+        CodecId::Ac3 | CodecId::Eac3 | CodecId::Aac | CodecId::Mp3
+    ) {
         return SampleFormat::F32;
     }
     if matches!(

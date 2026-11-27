@@ -116,7 +116,7 @@ impl MkvDemuxer {
             .tracks
             .iter()
             .filter(|t| {
-                matches!(t.codec_id, CodecId::WavPack | CodecId::Ac3)
+                matches!(t.codec_id, CodecId::WavPack | CodecId::Ac3 | CodecId::Eac3)
                     || (t.codec_id == CodecId::Aac
                         && t.params
                             .audio()
@@ -136,9 +136,14 @@ impl MkvDemuxer {
                     if track.codec_id == CodecId::Aac {
                         wedeo_syntax::aac::discover_sbr(a, packet.data.data());
                         waiting.swap_remove(i);
-                    } else if track.codec_id == CodecId::Ac3 {
-                        let header = wedeo_syntax::ac3::Header::parse(packet.data.data())?;
-                        let config = header.config.params();
+                    } else if matches!(track.codec_id, CodecId::Ac3 | CodecId::Eac3) {
+                        let config = if track.codec_id == CodecId::Eac3 {
+                            wedeo_syntax::ac3::EnhancedHeader::parse(packet.data.data())?.params()
+                        } else {
+                            wedeo_syntax::ac3::Header::parse(packet.data.data())?
+                                .config
+                                .params()
+                        };
                         a.format = config.format;
                         a.frame_size = config.frame_size;
                         a.sample_rate = config.sample_rate;
@@ -367,6 +372,7 @@ impl MkvDemuxer {
                     CodecId::Alac
                         | CodecId::Aac
                         | CodecId::Ac3
+                        | CodecId::Eac3
                         | CodecId::Flac
                         | CodecId::AdpcmMs
                         | CodecId::AdpcmImaWav
@@ -786,6 +792,7 @@ impl MkvDemuxer {
                         codec_id,
                         CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Eac3
                             | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
@@ -802,6 +809,7 @@ impl MkvDemuxer {
                         codec_id,
                         CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Eac3
                             | CodecId::Mp3
                             | CodecId::Mp2
                             | CodecId::AdpcmMs
@@ -1540,6 +1548,7 @@ impl MkvDemuxer {
                         | CodecId::Opus
                         | CodecId::Aac
                         | CodecId::Ac3
+                        | CodecId::Eac3
                         | CodecId::Mp3
                         | CodecId::Mp2
                         | CodecId::AdpcmMs
@@ -1753,6 +1762,7 @@ impl Demuxer for MkvDemuxer {
                 desc.codec_id,
                 CodecId::Aac
                     | CodecId::Ac3
+                    | CodecId::Eac3
                     | CodecId::Mp3
                     | CodecId::Mp2
                     | CodecId::AdpcmMs

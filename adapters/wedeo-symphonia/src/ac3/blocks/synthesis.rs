@@ -1,7 +1,7 @@
 // Portions adapted from oxideav-ac3 0.0.11, Copyright (c) 2026 Karpelès Lab Inc.
 // SPDX-License-Identifier: MIT. See LICENSE-OxideAV in this directory.
 use super::*;
-pub(super) fn synthesize(state: &mut Ac3State, bsi: &Bsi) {
+pub(super) fn synthesize(state: &mut Ac3State, bsi: &Signal) {
     let nfchans = bsi.nfchans as usize;
     let acmod = bsi.acmod;
 

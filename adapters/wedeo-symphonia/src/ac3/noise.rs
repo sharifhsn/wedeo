@@ -1,4 +1,5 @@
 //! AC-3 dithering in the zero-seed mode used by FFmpeg's float decoder.
+#[derive(Clone)]
 pub(super) struct Dither {
     history: [u32; 64],
     cursor: usize,

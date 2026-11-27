@@ -3,7 +3,7 @@
 use super::*;
 pub(super) fn unpack_mantissas(
     state: &mut Ac3State,
-    bsi: &Bsi,
+    bsi: &Signal,
     br: &mut BitReader,
     noise: &mut Dither,
 ) -> Result<()> {
