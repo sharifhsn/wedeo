@@ -1,6 +1,7 @@
 """Verify MPEG-TS AAC audio, packet clocks, PID mapping and the H.264 picture timeline."""
 import argparse
 import json
+from fractions import Fraction
 from pathlib import Path
 import subprocess
 import tempfile
@@ -77,18 +78,49 @@ def main():
             assert pcm(ff, remux, select=f"0:a:{i}") == pcm(ff, source_ts, select=f"0:a:{1-i}")
         # Compare all coded payloads and clocks with a separately authored MP4.
         asset = Path(__file__).resolve().parents[1]/"web/samples/h264_aac_320x240.mp4"
-        run(*ff, "-i", asset, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", source_ts)
+        run(*ff, "-stream_loop", "2", "-i", asset, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", source_ts)
         reference = root/"reference.mp4"
         run(*ff, "-i", source_ts, "-map", "0", "-c", "copy", reference)
         run(*wd, "-i", source_ts, "-map", "0", "-c", "copy", remux)
-        for kind in ("a", "v"):
-            def records(path):
-                return [(r["data_hash"],r.get("pts"),r.get("dts"),r.get("duration")) for r in packets(fp,path,select=kind)]
-            assert records(remux) == records(reference), kind
-        assert pcm(ff, remux) == pcm(ff, source_ts)
+        def tracks(path):
+            doc = json.loads(run(*fp, "-show_streams", "-show_packets", "-show_data_hash", "sha256", "-of", "json", path))
+            return [(Fraction(stream["time_base"]), [packet for packet in doc["packets"]
+                     if packet["stream_index"] == stream["index"]]) for stream in doc["streams"]]
+
+        reference_tracks = tracks(reference)
+        fragment = root/"fragment.mp4"
+        wire = run(*wd, "-i", source_ts, "-map", "0", "-c", "copy", "-f", "mp4", "pipe:1")
+        fragment.write_bytes(wire)
+        boxes = []
+        offset = 0
+        while offset < len(wire):
+            size = int.from_bytes(wire[offset:offset+4], "big")
+            assert 8 <= size <= len(wire)-offset
+            boxes.append(wire[offset+4:offset+8])
+            offset += size
+        assert boxes.count(b"moof") >= 3
+        reference_fragment = root/"reference-fragment.mp4"
+        reference_fragment.write_bytes(run(*ff, "-i", reference, "-map", "0", "-c", "copy", "-movflags",
+                                           "+empty_moov+frag_keyframe+default_base_moof", "-f", "mp4", "-"))
+        ref_fragment_tracks = tracks(reference_fragment)
+        shift = max(0, -min(tb*packets[0]["dts"] for tb,packets in reference_tracks))
+        assert shift > 0
+        for output, origin in ((remux, 0), (fragment, shift)):
+            native_tracks = tracks(output)
+            assert len(native_tracks) == len(reference_tracks) == 2
+            for idx, ((tb, expected), (actual_tb, actual)) in enumerate(zip(reference_tracks, native_tracks)):
+                assert len(actual) == len(expected)
+                # FFprobe reports picture durations in presentation order for
+                # classic MOV edits and from trun for fragmented video.
+                durations = ref_fragment_tracks[idx][1] if output == fragment and expected[0]["codec_type"] == "video" else expected
+                for src, dst, timing in zip(expected, actual, durations):
+                    assert src["data_hash"] == dst["data_hash"]
+                    assert all(dst[key]*actual_tb == src[key]*tb + origin for key in ("pts", "dts"))
+                    assert dst["duration"]*actual_tb == timing["duration"]*tb
+        assert pcm(ff, fragment) == pcm(ff, remux) == pcm(ff, source_ts)
         def pictures(path):
             return run(*ff,"-threads","1","-i",path,"-map","0:v:0","-fps_mode","passthrough","-f","rawvideo","-")
-        assert pictures(remux) == pictures(reference) == pictures(source_ts)
+        assert pictures(fragment) == pictures(remux) == pictures(reference) == pictures(source_ts)
         # Losing a whole TS packet must not yield a clean native verification receipt.
         wire = source_ts.read_bytes()
         units = [wire[i:i+188] for i in range(0,len(wire),188)]

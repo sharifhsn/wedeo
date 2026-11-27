@@ -76,7 +76,7 @@ pub struct FragmentSample {
 /// Per-track fragment buffer for fMP4 `traf` / `trun` generation.
 pub struct FragmentTrackData {
     pub track_id: u32,
-    pub base_decode_time: u64,
+    pub base_decode_time: i64,
     pub data_offset: i32,
     pub samples: Vec<FragmentSample>,
     pub payload: Vec<u8>,
@@ -96,6 +96,7 @@ pub struct Mp4Muxer {
     mdat_buf: Vec<u8>,
     // Fragmented MP4 state
     frag_seq: u32,
+    fragment_origin: Option<(i64, Rational)>,
     frag_tracks: Vec<FragmentTrackData>,
     frag_total_bytes: usize,
 }
@@ -114,6 +115,7 @@ impl Mp4Muxer {
             ftyp_len: 0,
             mdat_buf: Vec::new(),
             frag_seq: 0,
+            fragment_origin: None,
             frag_tracks: Vec::new(),
             frag_total_bytes: 0,
         }
@@ -125,11 +127,25 @@ impl Mp4Muxer {
 
     fn flush_fragment(&mut self) -> Result<()> {
         let mut active: Vec<FragmentTrackData> = Vec::new();
-        for ft in &mut self.frag_tracks {
+        for (ft, track) in self.frag_tracks.iter_mut().zip(&self.tracks) {
             if !ft.samples.is_empty() {
+                let time_base = Rational::new(1, track.timescale as i32);
+                let offset = self.fragment_origin.map_or(0, |(origin, tb)| {
+                    rescale_q(origin.saturating_neg(), tb, time_base)
+                });
+                let start = ft
+                    .base_decode_time
+                    .checked_add(offset)
+                    .filter(|&v| v >= 0)
+                    .ok_or_else(|| {
+                        Error::invalid_data(
+                            "mp4/muxer",
+                            "fragment decode time precedes established origin",
+                        )
+                    })?;
                 active.push(FragmentTrackData {
                     track_id: ft.track_id,
-                    base_decode_time: ft.base_decode_time,
+                    base_decode_time: start,
                     data_offset: 0,
                     samples: std::mem::take(&mut ft.samples),
                     payload: std::mem::take(&mut ft.payload),
@@ -767,8 +783,7 @@ impl Mp4Muxer {
         } else {
             duration
         };
-        let timed_video =
-            !self.fragmented && track.media_type == MediaType::Video && input_dts.is_some();
+        let timed_video = track.media_type == MediaType::Video && input_dts.is_some();
         if timed_video {
             let end = dts
                 .saturating_add(i64::from(cts_offset))
@@ -854,6 +869,22 @@ impl Mp4Muxer {
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
         if self.fragmented {
+            // tfdt is unsigned. Preserve the relative A/V presentation clock
+            // by shifting every track by the same negative decoder preroll.
+            if dts < 0
+                && self.fragment_origin.is_none_or(|(old, tb)| {
+                    i128::from(dts) * i128::from(tb.den)
+                        < i128::from(old) * i128::from(track_tb.den)
+                })
+            {
+                if self.frag_seq != 0 {
+                    return Err(Error::invalid_data(
+                        "mp4/muxer",
+                        "earlier decoder preroll after initial fragment",
+                    ));
+                }
+                self.fragment_origin = Some((dts, track_tb));
+            }
             let is_video_key = self.tracks[track_idx].media_type == MediaType::Video && is_key;
             if (is_video_key && self.frag_total_bytes > 0) || self.frag_total_bytes >= 1_048_576 {
                 self.flush_fragment()?;
@@ -861,7 +892,7 @@ impl Mp4Muxer {
 
             let ft = &mut self.frag_tracks[track_idx];
             if ft.samples.is_empty() {
-                ft.base_decode_time = dts.max(0) as u64;
+                ft.base_decode_time = dts;
             }
             ft.samples.push(FragmentSample {
                 duration,
