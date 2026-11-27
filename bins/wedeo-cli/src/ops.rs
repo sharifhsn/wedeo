@@ -4096,6 +4096,7 @@ impl LinkTags {
     }
 
     fn apply(&self, header: &mut ContainerHeader) -> Result<()> {
+        header.format_name = "ogg";
         if !self.preserve_global {
             header.metadata = Default::default();
         }
@@ -4191,6 +4192,30 @@ impl GraphNode for PacketTransformNode {
         item: GraphItem,
         _pool: &BufferPool,
     ) -> Result<Vec<(usize, GraphItem)>> {
+        if let Some(max) = self.max_packets
+            && self.sent_packets >= max
+        {
+            return Ok(Vec::new());
+        }
+        if let GraphItem::EmptyOggLink(mut link) = item {
+            if let Some((clip, zero_based)) = self.trim {
+                if !clip.contains(Timestamp::new(link.origin), link.time_base) {
+                    return Ok(Vec::new());
+                }
+                if zero_based && let Some(start) = clip.start.get() {
+                    link.origin = link.origin.saturating_sub(rescale_q(
+                        start,
+                        clip.time_base,
+                        link.time_base,
+                    ));
+                }
+            }
+            if let Some(tags) = &self.link_tags {
+                tags.apply(Arc::make_mut(&mut link.header))?;
+            }
+            link.track_id = self.target_track_id;
+            return Ok(vec![(0, GraphItem::EmptyOggLink(link))]);
+        }
         let GraphItem::Packet(mut pkt) = item else {
             return Err(Error::invalid_argument(
                 "packet_remap",
@@ -4201,15 +4226,9 @@ impl GraphNode for PacketTransformNode {
             for sd in &mut pkt.side_data {
                 if let wedeo::SideData::OggLink { header, .. } = sd {
                     let header = Arc::make_mut(header);
-                    header.format_name = "ogg";
                     tags.apply(header)?;
                 }
             }
-        }
-        if let Some(max) = self.max_packets
-            && self.sent_packets >= max
-        {
-            return Ok(Vec::new());
         }
         if let Some((clip, zero_based)) = self.trim {
             let ts = if pkt.pts.is_known() { pkt.pts } else { pkt.dts };

@@ -42,6 +42,48 @@ def headers_only(link):
     return prefix + eos
 
 
+def contents(link):
+    """Recover comments and coded packets, including streams FFprobe cannot open by themselves."""
+    packets = []
+    partial = bytearray()
+    for off, body, end in page_offsets(link):
+        pos = body
+        for length in link[off+27:body]:
+            partial.extend(link[pos:pos+length])
+            pos += length
+            if length < 255:
+                packets.append(bytes(partial))
+                partial.clear()
+        assert pos == end
+    assert not partial
+    if packets[0].startswith(b"OpusHead"):
+        comments, audio = packets[1][8:], packets[2:]
+    elif packets[0].startswith(b"\x01vorbis"):
+        comments, audio = packets[1][7:], packets[3:]
+    else:
+        assert packets[0].startswith(b"\x7fFLAC")
+        count = int.from_bytes(packets[0][7:9], "big")
+        comments = next(p[4:] for p in packets[1:1+count] if p[0] & 127 == 4)
+        audio = packets[1+count:]
+    pos = 4 + int.from_bytes(comments[:4], "little")
+    count = int.from_bytes(comments[pos:pos+4], "little")
+    pos += 4
+    tags = {}
+    for _ in range(count):
+        length = int.from_bytes(comments[pos:pos+4], "little")
+        key, value = comments[pos+4:pos+4+length].decode().split("=", 1)
+        tags[key.lower()] = value
+        pos += 4 + length
+    if not audio:
+        for off, _, end in page_offsets(link):
+            page = bytearray(link[off:end])
+            expected = int.from_bytes(page[22:26], "little")
+            page[22:26] = bytes(4)
+            assert checksum(page) == expected
+        assert page[5] & 4 and page[26] == 0
+    return tags, audio
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", required=True, type=Path)
@@ -108,13 +150,28 @@ def main():
                 assert peak <= 2, peak
                 print("Opus signed-16 peak differences: FFmpeg native", max(abs(x-y) for x, y in zip(a, b)),
                       "and libopus", peak)
-            empty = headers_only(links[1])
-            expected_short = decode(wd, links[0], fmt) + decode(wd, links[2], fmt)
-            for pieces in ([empty, links[0], links[2]], [links[0], empty, links[2]], [links[0], links[2], empty]):
+            empty = [headers_only(link) for link in links]
+            decoded = [decode(wd, link, fmt) for link in links]
+            for order in ((1, 0, 2), (0, 1, 2), (0, 2, 1)):
+                pieces = [empty[i] if i == 1 else links[i] for i in order]
+                expected_short = b"".join(decoded[i] for i in order if i != 1)
+                assert decode(wd, b"".join(pieces), fmt) == expected_short
+            for pieces in ([links[0], empty[1], links[2]], [links[0], empty[1], empty[2]],
+                           [empty[0], empty[1], links[2]], empty):
                 wire = b"".join(pieces)
                 out.write_bytes(wire)
-                assert decode(wd, wire, fmt) == expected_short
+                records = list(map(contents, pieces))
+                expected_short = b"".join(pcm for pcm, (_, audio) in zip(decoded, records) if audio)
                 assert run(*wd, "-i", out, "-f", fmt, "-") == expected_short
+                for pipe in (False, True):
+                    copy = root / "empty-copy.ogg"
+                    options = ["-i", "pipe:0" if pipe else out, "-c:a", "copy", "-metadata:s:a",
+                               "language=fra", "-f", "ogg", "pipe:1" if pipe else copy]
+                    result = run(*wd, *options, data=wire if pipe else None)
+                    data = result if pipe else copy.read_bytes()
+                    copied = list(map(contents, split_links(data)))
+                    assert copied == [(dict(tags, language="fra"), audio) for tags, audio in records], codec
+                    assert decode(wd, data, fmt) == expected_short
             payloads = [packets(link) for link in links]
             for pipe in (False, True):
                 input_args = ["-i", "pipe:0" if pipe else chain]

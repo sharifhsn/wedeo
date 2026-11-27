@@ -35,10 +35,47 @@ pub struct DemuxerDescriptor {
     pub mime_types: &'static [&'static str],
 }
 
+/// A replacement Ogg logical stream with initialization and comments but no audio packets.
+#[derive(Clone, Debug)]
+pub struct EmptyOggLink {
+    pub header: Arc<ContainerHeader>,
+    pub track_id: TrackId,
+    pub origin: i64,
+    pub time_base: crate::Rational,
+}
+
+/// Ordered input to remuxing. Container-only events contribute no packet or decoded unit.
+pub enum DemuxItem {
+    Packet(Packet),
+    EmptyOggLink(EmptyOggLink),
+}
+
+impl DemuxItem {
+    /// Packet-only consumers skip metadata-only links, including at the end of a file.
+    pub fn next_packet(demux: &mut dyn Demuxer) -> Result<RecvStatus<Packet>> {
+        loop {
+            return Ok(match demux.read_item()? {
+                RecvStatus::Ready(Self::Packet(p)) => RecvStatus::Ready(p),
+                RecvStatus::Ready(Self::EmptyOggLink(_)) => continue,
+                RecvStatus::NeedMore => RecvStatus::NeedMore,
+                RecvStatus::Eof => RecvStatus::Eof,
+            });
+        }
+    }
+}
+
 /// Container demuxer owning its `ByteSource` cleanly (no borrowed-I/O `DeadIo` hacks).
 pub trait Demuxer: Send {
     fn header(&self) -> &ContainerHeader;
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>>;
+    /// Deliver container events in physical order alongside the ordinary packets.
+    fn read_item(&mut self) -> Result<RecvStatus<DemuxItem>> {
+        Ok(match self.read_packet()? {
+            RecvStatus::Ready(p) => RecvStatus::Ready(DemuxItem::Packet(p)),
+            RecvStatus::NeedMore => RecvStatus::NeedMore,
+            RecvStatus::Eof => RecvStatus::Eof,
+        })
+    }
     fn seek(&mut self, target: SeekTarget) -> Result<()>;
     /// Before reading an edit-preserving remux, expose the stored packets and
     /// original container edits for this track. Ordinary streams need no change.
@@ -112,6 +149,12 @@ pub struct MuxerDescriptor {
 pub trait Muxer: Send {
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()>;
     fn write_packet(&mut self, pkt: &Packet) -> Result<()>;
+    fn write_empty_ogg_link(&mut self, _link: &EmptyOggLink) -> Result<()> {
+        Err(crate::Error::unsupported(
+            "muxer",
+            "packet copy to this container cannot preserve Ogg link boundaries; copy to Ogg or encode the audio",
+        ))
+    }
     fn finalize(self: Box<Self>) -> Result<()>;
 }
 

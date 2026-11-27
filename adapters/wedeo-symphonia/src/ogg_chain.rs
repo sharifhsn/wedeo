@@ -475,6 +475,9 @@ impl Demuxer for Chain {
         }
     }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        DemuxItem::next_packet(self)
+    }
+    fn read_item(&mut self) -> Result<RecvStatus<DemuxItem>> {
         if self.done {
             return Ok(RecvStatus::Eof);
         }
@@ -521,10 +524,19 @@ impl Demuxer for Chain {
                             origin: self.base,
                         });
                     }
-                    return Ok(RecvStatus::Ready(p));
+                    return Ok(RecvStatus::Ready(DemuxItem::Packet(p)));
                 }
                 RecvStatus::NeedMore => return Ok(RecvStatus::NeedMore),
                 RecvStatus::Eof => {
+                    if let Some(header) = self.mark.take() {
+                        let track = &self.header.tracks[0];
+                        return Ok(RecvStatus::Ready(DemuxItem::EmptyOggLink(EmptyOggLink {
+                            header,
+                            track_id: track.id,
+                            origin: self.base,
+                            time_base: track.time_base,
+                        })));
+                    }
                     self.health.merge(self.inner.health());
                     if matches!(self.source, Source::File { .. })
                         && self.link == self.completed.len()

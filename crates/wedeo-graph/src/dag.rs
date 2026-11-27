@@ -26,22 +26,40 @@ use crate::filter::{AudioFilter, VideoFilter, WgslFilter};
 /// Unified item flowing along edges in a [`CompiledGraph`].
 #[derive(Debug, Clone)]
 pub enum GraphItem {
+    EmptyOggLink(wedeo_core::EmptyOggLink),
     Packet(Packet),
     Unit(MediaUnit),
 }
 
+impl From<wedeo_core::DemuxItem> for GraphItem {
+    fn from(item: wedeo_core::DemuxItem) -> Self {
+        match item {
+            wedeo_core::DemuxItem::Packet(packet) => Self::Packet(packet),
+            wedeo_core::DemuxItem::EmptyOggLink(link) => Self::EmptyOggLink(link),
+        }
+    }
+}
+
 impl GraphItem {
+    pub fn encoded_track(&self) -> Option<TrackId> {
+        match self {
+            Self::Packet(p) => Some(p.track_id),
+            Self::EmptyOggLink(link) => Some(link.track_id),
+            Self::Unit(_) => None,
+        }
+    }
+
     pub fn into_packet(self) -> Option<Packet> {
         match self {
             Self::Packet(p) => Some(p),
-            Self::Unit(_) => None,
+            _ => None,
         }
     }
 
     pub fn into_unit(self) -> Option<MediaUnit> {
         match self {
             Self::Unit(u) => Some(u),
-            Self::Packet(_) => None,
+            _ => None,
         }
     }
 
@@ -324,14 +342,14 @@ impl GraphNode for DemuxerNode {
 
     fn pull(&mut self, _pool: &BufferPool) -> Result<RecvStatus<(usize, GraphItem)>> {
         loop {
-            match self.demuxer.read_packet()? {
-                RecvStatus::Ready(pkt) => {
-                    if let Some(port) = self.track_ids.iter().position(|&id| id == pkt.track_id) {
-                        return Ok(RecvStatus::Ready((port, GraphItem::Packet(pkt))));
-                    }
-                }
+            let item = match self.demuxer.read_item()? {
+                RecvStatus::Ready(item) => GraphItem::from(item),
                 RecvStatus::NeedMore => return Ok(RecvStatus::NeedMore),
                 RecvStatus::Eof => return Ok(RecvStatus::Eof),
+            };
+            let track = item.encoded_track();
+            if let Some(port) = self.track_ids.iter().position(|id| Some(*id) == track) {
+                return Ok(RecvStatus::Ready((port, item)));
             }
         }
     }
@@ -390,14 +408,22 @@ impl GraphNode for MuxerNode {
         item: GraphItem,
         _pool: &BufferPool,
     ) -> Result<Vec<(usize, GraphItem)>> {
+        let Some(muxer) = self.muxer.as_mut() else {
+            return Err(Error::internal("muxer_node", "Muxer already finalized"));
+        };
+        if !self.header_written {
+            muxer.write_header(&self.header)?;
+            self.header_written = true;
+        }
+        if let GraphItem::EmptyOggLink(link) = item {
+            muxer.write_empty_ogg_link(&link)?;
+            return Ok(Vec::new());
+        }
         let GraphItem::Packet(pkt) = item else {
             return Err(Error::invalid_argument(
                 "muxer_node",
                 "MuxerNode expects GraphItem::Packet inputs",
             ));
-        };
-        let Some(muxer) = self.muxer.as_mut() else {
-            return Err(Error::internal("muxer_node", "Muxer already finalized"));
         };
         if !matches!(self.header.format_name, "ogg" | "oga" | "opus")
             && pkt
@@ -409,10 +435,6 @@ impl GraphNode for MuxerNode {
                 "muxer_node",
                 "packet copy to this container cannot preserve Ogg link boundaries; copy to Ogg or encode the audio",
             ));
-        }
-        if !self.header_written {
-            muxer.write_header(&self.header)?;
-            self.header_written = true;
         }
         self.packets_written += if let Some(queue) = &mut self.interleave {
             queue.push(pkt, muxer.as_mut())?
@@ -501,6 +523,9 @@ impl GraphNode for DecoderNode {
         item: GraphItem,
         _pool: &BufferPool,
     ) -> Result<Vec<(usize, GraphItem)>> {
+        if matches!(item, GraphItem::EmptyOggLink(_)) {
+            return Ok(Vec::new());
+        }
         let GraphItem::Packet(pkt) = item else {
             return Err(Error::invalid_argument(
                 "decoder_node",
@@ -991,6 +1016,9 @@ impl GraphNode for BsfNode {
         item: GraphItem,
         _pool: &BufferPool,
     ) -> Result<Vec<(usize, GraphItem)>> {
+        if matches!(item, GraphItem::EmptyOggLink(_)) {
+            return Ok(vec![(0, item)]);
+        }
         let GraphItem::Packet(mut pkt) = item else {
             return Err(Error::invalid_argument(
                 "bsf_node",
@@ -2449,6 +2477,7 @@ impl CompiledGraph {
         match item {
             GraphItem::Packet(_) => *packets += 1,
             GraphItem::Unit(_) => *units += 1,
+            GraphItem::EmptyOggLink(_) => {}
         }
     }
 

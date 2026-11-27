@@ -225,33 +225,17 @@ impl Muxer for Writer {
         }
         Ok(())
     }
+    fn write_empty_ogg_link(&mut self, link: &EmptyOggLink) -> Result<()> {
+        self.replace_link(&link.header, link.track_id, link.origin)?;
+        // This complete link has no subsequent payload to trigger an EOS write.
+        self.finish_link()
+    }
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
         if let Some((header, origin)) = p.side_data.iter().find_map(|s| match s {
             SideData::OggLink { header, origin } => Some((header, *origin)),
             _ => None,
         }) {
-            if self.tracks.len() != 1 {
-                return Err(Error::unsupported(
-                    "ogg",
-                    "a chained packet copy requires a single output track",
-                ));
-            }
-            self.finish_link()?;
-            self.tracks.clear();
-            // A finished ogg::PacketWriter retains per-serial page buffers.
-            // Reuse only its byte sink so streaming memory is bounded per link.
-            let previous = self.out.take().unwrap();
-            self.out = Some(PacketWriter::new(previous.into_inner()));
-            let mut next = (**header).clone();
-            let [track] = next.tracks.as_mut_slice() else {
-                return Err(Error::invalid_data(
-                    "ogg",
-                    "expected one logical track in replacement link",
-                ));
-            };
-            track.id = p.track_id;
-            self.write_header(&next)?;
-            self.link_origin = origin;
+            self.replace_link(header, p.track_id, origin)?;
         }
         let out = self.out.as_mut().unwrap();
         let t = self
@@ -378,6 +362,30 @@ impl Muxer for Writer {
     }
 }
 impl Writer {
+    fn replace_link(&mut self, header: &ContainerHeader, id: TrackId, origin: i64) -> Result<()> {
+        if self.tracks.len() > 1 {
+            return Err(Error::unsupported(
+                "ogg",
+                "a chained packet copy requires a single output track",
+            ));
+        }
+        let mut next = header.clone();
+        let [track] = next.tracks.as_mut_slice() else {
+            return Err(Error::invalid_data(
+                "ogg",
+                "expected one logical track in replacement link",
+            ));
+        };
+        track.id = id;
+        self.finish_link()?;
+        // A finished ogg::PacketWriter retains per-serial page buffers.
+        // Reuse only its byte sink so streaming memory is bounded per link.
+        let previous = self.out.take().unwrap();
+        self.out = Some(PacketWriter::new(previous.into_inner()));
+        self.write_header(&next)?;
+        self.link_origin = origin;
+        Ok(())
+    }
     fn finish_link(&mut self) -> Result<()> {
         let out = self.out.as_mut().unwrap();
         use symphonia::core::{checksum::Crc32, io::Monitor};
@@ -418,6 +426,7 @@ impl Writer {
                 dst.seek(std::io::SeekFrom::Start(end)).map_err(io)?;
             }
         }
+        self.tracks.clear();
         out.inner_mut().flush().map_err(io)
     }
 }

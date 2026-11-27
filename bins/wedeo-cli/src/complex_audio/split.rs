@@ -11,8 +11,8 @@ enum Reader {
 impl Reader {
     fn next(&mut self) -> Result<RecvStatus<GraphItem>> {
         match self {
-            Self::Packets(demux) => Ok(match demux.read_packet()? {
-                RecvStatus::Ready(packet) => RecvStatus::Ready(GraphItem::Packet(packet)),
+            Self::Packets(demux) => Ok(match demux.read_item()? {
+                RecvStatus::Ready(item) => RecvStatus::Ready(GraphItem::from(item)),
                 RecvStatus::NeedMore => RecvStatus::NeedMore,
                 RecvStatus::Eof => RecvStatus::Eof,
             }),
@@ -143,10 +143,7 @@ impl GraphNode for Output {
                     break;
                 }
             };
-            let track = match &item {
-                GraphItem::Packet(p) => Some(p.track_id),
-                _ => None,
-            };
+            let track = item.encoded_track();
             let mut wanted = None;
             for (index, lane) in s.lanes.iter_mut().enumerate() {
                 let Some(lane) = lane else { continue };

@@ -204,8 +204,20 @@ impl Demuxer for Shifted {
         &self.header
     }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        let mut status = self.demux.read_packet()?;
-        if let RecvStatus::Ready(p) = &mut status
+        DemuxItem::next_packet(self)
+    }
+    fn read_item(&mut self) -> Result<RecvStatus<DemuxItem>> {
+        let mut status = self.demux.read_item()?;
+        if let RecvStatus::Ready(DemuxItem::EmptyOggLink(link)) = &mut status
+            && let Some(&(_, ticks, tb)) =
+                self.shifts.iter().find(|(id, _, _)| *id == link.track_id)
+        {
+            link.origin = link
+                .origin
+                .checked_add(rescale_q(ticks, tb, link.time_base))
+                .ok_or_else(|| Error::invalid_data("input clock", "link timestamp overflow"))?;
+        }
+        if let RecvStatus::Ready(DemuxItem::Packet(p)) = &mut status
             && let Some(&(_, ticks, tb)) = self.shifts.iter().find(|(id, _, _)| *id == p.track_id)
         {
             let shift = rescale_q(ticks, tb, p.time_base);
