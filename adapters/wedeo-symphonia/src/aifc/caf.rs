@@ -1,33 +1,45 @@
 use super::*;
 
-// CAF AppleIMA4 has fixed-size packets. Symphonia 0.5 identifies it as IMA
+// Fixed-size CAF audio packets. Symphonia 0.5 identifies it as IMA
 // WAV and counts its 64-sample packets as single PCM frames.
 pub(super) struct CafIma4;
 impl DemuxerFactory for CafIma4 {
     fn descriptor(&self) -> &DemuxerDescriptor {
         &DemuxerDescriptor {
             name: "caf_ima4",
-            long_name: "Core Audio Format (Apple IMA4 and signed 8-bit PCM)",
+            long_name: "Core Audio Format (PCM and ADPCM)",
             extensions: &["caf"],
             mime_types: &["audio/x-caf"],
         }
     }
     fn probe(&self, bytes: &[u8], _: Option<&str>) -> u8 {
+        let word = |i| {
+            bytes
+                .get(i..i + 4)
+                .and_then(|b| b.try_into().ok())
+                .map(u32::from_be_bytes)
+        };
+        let pcm = bytes.get(28..32) == Some(b"lpcm")
+            && word(40) == Some(1)
+            && matches!(word(44), Some(1..=64))
+            && matches!(
+                (word(32), word(48)),
+                (Some(0 | 2), Some(8 | 16 | 24 | 32)) | (Some(1 | 3), Some(32 | 64))
+            );
         if bytes.starts_with(b"caff\x00\x01")
             && bytes.get(8..20) == Some(b"desc\0\0\0\0\0\0\0\x20")
-            && (matches!(
-                bytes.get(28..32),
-                Some(b"ima4" | b"ms\x00\x02" | b"ms\x00\x11")
-            ) || (bytes.get(28..32) == Some(b"lpcm")
-                && bytes.get(48..52) == Some(&8u32.to_be_bytes())
-                && bytes.get(35).is_some_and(|b| b & 1 == 0)))
+            && (pcm
+                || matches!(
+                    bytes.get(28..32),
+                    Some(b"ima4" | b"ms\x00\x02" | b"ms\x00\x11")
+                ))
         {
             100
         } else {
             0
         }
     }
-    fn open(&self, source: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+    fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         let mut source = BufByteSource::new(source);
         let mut desc = [0; 52];
         source.read_exact(&mut desc).map_err(io_error)?;
@@ -68,7 +80,33 @@ impl DemuxerFactory for CafIma4 {
                     align,
                 )
             }
-            _ => (CodecId::PcmS8, 1, 8, SampleFormat::U8, channels),
+            b"lpcm" => {
+                let bits = word(48);
+                let (id, fmt) = match (bits, word(32)) {
+                    (8, 0 | 2) => (CodecId::PcmS8, SampleFormat::U8),
+                    (16, 0) => (CodecId::PcmS16be, SampleFormat::S16),
+                    (16, 2) => (CodecId::PcmS16le, SampleFormat::S16),
+                    (24, 0) => (CodecId::PcmS24be, SampleFormat::S32),
+                    (24, 2) => (CodecId::PcmS24le, SampleFormat::S32),
+                    (32, 0) => (CodecId::PcmS32be, SampleFormat::S32),
+                    (32, 2) => (CodecId::PcmS32le, SampleFormat::S32),
+                    (32, 1) => (CodecId::PcmF32be, SampleFormat::F32),
+                    (32, 3) => (CodecId::PcmF32le, SampleFormat::F32),
+                    (64, 1) => (CodecId::PcmF64be, SampleFormat::F64),
+                    (64, 3) => (CodecId::PcmF64le, SampleFormat::F64),
+                    _ => return Err(invalid("invalid CAF PCM description")),
+                };
+                (
+                    id,
+                    1,
+                    bits,
+                    fmt,
+                    channels
+                        .checked_mul(bits / 8)
+                        .ok_or_else(|| invalid("CAF PCM block size overflow"))?,
+                )
+            }
+            _ => return Err(invalid("unsupported fixed-size CAF codec")),
         };
         if !(1.0..=f64::from(i32::MAX)).contains(&rate)
             || !(1..=64).contains(&channels)
@@ -143,11 +181,11 @@ impl DemuxerFactory for CafIma4 {
                         return Err(Error::unsupported("caf", "invalid CAF packet remainder"));
                     }
                 }
-                b"chan" if len >= 12 => {
-                    let tag = source.read_u32be().map_err(io_error)?;
-                    let mask = source.read_u32be().map_err(io_error)?;
-                    if tag == 0x10000 && mask.count_ones() == channels && mask & !0x3ffff == 0 {
-                        layout = ChannelLayout::from_wav_channel_mask(mask);
+                b"chan" if (12..=12 + 20 * u64::from(channels)).contains(&len) => {
+                    let mut data = vec![0; len as usize];
+                    source.read_exact(&mut data).map_err(io_error)?;
+                    if let Some(declared) = wedeo_syntax::apple_channels::read(&data, channels) {
+                        layout = declared;
                         inferred_layout = false;
                     }
                 }
@@ -188,6 +226,12 @@ impl DemuxerFactory for CafIma4 {
         }
         if source.is_seekable() {
             source.seek_abs(start).map_err(io_error)?;
+        }
+        if source.is_seekable() && &desc[28..32] == b"lpcm" && codec != CodecId::PcmS8 {
+            source.seek_abs(0).map_err(io_error)?;
+            let mut demux = crate::demuxer::SymphoniaDemuxer::open(Box::new(source), policy)?;
+            demux.set_container_layout((!inferred_layout).then_some(layout));
+            return Ok(Box::new(demux));
         }
         let tb = Rational::new(1, rate as i32);
         let mut ap = AudioStreamParams::new(rate, format, layout);

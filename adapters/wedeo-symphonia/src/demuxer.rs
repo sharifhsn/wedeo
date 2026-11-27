@@ -334,6 +334,16 @@ pub struct SymphoniaDemuxer {
 }
 
 impl SymphoniaDemuxer {
+    pub(crate) fn set_container_layout(&mut self, layout: Option<ChannelLayout>) {
+        if let [track] = self.header.tracks.as_mut_slice()
+            && let StreamParams::Audio(a) = &mut track.params
+        {
+            a.channel_layout_is_guess = layout.is_none();
+            if let Some(layout) = layout {
+                a.channel_layout = layout;
+            }
+        }
+    }
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
         let is_seekable = source.is_seekable();
         let forward_ends = (!is_seekable).then(SharedEnds::default);

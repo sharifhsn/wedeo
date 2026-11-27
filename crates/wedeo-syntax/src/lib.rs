@@ -12,6 +12,7 @@ pub mod ac3;
 pub mod adpcm;
 #[cfg(feature = "alac")]
 pub mod alac;
+pub mod apple_channels;
 #[cfg(feature = "flac")]
 pub mod flac;
 pub mod raw;

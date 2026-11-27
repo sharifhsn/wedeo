@@ -2,6 +2,7 @@
 //! samples; the codec graph gets the same packet bytes as libavformat.
 mod caf;
 mod caf_writer;
+mod chan_reader;
 mod writer;
 
 use std::io::{self, Read, Seek, SeekFrom};
@@ -75,32 +76,27 @@ impl Reader {
     fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         let seekable = source.is_seekable();
         let mut source = Source(BufByteSource::new(source));
-        let mut r = if seekable {
-            AifcReader::new(&mut source)
-        } else {
-            AifcReader::new_single_pass(&mut source)
-        }
-        .map_err(aiff_error)?;
-        let info = r.info();
-        let start = r.get_mut().0.tell();
-        // Keep Symphonia's existing AIFF-C track and metadata handling for
-        // seekable files with codecs it already supports.
-        if seekable
-            && info.sample_format != FileFormat::CompressedIma4
-            && legacy_pcm(info.comm_compression_type)
-        {
-            let src = r.into_inner();
-            src.0.seek_abs(0).map_err(io_error)?;
-            return Ok(Box::new(crate::demuxer::SymphoniaDemuxer::open(
-                Box::new(source.0),
-                policy,
-            )?));
-        }
         let mut header = ContainerHeader::new("aiff");
-        if seekable {
+        let (info, start, chan) = if seekable {
+            let mut r = AifcReader::new(&mut source).map_err(aiff_error)?;
+            let info = r.info();
+            let start = r.get_mut().0.tell();
+            let mut chan = Vec::new();
             let mut it = r.chunks().map_err(aiff_error)?;
             while let Some(item) = it.next() {
                 let chunk = item.map_err(aiff_error)?;
+                if &chunk.id == b"CHAN"
+                    && (12..=12 + 20 * u32::from(info.channels as u16)).contains(&chunk.size)
+                {
+                    chan.resize(chunk.size as usize, 0);
+                    it.read_data(&chunk, &mut chan).map_err(aiff_error)?;
+                    continue;
+                }
+                if info.sample_format != FileFormat::CompressedIma4
+                    && legacy_pcm(info.comm_compression_type)
+                {
+                    continue;
+                }
                 let key = match &chunk.id {
                     b"NAME" => "title",
                     b"AUTH" => "author",
@@ -118,6 +114,22 @@ impl Reader {
                     .set(key, String::from_utf8_lossy(&data).trim_end_matches('\0'));
             }
             r.into_inner().0.seek_abs(start).map_err(io_error)?;
+            (info, start, chan)
+        } else {
+            let mut observed = chan_reader::ChanReader::new(&mut source);
+            let r = AifcReader::new_single_pass(&mut observed).map_err(aiff_error)?;
+            let info = r.info();
+            (info, observed.source.0.tell(), observed.data)
+        };
+        let layout = wedeo_syntax::apple_channels::read(&chan, info.channels as u32);
+        if seekable
+            && info.sample_format != FileFormat::CompressedIma4
+            && legacy_pcm(info.comm_compression_type)
+        {
+            source.0.seek_abs(0).map_err(io_error)?;
+            let mut demux = crate::demuxer::SymphoniaDemuxer::open(Box::new(source.0), policy)?;
+            demux.set_container_layout(layout);
+            return Ok(Box::new(demux));
         }
         let rate = info.sample_rate.round();
         if !(1.0..=i32::MAX as f64).contains(&rate) {
@@ -128,9 +140,13 @@ impl Reader {
         let (id, format, bytes) = codec(&info)?;
         let align = bytes * channels;
         let frames = if id == CodecId::AdpcmImaQt { 64 } else { 1 };
-        let mut audio =
-            AudioStreamParams::new(rate, format, ChannelLayout::default_for_count(channels));
-        audio.channel_layout_is_guess = true;
+        let inferred = layout.is_none();
+        let mut audio = AudioStreamParams::new(
+            rate,
+            format,
+            layout.unwrap_or_else(|| ChannelLayout::default_for_count(channels)),
+        );
+        audio.channel_layout_is_guess = inferred;
         audio.frame_size = frames;
         audio.block_align = align;
         audio.bits_per_coded_sample = if frames == 64 { 4 } else { bytes * 8 };
@@ -293,32 +309,16 @@ impl DemuxerFactory for Factory {
         &DemuxerDescriptor {
             name: "aifc",
             long_name: "Audio Interchange File Format (compressed)",
-            extensions: &["aifc"],
+            extensions: &["aiff", "aif", "aifc"],
             mime_types: &["audio/aiff"],
         }
     }
     fn probe(&self, head: &[u8], _: Option<&str>) -> u8 {
-        if !head.starts_with(b"FORM") || head.get(8..12) != Some(b"AIFC") {
+        if !head.starts_with(b"FORM") || !matches!(head.get(8..12), Some(b"AIFF" | b"AIFC")) {
             return 0;
         }
-        // Leave already-supported AIFC files on their existing Symphonia
-        // reader, including pipes. Late COMM chunks need the full IFF walk.
-        let mut chunks = &head[12..];
-        while let Some((chunk, rest)) = chunks.split_at_checked(8) {
-            let size = u32::from_be_bytes(chunk[4..].try_into().unwrap()) as usize;
-            if chunk.starts_with(b"COMM") {
-                if let Some(tag) = rest.get(18..22)
-                    && legacy_pcm(tag.try_into().unwrap())
-                {
-                    return 0;
-                }
-                break;
-            }
-            let Some(tail) = size.checked_add(size % 2).and_then(|skip| rest.get(skip..)) else {
-                break;
-            };
-            chunks = tail;
-        }
+        // Read the channel declaration even for legacy PCM. Seekable legacy
+        // streams retain Symphonia's packet reader and container metadata.
         95
     }
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {

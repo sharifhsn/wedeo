@@ -102,6 +102,30 @@ def main():
               "-c:v","copy","-c:a","pcm_s16le","-ch_layout:a","mono","-ch_layout:1","stereo"]
         got=compare(opts,two.read_bytes())
         assert [s["channels"] for s in inspect(got) if "channels" in s]==[2,1]
+        for fmt, layout, count in [("mov","7.2.3",12),("mov","FR+FL",2),
+                                   ("aiff","quad(side)",4),("caf","5.1(side)",6)]:
+            source("stereo" if count==2 else layout,count)
+            src=root/"apple"
+            for exe in (ff, wd):
+                flags=["-movflags","+faststart"] if fmt=="mov" and exe==ff else []
+                run(*exe,"-ch_layout",layout,"-i",wav,"-c:a","pcm_s16le",*flags,"-f",fmt,src)
+                expected=inspect(src)[0]["channel_layout"]
+                for inp in (src,"pipe:0"):
+                    data=src.read_bytes() if inp=="pipe:0" else None
+                    got=root/"positions.mp4"
+                    run(*wd,"-guess_layout_max","0","-i",inp,"-c:a","pcm_s16le",got,data=data)
+                    assert inspect(got)[0]["channel_layout"]==expected and decode(got,0)==decode(src,0)
+        # AAC carries speaker roles in its access units and configuration. A
+        # same-count demuxer hint cannot reverse a decoded stereo soundtrack.
+        source("stereo",2)
+        coded=root/"coded.mp4"
+        run(*ff,"-i",wav,"-c:a","aac",coded)
+        for exe in (wd,ff):
+            control=root/"control.mp4"
+            override=root/"override.mp4"
+            run(*exe,"-i",coded,"-c:a","pcm_s16le",control)
+            run(*exe,"-ch_layout","FR+FL","-i",coded,"-c:a","pcm_s16le",override)
+            assert inspect(override)==inspect(control) and decode(override,0)==decode(control,0)
         for opts in [["-ch_layout","5.1","-i",wav],["-ch_layout","unknown","-i",wav],
                      ["-i",wav,"-ch_layout:a:0","unknown"]]:
             for exe in [wd,ff]:

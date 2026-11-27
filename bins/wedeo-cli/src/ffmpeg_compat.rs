@@ -124,10 +124,11 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
             | "-nostats" | "-copyts" | "-start_at_zero" | "-shortest" | "-fix_sub_duration"
             | "-bitexact" | "-accurate_seek" | "-noaccurate_seek" | "-copyinkf" | "-re" => {}
-            flag if matches!(
-                flag.trim_start_matches('-').split(':').next(),
-                Some("ch_layout" | "channel_layout" | "guess_layout_max")
-            ) =>
+            flag if flag.starts_with('-')
+                && matches!(
+                    flag.trim_start_matches('-').split(':').next(),
+                    Some("ch_layout" | "channel_layout" | "guess_layout_max")
+                ) =>
             {
                 let key = flag.trim_start_matches('-');
                 let (name, selector) = key.split_once(':').unwrap_or((key, ""));
@@ -785,8 +786,17 @@ fn format_ffprobe_json(
             if let Some(ch) = t.channels {
                 obj.push(("channels".into(), JsonValue::Int(i64::from(ch))));
             }
-            if let Some(ref layout) = t.channel_layout {
-                obj.push(("channel_layout".into(), JsonValue::Str(layout.clone())));
+            if t.channel_layout_declared
+                && let Some(ref layout) = t.channel_layout
+            {
+                let display = if wedeo::ChannelLayout::parse(layout)
+                    .is_some_and(|l| l.standard_name().is_some())
+                {
+                    layout.clone()
+                } else {
+                    format!("{} channels ({layout})", t.channels.unwrap_or(0))
+                };
+                obj.push(("channel_layout".into(), JsonValue::Str(display)));
             }
             if let Some(ref sf) = t.sample_format {
                 obj.push(("sample_fmt".into(), JsonValue::Str(sf.clone())));

@@ -140,10 +140,7 @@ impl Muxer for Writer {
             desc.extend(v.to_be_bytes());
         }
         chunk(&mut header, b"desc", &desc);
-        if let Some(mask) = a.channel_layout.wav_channel_mask() {
-            let mut chan = 0x1_0000u32.to_be_bytes().to_vec();
-            chan.extend(mask.to_be_bytes());
-            chan.extend([0; 4]);
+        if let Some(chan) = wedeo_syntax::apple_channels::write(&a.channel_layout) {
             chunk(&mut header, b"chan", &chan);
         }
         if t.codec_id == C::Alac {

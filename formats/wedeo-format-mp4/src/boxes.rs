@@ -1110,12 +1110,17 @@ fn parse_audio_sub_boxes(
                     entry.extradata = opus_head;
                 }
             }
-            b"chan" if sub_payload >= 16 => {
+            b"chan" if (16..=16 + 20 * u64::from(entry.channel_count)).contains(&sub_payload) => {
                 let chan = read_bytes_vec(io, sub_payload as usize)?;
-                if chan[..4] == [0; 4]
-                    && u32::from_be_bytes(chan[4..8].try_into().unwrap()) == 0x10000
-                {
-                    entry.channel_mask = Some(u32::from_be_bytes(chan[8..12].try_into().unwrap()));
+                if chan[..4] == [0; 4] {
+                    entry.speaker_layout = wedeo_syntax::apple_channels::read(
+                        &chan[4..],
+                        u32::from(entry.channel_count),
+                    );
+                    entry.channel_mask = entry
+                        .speaker_layout
+                        .as_ref()
+                        .and_then(|l| l.wav_channel_mask());
                 }
             }
             b"dfLa" if sub_payload > 4 => {

@@ -1023,12 +1023,12 @@ fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
         }
     };
     if track.quicktime
-        && let Some(mask) = track
+        && let Some(chan) = track
             .channel_layout
             .as_ref()
-            .and_then(|l| l.wav_channel_mask())
+            .and_then(wedeo_syntax::apple_channels::write)
     {
-        entry.extend(write_channel_bitmap(mask));
+        entry.extend(full_box(b"chan", 0, 0, &chan));
     }
     mp4_box(tag, &entry)
 }

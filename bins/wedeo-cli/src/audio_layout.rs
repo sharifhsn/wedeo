@@ -1,6 +1,6 @@
 //! FFmpeg file-group and stream selection for channel layouts.
 use wedeo::core::ChannelOrder;
-use wedeo::{ChannelLayout, ContainerHeader, Error, Result, StreamParams};
+use wedeo::{ChannelLayout, CodecId, ContainerHeader, Error, Result, StreamParams};
 
 #[derive(Clone, Copy, Debug)]
 enum Stream {
@@ -93,8 +93,25 @@ impl LayoutOptions {
                         ),
                     ));
                 }
-                current.clone_from(wanted);
-                params.channel_layout_is_guess = false;
+                // These decoders establish their speaker order from coded
+                // elements or a codec header after FFmpeg applies input options.
+                let coded = matches!(
+                    t.codec_id,
+                    CodecId::Aac
+                        | CodecId::Alac
+                        | CodecId::Ac3
+                        | CodecId::Eac3
+                        | CodecId::Opus
+                        | CodecId::Vorbis
+                        | CodecId::Mp2
+                        | CodecId::Mp3
+                        | CodecId::WavPack
+                );
+                if !coded || params.channel_layout_is_guess || current.order == ChannelOrder::Unspec
+                {
+                    current.clone_from(wanted);
+                    params.channel_layout_is_guess = false;
+                }
             } else if current.order == ChannelOrder::Unspec || params.channel_layout_is_guess {
                 let max = self
                     .guess_limits

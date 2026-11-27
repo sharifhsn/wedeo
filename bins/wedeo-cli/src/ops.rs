@@ -598,6 +598,7 @@ pub struct TrackInspectSummary {
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
     pub channel_layout: Option<String>,
+    pub channel_layout_declared: bool,
     pub sample_format: Option<String>,
     pub frame_size: Option<u32>,
     // Subtitle / Data
@@ -657,6 +658,7 @@ impl TrackInspectSummary {
             sample_rate: None,
             channels: None,
             channel_layout: None,
+            channel_layout_declared: false,
             sample_format: None,
             frame_size: None,
             subtitle_format: None,
@@ -692,6 +694,8 @@ impl TrackInspectSummary {
                 summary.sample_rate = Some(a.sample_rate);
                 summary.channels = Some(a.channel_layout.nb_channels);
                 summary.channel_layout = Some(a.channel_layout.to_string());
+                summary.channel_layout_declared =
+                    !a.channel_layout_is_guess && !a.channel_layout.channels.is_empty();
                 summary.sample_format = Some(a.format.name().to_string());
                 if a.frame_size > 0 {
                     summary.frame_size = Some(a.frame_size);

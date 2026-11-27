@@ -144,21 +144,25 @@ NAME           DECOMPOSITION
 
     /// Parse a standard name, speaker list, native mask or FFmpeg channel-count notation.
     pub fn parse(text: &str) -> Option<Self> {
+        if let Some((count, list)) = text.split_once(" channels (") {
+            let layout = Self::parse_plain(list.strip_suffix(')')?)?;
+            return (count.parse::<u32>().ok()? == layout.nb_channels).then_some(layout);
+        }
+        Self::parse_plain(text)
+    }
+
+    fn parse_plain(text: &str) -> Option<Self> {
         if let Some((_, mask)) = STANDARD.iter().find(|(name, _)| *name == text) {
             return Some(Self::from_native_mask(*mask));
         }
-        if let Some((count, list)) = text.split_once(" channels (") {
-            let layout = Self::parse(list.strip_suffix(')')?)?;
-            return (count.parse::<u32>().ok()? == layout.nb_channels).then_some(layout);
-        }
-        if let Some(n) = text.strip_suffix('c') {
-            return Self::standard_for_count(n.parse().ok()?);
+        if let Some(n) = text.strip_suffix('c').and_then(|s| s.parse::<u32>().ok()) {
+            return Self::standard_for_count(n);
         }
         if let Some(n) = text
             .strip_suffix('C')
             .or_else(|| text.strip_suffix(" channels"))
+            .and_then(|s| s.parse::<u32>().ok())
         {
-            let n = n.parse().ok()?;
             return (n > 0).then(|| Self::unspec(n));
         }
         let mask = if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {

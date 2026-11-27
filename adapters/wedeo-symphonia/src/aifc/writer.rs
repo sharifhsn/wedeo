@@ -84,6 +84,11 @@ impl Muxer for Writer {
             io::Write::write_all(sink, &bits.to_be_bytes()).map_err(io_error)?;
             sink.seek(SeekFrom::Start(end)).map_err(io_error)?;
         }
+        if channels > 2
+            && let Some(data) = wedeo_syntax::apple_channels::write(&a.channel_layout)
+        {
+            inner.write_chunk(b"CHAN", &data).map_err(aiff_error)?;
+        }
         for (key, tag) in [
             ("title", b"NAME"),
             ("author", b"AUTH"),
