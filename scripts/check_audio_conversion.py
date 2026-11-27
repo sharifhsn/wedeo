@@ -28,6 +28,25 @@ def compare(wedeo, oracle, source, output, channels, fmt="s16le"):
     return len(actual) // WIDTH[fmt]
 
 
+def check_packed_float(wedeo, oracle, directory):
+    # Cover the complete S16 domain, odd scalar tails, ties-to-even and
+    # out-of-range finite PCM in the native mixer conversion path.
+    samples = list(range(-32768, 32768))
+    source, output = directory / "cast.wav", directory / "cast-out.wav"
+    with wave.open(str(source), "wb") as w:
+        w.setparams((1, 2, 48000, 0, "NONE", ""))
+        w.writeframes(struct.pack("<65536h", *samples))
+    compare(wedeo, oracle, source, output, 1, "f32le")
+    values = [-2.0, -1.0000152587890625, -1.0, -0.0, 0.0, 0.5/32768,
+              1.5/32768, 2.5/32768, 32766.5/32768, 32767.5/32768, 1.0, 1.5]
+    for n in (1, 15, 16, 17, 31, 32, 33, 733):
+        raw = struct.pack(f"<{n}f", *(values[i % len(values)] for i in range(n)))
+        run("ffmpeg", "-v", "error", "-y", "-f", "f32le", "-ar", "48000", "-ac", "1",
+            "-i", "pipe:0", "-c:a", "pcm_f32le", source, data=raw)
+        compare(wedeo, oracle, source, output, 1)
+    print("Packed S16/F32 conversion, all integer values, clipping and SIMD tails matched FFmpeg.")
+
+
 def check_short_streams(wedeo, oracle, directory):
     src = directory / "short.wav"
     dst = directory / "short-out.wav"
@@ -144,6 +163,7 @@ def main():
                 "-i", "pipe:0", "-c:a", "pcm_" + fmt, source, data=raw)
             for target in WIDTH:
                 assert compare(args.wedeo, args.oracle, source, output, 1, target) == 8193
+        check_packed_float(args.wedeo,args.oracle,directory)
         check_short_streams(args.wedeo, args.oracle, directory)
         check_fractional_rates(args.wedeo, args.oracle, directory, rng)
         check_low_bit_rates(args.wedeo, args.oracle, directory, rng)

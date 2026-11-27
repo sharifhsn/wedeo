@@ -1157,7 +1157,24 @@ impl CompiledAudioOps {
 
             let src_ch = self.src.channel_layout.nb_channels as usize;
             let src_fmt = self.src.format;
-            if src_fmt == SampleFormat::S16
+            let direct = if matches!(self.pre_rematrix, CompiledMix::None)
+                && matches!(self.post_rematrix, CompiledMix::None)
+                && self.dither.mode() == AudioDither::None
+                && !src_fmt.is_planar()
+                && !dst_fmt.is_planar()
+                && src_ch == self.dst.channel_layout.nb_channels as usize
+            {
+                let src = &planes[0].data()[start_sample * src_ch * src_fmt.bytes_per_sample()..];
+                let dst = dst_bufs[0]
+                    .try_data_mut()
+                    .ok_or_else(|| Error::internal("audio_chain", "buffer is not writable"))?;
+                crate::mix::cast_packed(src, dst, src_fmt, dst_fmt)
+            } else {
+                None
+            };
+            if let Some(clipped) = direct {
+                record_clipping(&mut self.health, self.last_pts, clipped);
+            } else if src_fmt == SampleFormat::S16
                 && dst_fmt == SampleFormat::S16
                 && let CompiledMix::S16(rows) = &self.pre_rematrix
             {

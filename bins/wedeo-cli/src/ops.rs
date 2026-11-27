@@ -1657,7 +1657,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
-    pub complex_audio: Option<Box<crate::complex_audio::Request>>,
+    pub input_graph: Option<Box<crate::complex_audio::Request>>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
     pub input: String,
     pub output: String,
@@ -1687,9 +1687,47 @@ pub struct TranscodeReq {
 }
 
 impl TranscodeReq {
+    fn stream_option(&self, key: &str, ordinal: usize) -> Option<&str> {
+        self.codec_options
+            .iter()
+            .rev()
+            .find(|(name, _)| {
+                name.rsplit_once(':')
+                    .is_some_and(|(k, n)| k == key && n.parse::<usize>().ok() == Some(ordinal))
+            })
+            .map(|(_, v)| v.as_str())
+    }
+    pub(crate) fn audio_encoder(&self, ordinal: usize) -> Option<&str> {
+        self.stream_option("c:a", ordinal)
+            .or(self.audio_codec.as_deref())
+    }
+    pub(crate) fn audio_rate(&self, ordinal: usize) -> Result<Option<u32>> {
+        Ok(self
+            .stream_option("ar:a", ordinal)
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::invalid_argument("transcode", "invalid stream sampling rate"))?
+            .or(self.sample_rate))
+    }
+    pub(crate) fn audio_channels(&self, ordinal: usize) -> Result<Option<u32>> {
+        Ok(self
+            .stream_option("ac:a", ordinal)
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::invalid_argument("transcode", "invalid stream channel count"))?
+            .or(self.channels))
+    }
+    fn audio_bitrate(&self, ordinal: usize) -> Result<Option<i64>> {
+        Ok(self
+            .stream_option("b:a", ordinal)
+            .map(str::parse)
+            .transpose()
+            .map_err(|_| Error::invalid_argument("transcode", "invalid stream bitrate"))?
+            .or(self.audio_bitrate))
+    }
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
-            complex_audio: None,
+            input_graph: None,
             stream_maps: Vec::new(),
             input: input.into(),
             output: output.into(),
@@ -1920,7 +1958,7 @@ fn transcode_with_source(
     if destination == Destination::File {
         check_overwrite(&req.output, req.overwrite)?;
         if let Ok(output) = std::fs::metadata(&req.output) {
-            let inputs: Vec<_> = req.complex_audio.as_ref().map_or_else(
+            let inputs: Vec<_> = req.input_graph.as_ref().map_or_else(
                 || vec![req.input.as_str()],
                 |g| g.inputs.iter().map(|i| i.path.as_str()).collect(),
             );
@@ -1949,7 +1987,7 @@ fn transcode_with_source(
     let report = graph.run(&pool)?;
     Ok(RunReport {
         operation: "transcode".to_string(),
-        inputs: req.complex_audio.as_ref().map_or_else(
+        inputs: req.input_graph.as_ref().map_or_else(
             || vec![req.input.clone()],
             |s| s.inputs.iter().map(|i| i.path.clone()).collect(),
         ),
@@ -1989,7 +2027,6 @@ fn build_transcode_graph(
     let muxer_desc = muxer_factory.descriptor();
 
     let copy_video = req.video_codec.as_deref() == Some("copy");
-    let copy_audio = req.audio_codec.as_deref() == Some("copy");
 
     let mut builder = GraphBuilder::new();
     // Decoder and encoder ports hold CPU frames. The wgpu backend performs the
@@ -2014,17 +2051,26 @@ fn build_transcode_graph(
                 Some("using CPU; build with --features gpu-wgpu for GPU video conversion".into());
         }
     }
-    let (in_hdr, n_demux) = if let Some(spec) = &req.complex_audio {
-        let (hdr, node) = crate::complex_audio::build(req, spec, reg, policy)?;
-        (hdr, builder.add_node(node))
+    let (in_hdr, sources) = if let Some(spec) = &req.input_graph {
+        crate::complex_audio::build(req, spec, reg, policy, &mut builder)?
     } else {
         let demuxer = match source {
             Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
             None => open_demuxer_path(reg, &req.input, policy)?,
         };
-        (demuxer.header().clone(), builder.add_demuxer(demuxer))
+        let hdr = demuxer.header().clone();
+        let node = builder.add_demuxer(demuxer);
+        let ports = (0..hdr.tracks.len())
+            .map(|port| crate::complex_audio::Port {
+                node,
+                port,
+                format: hdr.format_name,
+                decoded: false,
+                input_clip: req.input_audio_clip,
+            })
+            .collect();
+        (hdr, ports)
     };
-
     let mut out_header = ContainerHeader::new(muxer_desc.name);
     out_header.time_base = in_hdr.time_base;
     if req.preserve_all {
@@ -2049,9 +2095,13 @@ fn build_transcode_graph(
     let trim_clip = build_clip_range_from_sec(req.start_sec, req.duration_sec)?;
 
     let explicit = crate::stream_map::resolve(&req.stream_maps, [&in_hdr])?;
-    let automatic = explicit.is_none();
+    let automatic = explicit.is_none()
+        && req
+            .input_graph
+            .as_ref()
+            .is_none_or(|g| g.graph.is_none() && g.physical.is_empty());
     let selected = explicit.unwrap_or_else(|| {
-        if out_fmt == "wav" {
+        if automatic && out_fmt == "wav" {
             // FFmpeg's auto-audio choice first honors the default disposition,
             // then channel count. An earlier stream wins a tie.
             in_hdr
@@ -2074,8 +2124,26 @@ fn build_transcode_graph(
             (0..in_hdr.tracks.len()).map(|port| (0, port)).collect()
         }
     });
-    for (_, in_port) in selected {
-        let in_track = &in_hdr.tracks[in_port];
+    for (_, index) in selected {
+        let in_track = &in_hdr.tracks[index];
+        let src = &sources[index];
+        let n_demux = src.node;
+        let in_port = src.port;
+        let trim_clip = if req.input_graph.is_some() {
+            match (src.input_clip, req.output_audio_clip) {
+                (Some(input), Some(output)) => Some(wedeo::graph::ClipRange::from_ticks(
+                    input.start.raw().saturating_add(output.start.raw()),
+                    input
+                        .end
+                        .raw()
+                        .min(input.start.raw().saturating_add(output.end.raw())),
+                    input.time_base,
+                )),
+                (input, output) => input.or(output),
+            }
+        } else {
+            trim_clip
+        };
         match in_track.params.media_type() {
             MediaType::Video => {
                 if req.no_video {
@@ -2093,7 +2161,7 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
-                    let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
+                    let out_track = copied_track(in_track, out_id, src.format, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2263,6 +2331,9 @@ fn build_transcode_graph(
                     .iter()
                     .filter(|t| t.params.audio().is_some())
                     .count();
+                let requested_bitrate = req.audio_bitrate(ordinal)?;
+                let requested_codec = req.audio_encoder(ordinal);
+                let copy_audio = requested_codec == Some("copy");
                 let filter = crate::audio_filters::expression(&req.codec_options, ordinal);
                 if copy_audio && filter.is_some() {
                     return Err(Error::invalid_argument(
@@ -2271,7 +2342,7 @@ fn build_transcode_graph(
                     ));
                 }
                 if copy_audio {
-                    let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
+                    let out_track = copied_track(in_track, out_id, src.format, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2294,7 +2365,7 @@ fn build_transcode_graph(
                 let ap = in_track.params.audio().ok_or_else(|| {
                     Error::internal("transcode", "audio track missing AudioStreamParams")
                 })?;
-                let out_codec_id = match req.audio_codec.as_deref() {
+                let out_codec_id = match requested_codec {
                     Some(name) => CodecId::from_name(name).ok_or_else(|| {
                         Error::invalid_argument(
                             "transcode",
@@ -2324,7 +2395,7 @@ fn build_transcode_graph(
                     dec_contract = dec_contract.with_frame_size(Some(ap.frame_size));
                 }
 
-                let dst_sr = req.sample_rate.unwrap_or_else(|| {
+                let dst_sr = req.audio_rate(ordinal)?.unwrap_or_else(|| {
                     if out_codec_id == CodecId::Opus {
                         *wedeo::codecs::symphonia::opus_encoder::RATES
                             .iter()
@@ -2352,7 +2423,7 @@ fn build_transcode_graph(
                     }
                 });
                 let dst_layout = req
-                    .channels
+                    .audio_channels(ordinal)?
                     .map(ChannelLayout::default_for_count)
                     .unwrap_or_else(|| {
                         if matches!(out_codec_id, CodecId::Mp2 | CodecId::Mp3)
@@ -2390,7 +2461,7 @@ fn build_transcode_graph(
                 let enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
-                out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                out_ap.bit_rate = requested_bitrate.unwrap_or(ap.bit_rate);
                 let mp3_config;
                 let opus_config;
                 let vorbis_config;
@@ -2399,14 +2470,14 @@ fn build_transcode_graph(
                     opus_config = wedeo::codecs::symphonia::opus_encoder::Config::from_options(
                         &req.codec_options,
                     )?;
-                    opus_config.configure(&mut out_ap, req.audio_bitrate.unwrap_or(0))?;
+                    opus_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &opus_config
                 } else if out_codec_id == CodecId::Mp3 {
                     mp3_config =
                         wedeo::codecs::symphonia::mp3::Config::from_options(&req.codec_options)?;
                     wedeo::codecs::symphonia::mp3::configure(
                         &mut out_ap,
-                        req.audio_bitrate.unwrap_or(0),
+                        requested_bitrate.unwrap_or(0),
                     )?;
                     &mp3_config
                 } else if out_codec_id == CodecId::Vorbis {
@@ -2419,7 +2490,7 @@ fn build_transcode_graph(
                         .transpose()
                         .map_err(|_| Error::invalid_argument("vorbis", "invalid quality"))?;
                     vorbis_config = wedeo::codecs::symphonia::vorbis_encoder::Config { quality };
-                    out_ap.bit_rate = req.audio_bitrate.unwrap_or(0);
+                    out_ap.bit_rate = requested_bitrate.unwrap_or(0);
                     &vorbis_config
                 } else {
                     enc_factory
@@ -2445,21 +2516,21 @@ fn build_transcode_graph(
                 if out_codec_id == CodecId::Mp2 {
                     wedeo::codecs::symphonia::mp2::configure(
                         &mut out_ap,
-                        req.audio_bitrate.unwrap_or(0),
+                        requested_bitrate.unwrap_or(0),
                     )?;
                 }
                 if out_codec_id == CodecId::Aac {
                     out_ap.bit_rate = i64::from(wedeo::syntax::aac::encoder_bitrate(
                         dst_sr,
                         out_ap.channel_layout.nb_channels,
-                        req.audio_bitrate.unwrap_or(0),
+                        requested_bitrate.unwrap_or(0),
                     )?);
                     out_ap.frame_size = 1024;
                     out_ap.initial_padding = 1024;
                 }
                 if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3) {
                     let requested =
-                        u32::try_from(req.audio_bitrate.unwrap_or(0)).map_err(|_| {
+                        u32::try_from(requested_bitrate.unwrap_or(0)).map_err(|_| {
                             Error::invalid_argument("transcode", "invalid AC-3 bit rate")
                         })?;
                     let cfg = wedeo::syntax::ac3::Config::for_encode(
@@ -2579,7 +2650,7 @@ fn build_transcode_graph(
                 }
                 let enc_pkt_contract = encoded_packet_contract(&out_fmt, out_codec_id, extradata);
 
-                let mut cur_node = if req.complex_audio.is_some() {
+                let mut cur_node = if src.decoded {
                     n_demux
                 } else {
                     let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
@@ -2599,7 +2670,7 @@ fn build_transcode_graph(
                     builder.connect(n_demux, in_port, n_dec, 0)?;
                     n_dec
                 };
-                if let Some(clip) = req.input_audio_clip {
+                if let Some(clip) = src.input_clip {
                     let n = builder.add_audio_filter(
                         "trim_audio_input",
                         dec_contract.clone(),
@@ -2623,12 +2694,11 @@ fn build_transcode_graph(
                     )?
                     .0;
                 }
-                let output_clip =
-                    if req.input_audio_clip.is_some() || req.output_audio_clip.is_some() {
-                        req.output_audio_clip
-                    } else {
-                        trim_clip
-                    };
+                let output_clip = if src.input_clip.is_some() || req.output_audio_clip.is_some() {
+                    req.output_audio_clip
+                } else {
+                    trim_clip
+                };
                 if let Some(clip) = output_clip {
                     let n_trim = builder.add_audio_filter(
                         "trim_audio",
@@ -2643,7 +2713,7 @@ fn build_transcode_graph(
                     cur_node = n_trim;
                 }
 
-                if in_track.codec_id == CodecId::WavPack && in_hdr.format_name != "wv" {
+                if in_track.codec_id == CodecId::WavPack && src.format != "wv" {
                     let bridge = builder.add_probed_audio_ops(
                         dec_contract.clone(),
                         enc_contract.clone(),

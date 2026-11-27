@@ -1152,69 +1152,7 @@ impl AmixFilter {
     /// Accumulate aligned packed floating-point blocks in their negotiated
     /// precision, matching libavfilter/amix and its runtime float DSP path.
     pub fn mix_packed_float(weights: &[f64], blocks: &[AudioBlock]) -> Result<AudioBlock> {
-        let first = blocks
-            .first()
-            .ok_or_else(|| Error::invalid_argument("amix", "empty input"))?;
-        if weights.len() != blocks.len()
-            || !matches!(first.format, SampleFormat::F32 | SampleFormat::F64)
-        {
-            return Err(Error::invalid_argument(
-                "amix",
-                "expected weighted packed float inputs",
-            ));
-        }
-        let size = first.bytes_per_plane();
-        let mut output = Buffer::new(size);
-        let dst = output.try_data_mut().unwrap();
-        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-        let fma = std::is_x86_feature_detected!("fma");
-        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-        let fma = false;
-        for (b, &w) in blocks.iter().zip(weights) {
-            if b.format != first.format
-                || b.channel_layout != first.channel_layout
-                || b.nb_samples != first.nb_samples
-                || b.sample_rate != first.sample_rate
-                || b.planes.len() != 1
-            {
-                return Err(Error::invalid_argument("amix", "incompatible mix block"));
-            }
-            let src = b.planes[0]
-                .data()
-                .get(..size)
-                .ok_or_else(|| Error::invalid_data("amix", "short PCM plane"))?;
-            if b.format == SampleFormat::F32 {
-                for (word, sample) in dst
-                    .as_chunks_mut::<4>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<4>().0)
-                {
-                    let v = f32::from_ne_bytes(*sample);
-                    let a = f32::from_ne_bytes(*word);
-                    *word = if fma {
-                        v.mul_add(w as f32, a)
-                    } else {
-                        v * w as f32 + a
-                    }
-                    .to_ne_bytes();
-                }
-            } else {
-                for (word, sample) in dst
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(src.as_chunks::<8>().0)
-                {
-                    let v = f64::from_ne_bytes(*sample);
-                    let a = f64::from_ne_bytes(*word);
-                    *word = if fma { v.mul_add(w, a) } else { v * w + a }.to_ne_bytes();
-                }
-            }
-        }
-        let mut result = first.clone();
-        result.planes = vec![output];
-        Ok(result)
+        wedeo_audio_ops::mix_packed_float(weights, blocks)
     }
 
     /// Mix a slice of compatible [`AudioBlock`]s sample-by-sample in `f64` precision.
@@ -1429,77 +1367,91 @@ impl VideoFilter for FadeFilter {
     }
 }
 
-// af_afade.c multiplies the integer sample by the double envelope and
-// converts it back by truncation. A sample-format converter rounds instead.
-fn fade_sample(fmt: SampleFormat, input: &[u8], gain: f64, out: &mut [u8]) {
-    match fmt.packed() {
-        SampleFormat::S16 => out.copy_from_slice(
-            &((f64::from(i16::from_ne_bytes(input.try_into().unwrap())) * gain) as i16)
-                .to_ne_bytes(),
-        ),
-        SampleFormat::S32 => out.copy_from_slice(
-            &((f64::from(i32::from_ne_bytes(input.try_into().unwrap())) * gain) as i32)
-                .to_ne_bytes(),
-        ),
-        _ => pack_sample_f64(fmt, unpack_sample_f64(fmt, input) * gain, out),
+pub struct ShapedFade {
+    filter: FadeFilter,
+    curve: crate::envelope::Curve,
+    silence: f64,
+    unity: f64,
+}
+impl FadeFilter {
+    pub fn audio_shape(
+        self,
+        curve: crate::envelope::Curve,
+        silence: f64,
+        unity: f64,
+    ) -> Result<ShapedFade> {
+        if !(0.0..=1.0).contains(&silence) || !(0.0..=1.0).contains(&unity) {
+            return Err(Error::invalid_argument("afade", "gains must lie in [0,1]"));
+        }
+        Ok(ShapedFade {
+            filter: self,
+            curve,
+            silence,
+            unity,
+        })
+    }
+    fn audio(
+        &self,
+        block: AudioBlock,
+        curve: crate::envelope::Curve,
+        silence: f64,
+        unity: f64,
+    ) -> Result<Option<AudioBlock>> {
+        let tb = Rational::new(1, block.sample_rate.max(1) as i32);
+        let Some(pos) = block
+            .pts
+            .rescale(block.time_base, tb, Rounding::NearInf)
+            .get()
+        else {
+            return Ok(Some(block));
+        };
+        let start = self
+            .start
+            .rescale(self.time_base, tb, Rounding::NearInf)
+            .get()
+            .unwrap_or(0);
+        let length = rescale_q(self.duration, self.time_base, tb);
+        let end = start.saturating_add(length);
+        let before = pos.saturating_add(i64::from(block.nb_samples)) < start;
+        let after = end < pos;
+        let silent = match self.kind {
+            FadeKind::In => before,
+            FadeKind::Out => after,
+        };
+        if (before || after) && (if silent { silence } else { unity }) == 1. {
+            return Ok(Some(block));
+        }
+        let gain = |n: usize| {
+            let gain = if before || after {
+                if silent { silence } else { unity }
+            } else if length <= 0 {
+                if self.kind == FadeKind::In {
+                    unity
+                } else {
+                    silence
+                }
+            } else {
+                let at = pos.saturating_add(n as i64);
+                let index = match self.kind {
+                    FadeKind::In => at.saturating_sub(start),
+                    FadeKind::Out => end.saturating_sub(at),
+                };
+                silence + (unity - silence) * curve.gain(index as f64 / length as f64)
+            };
+            (gain, 0.)
+        };
+        crate::envelope::blend(block, None, gain).map(Some)
     }
 }
 impl AudioFilter for FadeFilter {
-    fn process(&mut self, block: AudioBlock, _pool: &BufferPool) -> Result<Option<AudioBlock>> {
-        let fmt = block.format;
-        let bps = fmt.bytes_per_sample();
-        let channels = block.channel_layout.nb_channels as usize;
-        let samples = block.nb_samples as usize;
-        let sample_tb = Rational::new(1, block.sample_rate.max(1) as i32);
-        let base_pts_in_sample_tb = if block.pts.is_known() && block.time_base.is_valid() {
-            Some(rescale_q(block.pts.raw(), block.time_base, sample_tb))
-        } else {
-            block.pts.get()
-        };
-
-        let mut new_planes = Vec::with_capacity(block.planes.len());
-        if fmt.is_planar() {
-            for plane in block.planes.iter().take(channels) {
-                let src = plane.data();
-                let mut dst = vec![0u8; samples * bps];
-                for s in 0..samples {
-                    let s_pts = base_pts_in_sample_tb
-                        .map(|b| Timestamp::new(b + s as i64))
-                        .unwrap_or(Timestamp::NONE);
-                    let g = self.gain_at(s_pts, sample_tb);
-                    let off = s * bps;
-                    fade_sample(fmt, &src[off..off + bps], g, &mut dst[off..off + bps]);
-                }
-                new_planes.push(Buffer::from_slice(&dst));
-            }
-        } else {
-            let src = block.planes[0].data();
-            let mut dst = vec![0u8; samples * channels * bps];
-            for s in 0..samples {
-                let s_pts = base_pts_in_sample_tb
-                    .map(|b| Timestamp::new(b + s as i64))
-                    .unwrap_or(Timestamp::NONE);
-                let g = self.gain_at(s_pts, sample_tb);
-                for ch in 0..channels {
-                    let off = (s * channels + ch) * bps;
-                    fade_sample(fmt, &src[off..off + bps], g, &mut dst[off..off + bps]);
-                }
-            }
-            new_planes.push(Buffer::from_slice(&dst));
-        }
-
-        let mut out = AudioBlock::new(
-            new_planes,
-            block.nb_samples,
-            block.format,
-            block.sample_rate,
-            block.channel_layout,
-        );
-        out.pts = block.pts;
-        out.duration = block.duration;
-        out.time_base = block.time_base;
-        out.side_data = block.side_data;
-        Ok(Some(out))
+    fn process(&mut self, block: AudioBlock, _: &BufferPool) -> Result<Option<AudioBlock>> {
+        self.audio(block, crate::envelope::Curve::Tri, 0., 1.)
+    }
+}
+impl AudioFilter for ShapedFade {
+    fn process(&mut self, block: AudioBlock, _: &BufferPool) -> Result<Option<AudioBlock>> {
+        self.filter
+            .audio(block, self.curve, self.silence, self.unity)
     }
 }
 

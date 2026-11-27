@@ -1,5 +1,6 @@
 """Compare actual samples from file-fed concat and amix graphs with the independent FFmpeg oracle."""
 import argparse
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -16,8 +17,8 @@ def main():
     args = parser.parse_args()
     wd, ff = [args.wedeo, "ffmpeg", "-y"], [args.oracle, "-v", "error", "-xerror", "-y"]
 
-    def pcm(path):
-        return run(*ff, "-i", path, "-f", "s16le", "pipe:1")
+    def pcm(path, stream="0:a:0"):
+        return run(*ff, "-i", path, "-map", stream, "-f", "s16le", "pipe:1")
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
@@ -54,6 +55,43 @@ def main():
                 assert result == original_a + original_b
             if "237S" in graph:
                 assert result[:474] == original_a[:474]
+        for op in ["amerge=inputs=2", "acrossfade=ns=217:c1=qsin:c2=hsin", "acrossfade=ns=20000:o=0"]:
+            opts = ["-i", a, "-i", b, "-filter_complex", f"[0:a][1:a]{op}[out]", "-map", "[out]", "-c:a", "pcm_s16le"]
+            run(*ff, *opts, ref)
+            run(*wd, *opts, out)
+            assert pcm(out) == pcm(ref), op
+        for curve in ["qsin2", "esin", "exp", "losi", "desi", "nofade"]:
+            opts = ["-i", b, "-af", f"afade=t=out:ss=93:ns=2711:c={curve}:silence=0.1:unity=0.83",
+                    "-c:a", "pcm_s16le"]
+            run(*ff, *opts, ref)
+            run(*wd, *opts, out)
+            assert pcm(out) == pcm(ref), curve
+        # Emit one mixed soundtrack alongside the original AVC and AAC. Check
+        # all original packet identities and clocks in each destination.
+        film = Path(__file__).resolve().parents[1]/"web/samples/h264_aac_320x240.mp4"
+        def packet_info(path, stream):
+            return json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-select_streams", stream,
+                                  "-show_data_hash", "sha256", "-show_entries", "packet=pts,dts,duration,data_hash",
+                                  "-of", "json", path))["packets"]
+        for fmt in ("mp4", "matroska"):
+            opts = ["-i", film, "-i", a, "-i", b, "-filter_complex",
+                    "[2:a]adelay=237S[b];[1:a][b]amix=normalize=0[out]",
+                    "-map", "0:v", "-map", "0:a", "-map", "[out]", "-c", "copy", "-c:a:1", "flac", "-f", fmt]
+            run(*ff, *opts, ref)
+            run(*wd, *opts, out)
+            for selector in ("v:0","a:0"):
+                packets = packet_info(out,selector)
+                assert packets == packet_info(ref,selector), (fmt,selector)
+                assert [p["data_hash"] for p in packets] == [p["data_hash"] for p in packet_info(film,selector)]
+            assert pcm(out,"0:a:1") == pcm(ref,"0:a:1")
+            assert json.loads(run(args.wedeo, "inspect","--verify","--json",out))["health"]["is_clean"]
+        # Reversed maps from two physical inputs must also really transcode.
+        dest = root/"lossless.mkv"
+        opts = ["-i", a, "-i", b, "-map", "1:a", "-map", "0:a", "-c:a", "flac"]
+        run(*wd, *opts, dest)
+        codecs=json.loads(run(args.oracle.with_name("ffprobe"),"-v","error","-show_entries","stream=codec_name","-of","json",dest))["streams"]
+        assert [s["codec_name"] for s in codecs] == ["flac","flac"]
+        assert pcm(dest,"0:a:0")==original_b and pcm(dest,"0:a:1")==original_a
         # A single stdin branch can be composed without staging the media.
         run(*wd, "-i", a, "-i", "pipe:0", "-filter_complex", "[1:a][0:a]concat=n=2:a=1:v=0",
             "-c:a", "pcm_s16le", out, data=b.read_bytes())
@@ -71,7 +109,7 @@ def main():
         alias.hardlink_to(b)
         proc = subprocess.run([*wd, "-i", a, "-i", b, "-filter_complex", "amix", alias], capture_output=True)
         assert proc.returncode and b"also an input" in proc.stderr and pcm(b) == original_b
-    print("Concatenation, weighted mixing, 237-sample placement, stream selection, rate conversion and EOF checks passed.")
+    print("Concatenation, weighted mixing, 237-sample placement, speaker merging, curved fades, AVC/AAC packet clocks and EOF checks passed.")
 
 
 if __name__ == "__main__":

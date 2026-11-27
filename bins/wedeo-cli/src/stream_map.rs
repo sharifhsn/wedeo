@@ -91,13 +91,21 @@ pub(crate) fn resolve<'a>(
     rules: &[Rule],
     headers: impl IntoIterator<Item = &'a ContainerHeader>,
 ) -> Result<Option<Vec<(usize, usize)>>> {
+    Ok(ordered(rules, headers)?.map(|items| items.into_iter().map(|(_, i, p)| (i, p)).collect()))
+}
+/// Keep the originating map position so a filtered output can be interleaved
+/// with ordinary source maps, even after a subsequent negative selection.
+pub(crate) fn ordered<'a>(
+    rules: &[Rule],
+    headers: impl IntoIterator<Item = &'a ContainerHeader>,
+) -> Result<Option<Vec<(usize, usize, usize)>>> {
     if rules.is_empty() {
         return Ok(None);
     }
     let headers: Vec<_> = headers.into_iter().collect();
     let mut out = Vec::new();
     let mut matched = false;
-    for rule in rules {
+    for (position, rule) in rules.iter().enumerate() {
         let header = headers.get(rule.input).ok_or_else(|| {
             Error::invalid_argument("ffmpeg", format!("invalid input index {}", rule.input))
         })?;
@@ -114,14 +122,14 @@ pub(crate) fn resolve<'a>(
         };
         if rule.remove {
             let before = out.len();
-            out.retain(|v| !selection.contains(v));
+            out.retain(|&(_, i, p)| !selection.contains(&(i, p)));
             if out.len() != before {
                 matched = true;
                 continue;
             }
         } else if !selection.is_empty() {
             matched = true;
-            out.extend(selection);
+            out.extend(selection.into_iter().map(|(i, p)| (position, i, p)));
             continue;
         }
         if !rule.optional {

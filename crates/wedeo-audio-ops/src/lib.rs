@@ -8,6 +8,8 @@
 pub mod chain;
 pub mod dither;
 mod integer;
+mod mix;
+pub use mix::mix_packed_float;
 pub mod ops;
 pub mod optimizer;
 pub mod rematrix;

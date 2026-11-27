@@ -95,6 +95,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut channels: Option<u32> = None;
     let mut graph = None;
     let mut mapped_label: Option<String> = None;
+    let mut label_position = 0;
     let mut maps: Vec<Rule> = Vec::new();
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut chapters: Vec<Chapter> = Vec::new();
@@ -139,17 +140,27 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-c:a" | "-acodec" | "-codec:a" => {
                 audio_codec = Some(next_arg(args, &mut i, arg)?);
+                codec_options.retain(|(k, _)| !k.starts_with("c:a:"));
             }
             "-c" | "-codec" => {
                 let val = next_arg(args, &mut i, arg)?;
                 video_codec = Some(val.clone());
                 audio_codec = Some(val);
+                codec_options.retain(|(k, _)| !k.starts_with("c:a:"));
             }
             s if s.starts_with("-c:v:") || s.starts_with("-codec:v:") => {
                 video_codec = Some(next_arg(args, &mut i, s)?);
             }
             s if s.starts_with("-c:a:") || s.starts_with("-codec:a:") => {
-                audio_codec = Some(next_arg(args, &mut i, s)?);
+                let ordinal = s
+                    .rsplit(':')
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .map_err(|_| {
+                        Error::invalid_argument("ffmpeg", "invalid output audio specifier")
+                    })?;
+                codec_options.push((format!("c:a:{ordinal}"), next_arg(args, &mut i, s)?));
             }
             s if s.starts_with("-c:s")
                 || s.starts_with("-c:d")
@@ -172,6 +183,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-map" => {
                 let spec = next_arg(args, &mut i, "-map")?;
                 if let Some(label) = spec.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    label_position = maps.len();
                     if mapped_label.replace(label.to_string()).is_some() {
                         return Err(Error::unsupported(
                             "ffmpeg",
@@ -220,6 +232,25 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-b:a" | "-ab" => {
                 let val = next_arg(args, &mut i, arg)?;
                 audio_bitrate = Some(parse_bitrate(&val)?);
+                codec_options.retain(|(k, _)| !k.starts_with("b:a:"));
+            }
+            flag if flag.starts_with("-b:a:")
+                || flag.starts_with("-ar:a:")
+                || flag.starts_with("-ac:a:") =>
+            {
+                let (key, index) = flag.trim_start_matches('-').rsplit_once(':').unwrap();
+                let index = index
+                    .parse::<usize>()
+                    .map_err(|_| Error::invalid_argument("ffmpeg", "invalid output audio index"))?;
+                let v = next_arg(args, &mut i, flag)?;
+                let value = if key == "b:a" {
+                    parse_bitrate(&v)?.to_string()
+                } else {
+                    v.parse::<u32>()
+                        .map_err(|_| Error::invalid_argument("ffmpeg", "invalid audio geometry"))?
+                        .to_string()
+                };
+                codec_options.push((format!("{key}:{index}"), value));
             }
             "-frames:v" | "-vframes" => {
                 let val = next_arg(args, &mut i, arg)?;
@@ -259,6 +290,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     Error::invalid_argument("ffmpeg", format!("invalid sample rate '{val}'"))
                 })?;
                 sample_rate = Some(sr);
+                codec_options.retain(|(k, _)| !k.starts_with("ar:a:"));
             }
             "-ac" => {
                 let val = next_arg(args, &mut i, "-ac")?;
@@ -266,6 +298,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     Error::invalid_argument("ffmpeg", format!("invalid channel count '{val}'"))
                 })?;
                 channels = Some(ch);
+                codec_options.retain(|(k, _)| !k.starts_with("ac:a:"));
             }
             "-v" | "-loglevel" => {
                 let _ = next_arg(args, &mut i, arg)?;
@@ -326,33 +359,54 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     {
         return Err(Error::unsupported("ffmpeg", "filtergraph scripts"));
     }
-    let complex = if let Some(text) = graph {
-        if audio_disabled
-            || audio_codec.as_deref() == Some("copy")
-            || !maps.is_empty()
-            || crate::audio_filters::expression(&codec_options, 0).is_some()
-        {
+    let mut complex = if let Some(text) = graph {
+        if audio_disabled || crate::audio_filters::expression(&codec_options, 0).is_some() {
             return Err(Error::unsupported(
                 "ffmpeg",
                 "audio graph output requires an encoded audio stream and its own output map",
             ));
         }
-        video_disabled = true;
         Some(Box::new(crate::complex_audio::Request {
             inputs: inputs.clone(),
-            graph: text,
+            graph: Some(text),
             mapped: mapped_label,
+            label_position,
+            physical: std::mem::take(&mut maps),
         }))
     } else {
         None
     };
+    // A mux-only graph is sufficient for an unfiltered multi-input copy.
+    // An encoder, a time window or a simple per-track filter requires the
+    // regular transcode graph, even when more than one input is open.
     if inputs.len() > 1 && complex.is_none() {
-        if codec_options
-            .iter()
-            .any(|(name, _)| name == "af" || name.starts_with("filter:a"))
-        {
-            return Err(Error::unsupported("ffmpeg", "multi-input filtered output"));
+        let transform = video_codec.as_deref().is_some_and(|c| c != "copy")
+            || audio_codec.as_deref().is_some_and(|c| c != "copy")
+            || frames_video.is_some()
+            || size.is_some()
+            || sample_rate.is_some()
+            || channels.is_some()
+            || pixel_layout.is_some()
+            || out_ss.is_some()
+            || out_t.is_some()
+            || out_to.is_some()
+            || inputs
+                .iter()
+                .any(|i| i.ss.is_some() || i.t.is_some() || i.to.is_some())
+            || codec_options
+                .iter()
+                .any(|(k, _)| k == "af" || k.starts_with("filter:a") || k.starts_with("c:a:"));
+        if transform {
+            complex = Some(Box::new(crate::complex_audio::Request {
+                inputs: inputs.clone(),
+                graph: None,
+                mapped: None,
+                label_position: 0,
+                physical: std::mem::take(&mut maps),
+            }));
         }
+    }
+    if inputs.len() > 1 && complex.is_none() {
         let mut mux = MuxReq::new(out_path);
         mux.format = format;
         mux.tags = tags;
@@ -384,8 +438,10 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 
     // If user requested `-f wav` or output `.wav` without `-c:a`, default to pcm_s16le
     // (matching FFmpeg's WAV muxer default so `yt-dlp -x --audio-format wav` works directly).
-    let is_wav_out =
-        format.as_deref() == Some("wav") || out_path.to_ascii_lowercase().ends_with(".wav");
+    let is_wav_out = format.as_deref().map_or_else(
+        || out_path.to_ascii_lowercase().ends_with(".wav"),
+        |name| name == "wav",
+    );
     if is_wav_out {
         video_disabled = true;
         if audio_codec.is_none() {
@@ -395,7 +451,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.stream_maps = maps;
-    tr.complex_audio = complex;
+    tr.input_graph = complex;
     tr.format = format;
     tr.video_codec = video_codec;
     tr.audio_codec = audio_codec;

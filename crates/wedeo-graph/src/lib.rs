@@ -6,6 +6,7 @@
 
 pub mod contract;
 pub mod dag;
+pub mod envelope;
 pub mod filter;
 pub mod timeline;
 

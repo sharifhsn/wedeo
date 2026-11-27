@@ -754,12 +754,11 @@ wedeo ffmpeg -i input.wav -af 'adelay=25|50,apad=pad_len=77' delayed.wav
 ```
 
 Single-input audio chains support constant gain in float, double and
-fixed precision, sample- or timestamp-based `atrim`, linear `afade`,
+fixed precision, sample- or timestamp-based `atrim`, shaped `afade`,
 per-channel `adelay`, finite `apad`, `anull` and `asetpts=PTS-STARTPTS`.
 A bare `apad` can use an explicit output time limit. Padding drains one
 chunk at a time. Unknown simple filters and filtering with explicit audio
-stream copy return errors. General filter expressions, nonlinear fades,
-general multi-output graphs and arbitrary filter expressions remain open.
+stream copy return errors. Arbitrary evaluation expressions and multiple filtered outputs remain open.
 
 ## Explicit soundtrack selection
 
@@ -789,4 +788,18 @@ wedeo ffmpeg -i first.wav -i second.wav -filter_complex '[1:a]adelay=237S:all=1[
 FFmpeg duration modes. A nonzero dropout transition updates its gain per
 output block; the available FIFO lengths at EOF can affect samples during
 that transition. `dropout_transition=0` requests immediate renormalization.
-Labelled complex graphs currently produce one encoded audio output.
+A graph can emit one filtered soundtrack alongside mapped video or other
+audio. Mapped file streams keep their requested output order. Multi-input
+requests for encoding use the normal decoder and encoder path. For example,
+the following preserves the original video and soundtrack and adds an edit:
+
+```sh
+wedeo ffmpeg -i movie.mp4 -i voice.wav -filter_complex '[0:a][1:a]amix=normalize=0[edit]' -map 0:v -map 0:a -map '[edit]' -c copy -c:a:1 flac with-edit.mp4
+```
+
+`amerge` routes channels to named speaker positions and stops at the shortest
+input. `acrossfade` supports successive clips, shortened overlap for short
+middle segments, independent fade-in/out curves and non-overlap fades.
+`afade` and `acrossfade` use the same sample-domain curve functions as the
+FFmpeg reference. The runtime gate checks actual compressed video packet
+clocks and hashes, channel order, and complete decoded PCM.

@@ -254,10 +254,11 @@ impl Muxer for MkvMuxer {
                 _ => 0,
             };
             let media_type = track.params.media_type();
-            let edit = matches!(
-                track.codec_id,
-                CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3
-            )
+            let edit = (media_type == MediaType::Video
+                || matches!(
+                    track.codec_id,
+                    CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3
+                ))
             .then(|| track.single_media_edit())
             .flatten();
             let padding = track.params.audio().map_or(0, |a| {

@@ -25,7 +25,7 @@ pub(crate) fn expression(opts: &[(String, String)], stream: usize) -> Option<&st
         })
         .map(|(_, v)| v.as_str())
 }
-fn samples(text: &str, rate: u32) -> Result<i64> {
+pub(crate) fn samples(text: &str, rate: u32) -> Result<i64> {
     let (s, scale) = if let Some(s) = text.strip_suffix("ms") {
         (s, 0.001)
     } else if let Some(s) = text.strip_suffix("us") {
@@ -281,6 +281,7 @@ struct Delay {
     delays: Vec<i64>,
     lines: Vec<VecDeque<u8>>,
     remaining: i64,
+    common: Option<VecDeque<u8>>,
 }
 impl Delay {
     fn shift(&mut self, mut b: AudioBlock, from: i64, input: bool) -> Result<AudioBlock> {
@@ -297,6 +298,23 @@ impl Delay {
             .try_data_mut()
             .ok_or_else(|| invalid("unwritable delay output"))?;
         let quiet = if b.format == SampleFormat::U8 { 128 } else { 0 };
+        if let Some(line) = &mut self.common {
+            let stride = width * channels;
+            if input {
+                line.extend(src.iter().copied());
+            }
+            let lead = (self.delays[0] - from).clamp(0, i64::from(b.nb_samples)) as usize * stride;
+            bytes[..lead].fill(quiet);
+            let available = (size - lead).min(line.len());
+            let (first, second) = line.as_slices();
+            let n = first.len().min(available);
+            bytes[lead..lead + n].copy_from_slice(&first[..n]);
+            bytes[lead + n..lead + available].copy_from_slice(&second[..available - n]);
+            bytes[lead + available..].fill(quiet);
+            line.drain(..available);
+            b.planes[0] = plane;
+            return Ok(b);
+        }
         for (n, (frame, out)) in src
             .chunks_exact(channels * width)
             .zip(bytes.chunks_exact_mut(channels * width))
@@ -487,12 +505,24 @@ pub(crate) fn attach(
                         "duration",
                         "c",
                         "curve",
+                        "silence",
+                        "unity",
                     ],
                 )?;
                 let get = |a, b| p.get(a).or_else(|| p.get(b)).copied();
-                if get("c", "curve").is_some_and(|v| v != "tri") {
-                    return Err(invalid("unsupported afade curve"));
-                }
+                let curve = get("c", "curve").unwrap_or("tri").parse()?;
+                let silence = p
+                    .get("silence")
+                    .copied()
+                    .unwrap_or("0")
+                    .parse()
+                    .map_err(|_| invalid("invalid fade silence gain"))?;
+                let unity = p
+                    .get("unity")
+                    .copied()
+                    .unwrap_or("1")
+                    .parse()
+                    .map_err(|_| invalid("invalid fade unity gain"))?;
                 let kind = match get("t", "type").unwrap_or("in") {
                     "in" | "0" => FadeKind::In,
                     "out" | "1" => FadeKind::Out,
@@ -520,7 +550,10 @@ pub(crate) fn attach(
                 builder.add_audio_filter(
                     "afade",
                     c.clone(),
-                    on_sample_clock(FadeFilter::new(kind, Timestamp::new(start), n, tb)),
+                    on_sample_clock(
+                        FadeFilter::new(kind, Timestamp::new(start), n, tb)
+                            .audio_shape(curve, silence, unity)?,
+                    ),
                 )?
             }
             "adelay" => {
@@ -561,6 +594,7 @@ pub(crate) fn attach(
                 c.format = c.format.packed();
                 let filter = Delay {
                     clock: Silence::new(&c, pool, end),
+                    common: delays.iter().all(|&d| d == remaining).then(VecDeque::new),
                     lines: vec![VecDeque::new(); delays.len()],
                     delays,
                     remaining,
