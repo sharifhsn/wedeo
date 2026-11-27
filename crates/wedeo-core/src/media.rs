@@ -422,6 +422,8 @@ pub enum SideData {
     /// Original ADTS transport frame for lossless packet copy. The coded AAC
     /// payload is also available separately in Packet::data.
     OriginalAdtsFrame(Buffer),
+    /// Raw data blocks declared by the AAC transport or emitted by the encoder.
+    AacRawBlocks(u8),
     /// PES stream id for an access unit carried in MPEG-TS.
     MpegTsStreamId(u8),
     /// Original three- or four-byte start codes for AVC NALs converted to length prefixes.

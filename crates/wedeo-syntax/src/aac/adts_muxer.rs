@@ -38,6 +38,8 @@ struct Config {
     header: AdtsHeader,
     pce: Vec<u8>,
     wrote_pce: bool,
+    asc: Vec<u8>,
+    counter: Option<Box<rusty_aac::decode::Decoder>>,
 }
 impl Config {
     fn parse(data: &[u8]) -> Result<Self> {
@@ -88,14 +90,37 @@ impl Config {
             header,
             pce,
             wrote_pce: false,
+            asc: data.to_vec(),
+            counter: None,
         })
     }
+    fn raw_blocks(&mut self, packet: &Packet) -> Result<u8> {
+        if let Some(n) = packet.side_data.iter().find_map(|s| match s {
+            SideData::AacRawBlocks(n) => Some(*n),
+            _ => None,
+        }) {
+            return Ok(n);
+        }
+        // Container timestamps can describe one AU even when the sample
+        // physically carries several. Only AAC syntax determines the count.
+        if self.counter.is_none() {
+            let asc = rusty_aac::config::parse(&self.asc)
+                .map_err(|e| Error::invalid_data("adts", e.to_string()))?;
+            let decoder = rusty_aac::decode::Decoder::with_stream_config(asc)
+                .map_err(|e| Error::unsupported("adts", e.to_string()))?;
+            self.counter = Some(Box::new(decoder));
+        }
+        decode_raw_blocks(self.counter.as_mut().unwrap(), packet.data.data())
+            .map(|(_, count)| count)
+            .map_err(|e| Error::invalid_data("adts", e.to_string()))
+    }
+
     fn matches_original(&self, frame: &[u8], data: &[u8]) -> bool {
         let Ok(h) = parse_adts_header(frame) else {
             return false;
         };
         if usize::from(h.frame_length) != frame.len()
-            || h.num_raw_data_blocks != 1
+            || (h.num_raw_data_blocks != 1 && !h.protection_absent)
             || (h.object_type, h.sampling_index, h.channel_config)
                 != (
                     self.header.object_type,
@@ -172,18 +197,20 @@ impl Muxer for AdtsMuxer {
                     .write_all(frame)
                     .map_err(|e| Error::io("adts", &e));
             }
-            let prefix = if config.wrote_pce {
-                &[]
+            let prefix_len = if config.wrote_pce {
+                0
             } else {
-                config.pce.as_slice()
+                config.pce.len()
             };
             let size = data
                 .len()
-                .checked_add(ADTS_HEADER_SIZE + prefix.len())
+                .checked_add(ADTS_HEADER_SIZE + prefix_len)
                 .filter(|n| *n <= MAX_FRAME_BYTES)
                 .ok_or_else(|| {
                     Error::invalid_data("adts", "AAC frame exceeds 13-bit ADTS length")
                 })?;
+            config.header.num_raw_data_blocks = config.raw_blocks(p)?;
+            let prefix = &config.pce[..prefix_len];
             config.header.frame_length = size as u16;
             self.sink
                 .write_all(&build_adts_header(&config.header)?)

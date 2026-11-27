@@ -2,10 +2,12 @@
 import argparse
 import json
 import math
+import subprocess
 from pathlib import Path
 import tempfile
 
 from check_ac3 import run, sample_array
+from check_alac import source
 
 
 def main():
@@ -100,6 +102,40 @@ def main():
         assert framed[1] & 1 == 0
         assert run(*wd, "-i", "-", "-c:a", "copy", "-f", "adts", "-", data=framed) == framed
         compare(protected, "he", 2, pipe=True)
+        # Pack real LC blocks using FFprobe's independent byte boundaries.
+        # The reference MP4 muxer can index each group as only 1024 samples.
+        source(wav, 16, 4, 8193, 48000)
+        single, grouped, movie = (root / name for name in ("single.aac", "grouped.aac", "groups.mp4"))
+        run(*ff, "-i", wav, "-c:a", "aac", "-f", "adts", single)
+        wire = single.read_bytes()
+        index = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
+                               "packet=pos,size", "-of", "json", single))["packets"]
+        units = [wire[int(p["pos"]):int(p["pos"])+int(p["size"])] for p in index]
+        packed = bytearray()
+        for start in range(0, len(units), 3):
+            group = units[start:start+3]
+            header = bytearray(group[0][:7])
+            data = b"".join(frame[7:] for frame in group)
+            size = len(data) + 7
+            header[3] = (header[3] & 252) | (size >> 11)
+            header[4] = (size >> 3) & 255
+            header[5] = ((size & 7) << 5) | (header[5] & 31)
+            header[6] = (header[6] & 252) | (len(group) - 1)
+            packed.extend(header + data)
+        grouped.write_bytes(packed)
+        native = run(*wd, "-i", single, "-f", "s16le", "-")
+        assert len(native) == 2 * 1024 * len(units)
+        assert run(*wd, "-i", "pipe:0", "-f", "s16le", "-", data=packed) == native
+        for writer in (ff, wd):
+            run(*writer, "-i", grouped, "-c:a", "copy", "-f", "mp4", movie)
+            assert run(*wd, "-i", movie, "-f", "s16le", "-") == native
+            proof = json.loads(run(args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", movie))
+            assert proof["verified"] and proof["decoded_tracks"][0]["audio_sample_frames"] * 2 == len(native)
+            assert run(*wd, "-i", movie, "-c:a", "copy", "-f", "adts", "-") == packed
+        packed[6] &= 252  # Three actual blocks declared as one.
+        bad = subprocess.run([args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", "pipe:0"],
+                             input=packed, capture_output=True, timeout=10)
+        assert bad.returncode and b"block count" in bad.stderr, (bad.returncode, bad.stderr)
         print("Six AAC profiles, presentation edits, implicit extensions, file/pipe decode and ADTS copy passed")
 
 

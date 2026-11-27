@@ -422,6 +422,47 @@ pub fn build_adts_header(hdr: &AdtsHeader) -> Result<[u8; ADTS_HEADER_SIZE]> {
     Ok(out)
 }
 
+/// Drain all raw data blocks rather than discarding the suffix of a container
+/// packet. Like avcodec's AAC decoder, accept zero fill after its last ID_END.
+pub fn decode_raw_blocks(
+    decoder: &mut rusty_aac::decode::Decoder,
+    data: &[u8],
+) -> rusty_aac::Result<(rusty_aac::DecodedAudio, u8)> {
+    let (mut pcm, consumed) = decoder.decode_block(data, None)?;
+    let mut remaining = data
+        .get(consumed..)
+        .filter(|_| consumed > 0)
+        .ok_or_else(|| rusty_aac::Error::invalid("invalid AAC block length"))?;
+    let mut count = 1;
+    while remaining.iter().any(|&b| b != 0) {
+        if count == 4 {
+            return Err(rusty_aac::Error::unsupported(
+                "more than four raw AAC blocks in one packet",
+            ));
+        }
+        let (next, used) = decoder.decode_block(remaining, None)?;
+        if used == 0
+            || used > remaining.len()
+            || next.channels != pcm.channels
+            || next.sample_rate != pcm.sample_rate
+        {
+            return Err(rusty_aac::Error::invalid("invalid packed AAC block"));
+        }
+        pcm.samples.extend_from_slice(&next.samples);
+        remaining = &remaining[used..];
+        count += 1;
+    }
+    Ok((pcm, count))
+}
+
+pub fn declared_raw_blocks(packet: &wedeo_core::Packet) -> Option<u8> {
+    packet.side_data.iter().find_map(|s| match s {
+        wedeo_core::SideData::AacRawBlocks(n) => Some(*n),
+        wedeo_core::SideData::OriginalAdtsFrame(b) => b.data().get(6).map(|v| (v & 3) + 1),
+        _ => None,
+    })
+}
+
 /// Find the earliest candidate 12-bit `0xFFF` ADTS syncword (`FF Fx` with `layer == 0`).
 fn find_adts_sync(buf: &[u8]) -> Option<usize> {
     if buf.len() < 2 {
@@ -432,7 +473,6 @@ fn find_adts_sync(buf: &[u8]) -> Option<usize> {
 
 /// Raw AAC ADTS framer implementing [`ElementaryFramer`] with exact `1024 / sample_rate` timing.
 pub struct AacAdtsFramer {
-    preserve_transport: bool,
     last_config: Option<(u8, u32, u8)>,
     last_pce: Vec<u8>,
 }
@@ -440,7 +480,6 @@ pub struct AacAdtsFramer {
 impl AacAdtsFramer {
     pub fn new() -> Self {
         Self {
-            preserve_transport: false,
             last_config: None,
             last_pce: Vec::new(),
         }
@@ -454,10 +493,6 @@ impl Default for AacAdtsFramer {
 }
 
 impl ElementaryFramer for AacAdtsFramer {
-    fn preserve_transport(&mut self) {
-        self.preserve_transport = true;
-    }
-
     fn format_name(&self) -> &'static str {
         "aac"
     }
@@ -550,10 +585,10 @@ impl ElementaryFramer for AacAdtsFramer {
 
         // The graph pairs AudioSpecificConfig with raw access units (as does
         // FFmpeg's aac_adtstoasc). The transport header is not AAC spectral data.
-        if hdr.num_raw_data_blocks != 1 {
+        if hdr.num_raw_data_blocks != 1 && !hdr.protection_absent {
             return Err(Error::unsupported(
                 "aac/adts",
-                "multiple raw data blocks per ADTS frame",
+                "CRC-protected ADTS with multiple raw data blocks",
             ));
         }
         let key = (hdr.object_type, hdr.sample_rate, hdr.channel_config);
@@ -627,17 +662,8 @@ impl ElementaryFramer for AacAdtsFramer {
         tb: Rational,
     ) -> wedeo_core::Packet {
         use wedeo_core::{Buffer, Packet, SideData, TrackId};
-        // The usual unprotected MPEG-4 VBR header is reproduced by the muxer.
-        if !self.preserve_transport
-            && range.start == 7
-            && frame[1] == 0xf1
-            && frame[2] & 2 == 0
-            && frame[3] & 0x3c == 0
-            && frame[5] & 31 == 31
-            && frame[6] == 0xfc
-        {
-            return Packet::new(Buffer::from_slice(&frame[range]), TrackId(0), tb);
-        }
+        // Share the wire bytes with the raw payload. The decoder can validate
+        // the header's block count and a stream copy can reuse the exact frame.
         let whole = Buffer::from_slice(frame);
         let mut p = Packet::new(
             whole.subslice(range).expect("validated AAC frame range"),

@@ -585,6 +585,7 @@ impl Encoder for Stream {
         let offset = coded.pts - i64::from(delay);
         let tb = Rational::new(1, self.rate as i32);
         let mut p = Packet::new(Buffer::from_slice(&coded.data), self.id, tb);
+        p.side_data.push(SideData::AacRawBlocks(1));
         p.pts = self.clock.pts(offset);
         p.dts = p.pts;
         p.flags |= PacketFlags::KEY;

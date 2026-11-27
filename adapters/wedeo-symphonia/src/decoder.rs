@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -86,6 +87,7 @@ pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock)
                 | SideData::NewExtradata(_)
                 | SideData::OriginalLoasFrame { .. }
                 | SideData::MpegTsStreamId(_)
+                | SideData::AacRawBlocks(_)
                 | SideData::OriginalAdtsFrame(_)
                 | SideData::OggPage { .. }
                 | SideData::OggLink { .. }
@@ -386,7 +388,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             }
             let raw_ts = pkt.pts.get().unwrap_or(0).max(0) as u64;
             let mut raw_dur = pkt.duration.max(0) as u64;
-            let mut data = pkt.data.data().to_vec();
+            let mut data = Cow::Borrowed(pkt.data.data());
             let mut pad_frames = 0;
             if let Some(block) = self.adpcm {
                 let valid = block.packet_frames(data.len() as u64);
@@ -405,7 +407,7 @@ impl Decoder for SymphoniaDecoderWrapper {
                         kind: HealthIssue::TruncatedPacket,
                         detail: "incomplete WAV ADPCM header or channel group",
                     });
-                    data.truncate(data.len() - tail);
+                    data = Cow::Borrowed(&pkt.data.data()[..data.len() - tail]);
                     if data.is_empty() {
                         continue;
                     }
@@ -415,7 +417,9 @@ impl Decoder for SymphoniaDecoderWrapper {
                 // Symphonia expects complete fixed-size blocks. Only emit frames
                 // backed by the bytes supplied in the last partial block.
                 pad_frames = (raw_dur - valid) as usize;
-                data.resize(blocks * block.block_bytes(), 0);
+                if data.len() != blocks * block.block_bytes() {
+                    data.to_mut().resize(blocks * block.block_bytes(), 0);
+                }
                 if let Backend::Symphonia(inner) = &mut self.inner
                     && inner.codec_params().max_frames_per_packet.unwrap_or(0) < raw_dur
                 {
@@ -426,18 +430,11 @@ impl Decoder for SymphoniaDecoderWrapper {
                         .map_err(|e| from_symphonia(COMPONENT, e))?;
                 }
             }
-            let sym_pkt = SymphoniaPacket::new_from_boxed_slice(
-                self.track_id.0,
-                raw_ts,
-                raw_dur,
-                data.into_boxed_slice(),
-            );
-
             let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
                 Backend::Mp3(decoder) => decoder
                     .frame(
-                        sym_pkt.buf(),
+                        &data,
                         self.sample_rate,
                         &self.channel_layout,
                         &self.ctx.pool,
@@ -456,15 +453,27 @@ impl Decoder for SymphoniaDecoderWrapper {
                         DecodedPcm::Packed(block)
                     }),
                 Backend::Mp2(decoder) => decoder
-                    .decode(sym_pkt.buf(), &self.ctx.pool)
+                    .decode(&data, &self.ctx.pool)
                     .map(DecodedPcm::Packed),
-                Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
+                Backend::Vorbis(decoder) => decoder.decode(&data).map(DecodedPcm::Planes),
                 Backend::Aac(decoder) => decoder
-                    .decode(sym_pkt.buf(), &self.ctx.pool)
+                    .decode(
+                        &data,
+                        wedeo_syntax::aac::declared_raw_blocks(&pkt),
+                        &self.ctx.pool,
+                    )
                     .map(DecodedPcm::Packed),
-                Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
-                Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
-                Backend::Symphonia(decoder) => decoder.decode(&sym_pkt).map(DecodedPcm::Planes),
+                Backend::ImaQt(decoder) => decoder.decode(&data).map(DecodedPcm::Planes),
+                Backend::Ima(decoder) => decoder.decode(&data).map(DecodedPcm::Planes),
+                Backend::Symphonia(decoder) => {
+                    let packet = SymphoniaPacket::new_from_boxed_slice(
+                        self.track_id.0,
+                        raw_ts,
+                        raw_dur,
+                        data.into_owned().into_boxed_slice(),
+                    );
+                    decoder.decode(&packet).map(DecodedPcm::Planes)
+                }
             };
             let decoded = match decoded {
                 Ok(buf) => buf,

@@ -1,4 +1,4 @@
-//! AAC profiles and speaker configurations outside Symphonia’s mono/stereo LC decoder.
+//! Native AAC decoding with complete raw-data-block consumption.
 use rusty_aac::{config::StreamConfig, decode::Decoder};
 use std::sync::Arc;
 use symphonia::core::errors::{Result, decode_error};
@@ -14,16 +14,10 @@ pub(crate) struct AacDecoder {
 }
 impl AacDecoder {
     pub fn handles(asc: &AudioSpecificConfig) -> bool {
-        match asc.object_type {
-            aot::AAC_MAIN | aot::AAC_LTP | aot::ER_AAC_LD | aot::ER_AAC_ELD => true,
-            aot::AAC_LC => {
-                asc.channel_config == 0
-                    || asc.channels > 2
-                    || asc.frame_length != 1024
-                    || (asc.ext_object_type == aot::SBR && asc.sbr != Some(false))
-            }
-            _ => false,
-        }
+        matches!(
+            asc.object_type,
+            aot::AAC_MAIN | aot::AAC_LC | aot::AAC_LTP | aot::ER_AAC_LD | aot::ER_AAC_ELD
+        )
     }
 
     pub fn new(asc: &[u8], rate: u32, layout: ChannelLayout) -> wedeo_core::Result<Self> {
@@ -52,19 +46,31 @@ impl AacDecoder {
     pub fn reset(&mut self) {
         self.decoder = None;
     }
-    pub fn decode(&mut self, data: &[u8], pool: &Arc<BufferPool>) -> Result<AudioBlock> {
+    pub fn decode(
+        &mut self,
+        data: &[u8],
+        expected: Option<u8>,
+        pool: &Arc<BufferPool>,
+    ) -> Result<AudioBlock> {
         if self.decoder.is_none() {
             self.decoder = Some(
                 Decoder::with_stream_config(self.config.clone())
                     .map_err(|_| symphonia::core::errors::Error::DecodeError("AAC reset failed"))?,
             );
         }
-        let block = self
-            .decoder
-            .as_mut()
-            .unwrap()
-            .decode(data, None)
-            .map_err(|_| symphonia::core::errors::Error::DecodeError("invalid AAC access unit"))?;
+        let (block, count) = wedeo_syntax::aac::decode_raw_blocks(
+            self.decoder.as_mut().unwrap(),
+            data,
+        )
+        .map_err(|e| match e {
+            rusty_aac::Error::Unsupported(_) => symphonia::core::errors::Error::Unsupported(
+                "unsupported AAC syntax or raw block count",
+            ),
+            _ => symphonia::core::errors::Error::DecodeError("invalid AAC access unit"),
+        })?;
+        if expected.is_some_and(|n| n != count) {
+            return decode_error("AAC raw block count differs from transport header");
+        }
         let channels = usize::from(block.channels);
         let output_channels = self.layout.nb_channels as usize;
         // rusty_aac 2.3 represents both an absent PS flag and an explicit
