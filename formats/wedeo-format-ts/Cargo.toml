@@ -1,0 +1,16 @@
+[package]
+name = "wedeo-format-ts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MPEG transport stream demuxing for Wedeo"
+
+[lints]
+workspace = true
+
+[dependencies]
+wedeo-core.workspace = true
+mpeg2ts-reader = "=0.18.2"
+wedeo-syntax = { path = "../../crates/wedeo-syntax", version = "0.3.1", default-features = false, features = ["aac", "h264"] }

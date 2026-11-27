@@ -418,6 +418,8 @@ pub enum SideData {
     /// Original ADTS transport frame for lossless packet copy. The coded AAC
     /// payload is also available separately in Packet::data.
     OriginalAdtsFrame(Buffer),
+    /// PES stream id for an access unit carried in MPEG-TS.
+    MpegTsStreamId(u8),
     /// Physical LOAS packet for exact stream copy and packet inspection.
     OriginalLoasFrame {
         wire: Buffer,

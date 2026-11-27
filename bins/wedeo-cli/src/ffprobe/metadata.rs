@@ -31,6 +31,10 @@ pub(super) fn metadata_json(
                 ("codec_type".into(), JsonValue::Str(t.media_type.clone())),
                 ("time_base".into(), JsonValue::Str(clock.output.to_string())),
             ];
+            if let Some(tag) = clock.ts_type {
+                obj.push(("id".into(), JsonValue::Str(format!("0x{:x}", t.id))));
+                obj.push(("codec_tag".into(), JsonValue::Str(format!("0x{tag:04x}"))));
+            }
             if let Some(w) = t.width {
                 obj.push(("width".into(), JsonValue::Int(i64::from(w))));
             }

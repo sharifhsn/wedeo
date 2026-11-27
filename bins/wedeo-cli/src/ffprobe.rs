@@ -366,6 +366,11 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     let chapters = sections.active("chapter");
     let adts = header.format_name == "aac" && (streams || show_format);
     let mut rep = inspect_open(reg, &InspectReq::new(path), &mut *demux, false)?;
+    for track in &mut rep.tracks {
+        if let Some(name) = demux.reported_codec_name(wedeo::TrackId(track.id)) {
+            track.codec = name.to_owned();
+        }
+    }
     if let [clock] = clocks.as_slice()
         && clock.raw
     {

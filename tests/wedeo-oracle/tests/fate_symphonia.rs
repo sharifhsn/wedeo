@@ -833,6 +833,7 @@ fn native_flac_seek_preserves_every_sample_through_eos() {
 fn audio_seek_primes_overlap_and_returns_the_exact_suffix() {
     for (codec, name, channels, kbps) in [
         ("libvorbis", "seek.ogg", 2, "128k"),
+        ("aac", "transport.ts", 2, "128k"),
         ("mp2", "seek.mp2", 2, "192k"),
         ("mp2", "discrete.mp2", 1, "384k"),
         ("libmp3lame", "indexed.mp3", 2, "128k"),
@@ -866,11 +867,24 @@ fn audio_seek_primes_overlap_and_returns_the_exact_suffix() {
         assert!(status.success());
         let (_, _, _, all) = decode_wedeo_samples_raw(&path);
         let mut r = wedeo::audio::AudioReader::open(&default_registry(), &path).unwrap();
+        let origin = if name == "transport.ts" {
+            let t = &r.header().tracks[0];
+            t.start_time
+                .rescale(
+                    t.time_base,
+                    Rational::new(1, 48000),
+                    wedeo::core::Rounding::NearInf,
+                )
+                .get()
+                .unwrap()
+        } else {
+            0
+        };
         for tick in [0, 497, 199117, 775, 281003] {
             r.seek(SeekTarget {
                 track: None,
                 time_base: Rational::new(1, 48000),
-                timestamp: Timestamp::new(tick),
+                timestamp: Timestamp::new(origin + tick),
                 backward: true,
             })
             .unwrap();
@@ -889,7 +903,7 @@ fn audio_seek_primes_overlap_and_returns_the_exact_suffix() {
                                 wedeo::core::Rounding::NearInf
                             )
                             .get(),
-                        Some(tick)
+                        Some(origin + tick)
                     );
                 }
                 bytes.extend_from_slice(block.planes[0].data());

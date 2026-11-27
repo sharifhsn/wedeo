@@ -29,6 +29,7 @@ impl RawInput {
         layout: Option<&ChannelLayout>,
     ) -> Option<Self> {
         let format = match name {
+            Some("mpegts") => return Some(Self::Elementary("mpegts")),
             Some("loas") => return Some(Self::Elementary("loas")),
             Some("aac") => return Some(Self::Elementary("aac")),
             Some(name) => RawPcm::named(name)?,

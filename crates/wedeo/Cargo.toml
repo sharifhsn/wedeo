@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "mpegts", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -26,6 +26,7 @@ vp9 = ["dep:wedeo-codec-vp9", "syntax"]
 mp4 = ["dep:wedeo-format-mp4", "syntax"]
 mkv = ["dep:wedeo-format-mkv", "syntax"]
 ivf = ["dep:wedeo-format-ivf"]
+mpegts = ["dep:wedeo-format-ts"]
 symphonia = ["dep:wedeo-symphonia"]
 rav1e = ["dep:wedeo-rav1e"]
 rav1d = ["dep:wedeo-rav1d"]
@@ -44,6 +45,7 @@ wedeo-codec-vp9 = { workspace = true, optional = true }
 wedeo-format-mp4 = { workspace = true, optional = true }
 wedeo-format-mkv = { workspace = true, optional = true }
 wedeo-format-ivf = { workspace = true, optional = true }
+wedeo-format-ts = { workspace = true, optional = true }
 wedeo-symphonia = { workspace = true, optional = true }
 wedeo-rav1e = { workspace = true, optional = true }
 wedeo-rav1d = { workspace = true, optional = true }

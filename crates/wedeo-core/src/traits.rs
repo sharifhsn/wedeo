@@ -67,6 +67,10 @@ impl DemuxItem {
 /// Container demuxer owning its `ByteSource` cleanly (no borrowed-I/O `DeadIo` hacks).
 pub trait Demuxer: Send {
     fn header(&self) -> &ContainerHeader;
+    /// Wire codec name when the container view differs from the decoder's raw-packet codec.
+    fn reported_codec_name(&self, _track: TrackId) -> Option<&'static str> {
+        None
+    }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>>;
     /// Deliver container events in physical order alongside the ordinary packets.
     fn read_item(&mut self) -> Result<RecvStatus<DemuxItem>> {

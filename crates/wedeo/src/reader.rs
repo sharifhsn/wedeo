@@ -186,7 +186,10 @@ impl TrackReader {
     }
 
     pub(crate) fn seek(&mut self, target: SeekTarget) -> Result<()> {
-        self.demuxer.seek(target)?;
+        self.demuxer.seek(SeekTarget {
+            track: target.track.or(Some(self.track_id)),
+            ..target
+        })?;
         self.decoder.flush();
         self.pending_pkt = None;
         self.demux_eof = false;

@@ -27,6 +27,7 @@ wedeo = { path = "../../crates/wedeo", default-features = false, features = [
     "mp4",
     "mkv",
     "ivf",
+    "mpegts",
     "symphonia",
 ] }
 

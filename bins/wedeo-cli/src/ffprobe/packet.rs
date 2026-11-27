@@ -11,6 +11,7 @@ pub(super) struct ProbeClock {
     cursor: i64,
     pub(super) raw: bool,
     matroska: bool,
+    pub(super) ts_type: Option<u32>,
     reordered_pts: Vec<Option<i64>>,
     vorbis_comments: bool,
     matroska_vorbis: Option<wedeo::syntax::vorbis::PacketClock>,
@@ -74,6 +75,7 @@ impl ProbeClock {
             raw,
             first: true,
             matroska: format == "matroska",
+            ts_type: (format == "mpegts").then_some(t.codec_tag),
             reordered_pts: vec![None; reorder],
             matroska_vorbis: if format == "matroska" && t.codec_id == CodecId::Vorbis {
                 t.params
@@ -124,6 +126,9 @@ impl ProbeClock {
                     discard = discard.max(*skip_end);
                 }
                 SideData::OriginalLoasFrame { wire, .. } => bytes = wire.data(),
+                SideData::OriginalAdtsFrame(original) if self.ts_type.is_some() => {
+                    bytes = original.data()
+                }
                 SideData::OriginalAdtsFrame(original) => {
                     bytes = original.data();
                     pos = pos
@@ -260,6 +265,15 @@ impl ProbeClock {
             fields.push(("data_hash", JsonValue::Str(format!("{hash}:{digest}"))));
         }
         let mut side_data = Vec::new();
+        if let Some(id) = pkt.side_data.iter().find_map(|s| match s {
+            SideData::MpegTsStreamId(id) if self.ts_type.is_some() => Some(*id),
+            _ => None,
+        }) {
+            side_data.push(JsonValue::obj(vec![
+                ("side_data_type", JsonValue::Str("MPEGTS Stream ID".into())),
+                ("id", JsonValue::Int(id.into())),
+            ]));
+        }
         if skip != 0 || discard != 0 {
             let side = JsonValue::obj(vec![
                 ("side_data_type", JsonValue::Str("Skip Samples".into())),

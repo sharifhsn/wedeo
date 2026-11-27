@@ -85,6 +85,7 @@ pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock)
             SideData::SampleTrim { .. }
                 | SideData::NewExtradata(_)
                 | SideData::OriginalLoasFrame { .. }
+                | SideData::MpegTsStreamId(_)
                 | SideData::OriginalAdtsFrame(_)
                 | SideData::OggPage { .. }
                 | SideData::OggLink { .. }
@@ -141,6 +142,7 @@ pub struct SymphoniaDecoderWrapper {
     flac_checks: Option<u64>,
     drained: bool,
     pending_skip: usize,
+    restart_aac: bool,
     alac_reorder: bool,
     vorbis: bool,
     mp3: bool,
@@ -304,6 +306,7 @@ impl SymphoniaDecoderWrapper {
             flac_checks: (track.codec_id == CodecId::Flac).then_some(0),
             drained: false,
             pending_skip: 0,
+            restart_aac: false,
             vorbis: track.codec_id == CodecId::Vorbis,
             mp3: track.codec_id == CodecId::Mp3,
             alac_reorder: track.codec_id == CodecId::Alac && audio.channel_layout.nb_channels >= 7,
@@ -346,6 +349,16 @@ impl Decoder for SymphoniaDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
+            if self.restart_aac
+                && let Backend::Symphonia(inner) = &mut self.inner
+            {
+                // Symphonia's AAC reset clears overlap, but retains the channel
+                // pair's noise generator. A new decode epoch needs both reset.
+                *inner = symphonia::default::get_codecs()
+                    .make(inner.codec_params(), &SymphoniaDecoderOptions::default())
+                    .map_err(|e| from_symphonia(COMPONENT, e))?;
+                self.restart_aac = false;
+            }
             if let Some(track) = pkt.side_data.iter().find_map(|s| match s {
                 SideData::OggLink { header, .. } => header.tracks.first(),
                 _ => None,
@@ -535,7 +548,11 @@ impl Decoder for SymphoniaDecoderWrapper {
             let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
-            if (self.vorbis
+            if (pkt
+                .side_data
+                .iter()
+                .any(|s| matches!(s, SideData::MpegTsStreamId(_)))
+                || self.vorbis
                 || self.mp3
                 || matches!(self.inner, Backend::ImaQt(_) | Backend::Mp2(_)))
                 && trim_start != 0
@@ -610,6 +627,8 @@ impl Decoder for SymphoniaDecoderWrapper {
             decoder.reset();
         }
         if let Backend::Symphonia(decoder) = &mut self.inner {
+            self.restart_aac =
+                decoder.codec_params().codec == symphonia::core::codecs::CODEC_TYPE_AAC;
             decoder.reset();
         }
         self.pending_packets.clear();

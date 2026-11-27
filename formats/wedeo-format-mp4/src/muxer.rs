@@ -41,8 +41,9 @@ pub struct TrackState {
     ec3_group: Option<crate::ec3::Group>,
     ec3_rate: u16,
     initial_audio_padding: u32,
-    first_audio_dts: Option<i64>,
-    last_audio_dts: Option<i64>,
+    first_dts: Option<i64>,
+    last_dts: Option<i64>,
+    video_end_pts: Option<i64>,
     trailing_media_ticks: i64,
 
     pub extradata: Vec<u8>,
@@ -461,8 +462,9 @@ impl Mp4Muxer {
                         CodecId::Eac3 => 1536,
                         _ => a.frame_size,
                     }),
-                first_audio_dts: None,
-                last_audio_dts: None,
+                first_dts: None,
+                last_dts: None,
+                video_end_pts: None,
                 trailing_media_ticks: 0,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
@@ -550,7 +552,7 @@ impl Mp4Muxer {
             .map(|clock| clock.duration(pkt.data.data()))
             .transpose()?;
         if let Some(n) = vorbis_frames
-            && track.last_audio_dts.is_none()
+            && track.last_dts.is_none()
             && track.edit_list.is_empty()
             && let Some(ts) = input_dts
             && rescale_q(
@@ -562,7 +564,7 @@ impl Mp4Muxer {
             dts = rescale_q(-n, Rational::new(1, track.sample_rate as i32), track_tb);
         }
         if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3)
-            && track.last_audio_dts.is_none()
+            && track.last_dts.is_none()
             && track.edit_list.is_empty()
             && track.initial_audio_padding != 0
             && let Some(ts) = input_dts
@@ -577,7 +579,7 @@ impl Mp4Muxer {
             }
         }
         if samples > 0
-            && let (Some(ts), Some(last)) = (input_dts, track.last_audio_dts)
+            && let (Some(ts), Some(last)) = (input_dts, track.last_dts)
         {
             dts = wedeo_core::time::audio_sample_clock(
                 ts,
@@ -681,7 +683,7 @@ impl Mp4Muxer {
                 Rational::new(1, track.sample_rate as i32),
                 track_tb,
             );
-            track.first_audio_dts.get_or_insert(dts);
+            track.first_dts.get_or_insert(dts);
             track.trailing_media_ticks = if pkt.duration > 0 {
                 (coded - i64::from(duration)).max(0)
             } else {
@@ -765,7 +767,16 @@ impl Mp4Muxer {
         } else {
             duration
         };
-        if pcm_frames.is_some()
+        let timed_video =
+            !self.fragmented && track.media_type == MediaType::Video && input_dts.is_some();
+        if timed_video {
+            let end = dts
+                .saturating_add(i64::from(cts_offset))
+                .saturating_add(i64::from(duration));
+            track.video_end_pts = Some(track.video_end_pts.map_or(end, |old| old.max(end)));
+        }
+        if timed_video
+            || pcm_frames.is_some()
             || matches!(
                 track.codec_id,
                 CodecId::Opus
@@ -781,7 +792,7 @@ impl Mp4Muxer {
                     | CodecId::AdpcmImaWav
             )
         {
-            if let Some(previous) = track.last_audio_dts {
+            if let Some(previous) = track.last_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
                     .ok()
                     .filter(|&d| d > 0);
@@ -796,8 +807,8 @@ impl Mp4Muxer {
                     }
                 }
             }
-            track.first_audio_dts.get_or_insert(dts);
-            track.last_audio_dts = Some(dts);
+            track.first_dts.get_or_insert(dts);
+            track.last_dts = Some(dts);
         }
         if let Some(n) = vorbis_frames
             && track.sample_rate == track.timescale
@@ -947,13 +958,15 @@ impl Mp4Muxer {
                 track.chunk_offsets = offsets;
                 track.pcm_chunk_counts = Some(counts);
             }
-            if let Some(start) = track.first_audio_dts
+            if let Some(start) = track.first_dts
                 && (start != 0 || track.trailing_media_ticks > 0)
                 && track.edit_list.is_empty()
             {
                 let media_tb = Rational::new(1, track.timescale as i32);
                 let movie_tb = Rational::new(1, self.movie_timescale as i32);
-                let delay = rescale_q_rnd(start, media_tb, movie_tb, Rounding::Down, false);
+                let first_cts = i64::from(track.cts_offsets.first().copied().unwrap_or(0));
+                let first_pts = start.saturating_add(first_cts);
+                let delay = rescale_q_rnd(first_pts, media_tb, movie_tb, Rounding::Down, false);
                 if delay > 0 {
                     track.edit_list.push(EditSegment {
                         media_time: wedeo_core::Timestamp::NONE,
@@ -962,13 +975,27 @@ impl Mp4Muxer {
                         rate: Rational::new(1, 1),
                     });
                 }
-                let skip = start.saturating_neg().max(0);
-                track.edit_list.push(EditSegment {
-                    media_time: wedeo_core::Timestamp::new(skip),
-                    duration: (track.duration_ts as i64)
+                let skip = if delay > 0 {
+                    first_cts
+                } else {
+                    start.saturating_neg().max(0)
+                };
+                // mov_write_edts_tag bases the leading empty edit on the first
+                // picture's presentation time. Its media edit retains decoder preroll.
+                let presented = if let Some(end) = track.video_end_pts {
+                    end.saturating_sub(first_pts).saturating_add(rescale_q(
+                        delay.min(0),
+                        movie_tb,
+                        media_tb,
+                    ))
+                } else {
+                    (track.duration_ts as i64)
                         .saturating_sub(skip)
                         .saturating_sub(track.trailing_media_ticks)
-                        .max(0),
+                };
+                track.edit_list.push(EditSegment {
+                    media_time: wedeo_core::Timestamp::new(skip),
+                    duration: presented.max(0),
                     time_base: media_tb,
                     rate: Rational::new(1, 1),
                 });

@@ -222,6 +222,8 @@ pub fn native_registry() -> Registry {
     let mut reg = Registry::new();
 
     // Native container formats first (highest probe priority).
+    #[cfg(feature = "mpegts")]
+    reg.register_demuxer(std::sync::Arc::new(wedeo_format_ts::Factory));
     #[cfg(feature = "wav")]
     wedeo_format_wav::register_wav(&mut reg);
     #[cfg(feature = "wav")]
