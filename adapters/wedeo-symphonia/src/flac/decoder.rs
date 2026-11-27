@@ -40,6 +40,12 @@ impl FullWidth {
         })
     }
     fn decode(&mut self, p: &Packet) -> Result<AudioBlock> {
+        if let Some(track) = p.side_data.iter().find_map(|s| match s {
+            SideData::OggLink { header, .. } => header.tracks.first(),
+            _ => None,
+        }) {
+            self.info = Self::new(track, self.ctx.clone())?.info;
+        }
         let head = oxideav_flac::frame::parse_frame_header(p.data.data()).map_err(backend_error)?;
         if head.sample_rate != 0 && head.sample_rate != self.info.sample_rate {
             return Err(bad("coded FLAC sample rate differs from STREAMINFO"));

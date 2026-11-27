@@ -42,7 +42,10 @@ impl MuxerFactory for Factory {
     }
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
         Ok(Box::new(Writer {
-            out: PacketWriter::new(sink),
+            out: Some(PacketWriter::new(sink)),
+            serial_base: std::collections::hash_map::RandomState::new().hash_one("wedeo ogg serial")
+                as u32,
+            link_origin: 0,
             tracks: BTreeMap::new(),
             opus_only: matches!(self, Self::Opus),
         }))
@@ -68,7 +71,9 @@ struct Track {
     pending: Option<(Vec<u8>, u64, Option<bool>)>,
 }
 struct Writer {
-    out: PacketWriter<'static, Box<dyn ByteSink>>,
+    out: Option<PacketWriter<'static, Box<dyn ByteSink>>>,
+    serial_base: u32,
+    link_origin: i64,
     tracks: BTreeMap<u32, Track>,
     opus_only: bool,
 }
@@ -104,8 +109,9 @@ impl Muxer for Writer {
         if h.tracks.is_empty() || !self.tracks.is_empty() {
             return Err(Error::invalid_argument("ogg", "expected audio tracks"));
         }
-        let base =
-            std::collections::hash_map::RandomState::new().hash_one("wedeo ogg serial") as u32;
+        let base = self.serial_base;
+        self.serial_base = base.wrapping_add(h.tracks.len() as u32);
+        let out = self.out.as_mut().unwrap();
         let mut headers = Vec::new();
         let mut art = super::ogg_flac::unassigned_art(h)?;
         for (i, t) in h.tracks.iter().enumerate() {
@@ -193,36 +199,61 @@ impl Muxer for Writer {
         // All BOS pages precede all remaining headers in a multiplexed file.
         for (id, serial, first, _) in &mut headers {
             if let Clock::Flac(state) = &mut self.tracks.get_mut(&id.0).unwrap().clock {
-                if self.out.inner_mut().is_seekable() {
+                if out.inner_mut().is_seekable() {
                     state.bos = Some(
-                        self.out
-                            .inner_mut()
+                        out.inner_mut()
                             .seek(std::io::SeekFrom::Current(0))
                             .map_err(io)?,
                     );
                 }
                 first[17..].copy_from_slice(&state.info.provisional());
             }
-            self.out
-                .write_packet(std::mem::take(first), *serial, EndPage, 0)
+            out.write_packet(std::mem::take(first), *serial, EndPage, 0)
                 .map_err(io)?;
         }
         for (_, serial, _, rest) in headers {
             let n = rest.len();
             for (i, data) in rest.into_iter().enumerate() {
-                self.out
-                    .write_packet(
-                        data,
-                        serial,
-                        if i + 1 == n { EndPage } else { NormalPacket },
-                        0,
-                    )
-                    .map_err(io)?;
+                out.write_packet(
+                    data,
+                    serial,
+                    if i + 1 == n { EndPage } else { NormalPacket },
+                    0,
+                )
+                .map_err(io)?;
             }
         }
         Ok(())
     }
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
+        if let Some((header, origin)) = p.side_data.iter().find_map(|s| match s {
+            SideData::OggLink { header, origin } => Some((header, *origin)),
+            _ => None,
+        }) {
+            if self.tracks.len() != 1 {
+                return Err(Error::unsupported(
+                    "ogg",
+                    "a chained packet copy requires a single output track",
+                ));
+            }
+            self.finish_link()?;
+            self.tracks.clear();
+            // A finished ogg::PacketWriter retains per-serial page buffers.
+            // Reuse only its byte sink so streaming memory is bounded per link.
+            let previous = self.out.take().unwrap();
+            self.out = Some(PacketWriter::new(previous.into_inner()));
+            let mut next = (**header).clone();
+            let [track] = next.tracks.as_mut_slice() else {
+                return Err(Error::invalid_data(
+                    "ogg",
+                    "expected one logical track in replacement link",
+                ));
+            };
+            track.id = p.track_id;
+            self.write_header(&next)?;
+            self.link_origin = origin;
+        }
+        let out = self.out.as_mut().unwrap();
         let t = self
             .tracks
             .get_mut(&p.track_id.0)
@@ -250,14 +281,13 @@ impl Muxer for Writer {
                         && t.page_bytes > 0
                         && p.len() > 65025 - t.page_bytes)
             });
-            self.out
-                .write_packet(
-                    data,
-                    t.serial,
-                    if close { EndPage } else { NormalPacket },
-                    g,
-                )
-                .map_err(io)?;
+            out.write_packet(
+                data,
+                t.serial,
+                if close { EndPage } else { NormalPacket },
+                g,
+            )
+            .map_err(io)?;
             if close || t.page_segments == 0 {
                 t.page_segments = 0;
                 t.page_bytes = 0;
@@ -265,7 +295,11 @@ impl Muxer for Writer {
             }
         }
         let data = p.data.data();
-        let pts = p.pts.rescale(p.time_base, t.tb, Rounding::NearInf).get();
+        let pts = p
+            .pts
+            .rescale(p.time_base, t.tb, Rounding::NearInf)
+            .get()
+            .map(|v| v.saturating_sub(self.link_origin));
         let skip_end = p
             .side_data
             .iter()
@@ -340,12 +374,16 @@ impl Muxer for Writer {
         Ok(())
     }
     fn finalize(mut self: Box<Self>) -> Result<()> {
+        self.finish_link()
+    }
+}
+impl Writer {
+    fn finish_link(&mut self) -> Result<()> {
+        let out = self.out.as_mut().unwrap();
         use symphonia::core::{checksum::Crc32, io::Monitor};
         for t in self.tracks.values_mut() {
             if let Some((data, g, _)) = t.pending.take() {
-                self.out
-                    .write_packet(data, t.serial, EndStream, g)
-                    .map_err(io)?;
+                out.write_packet(data, t.serial, EndStream, g).map_err(io)?;
             } else {
                 // Close a headers-only logical stream with zero laces. An
                 // empty packet would instead pretend to be a codec access unit.
@@ -357,14 +395,14 @@ impl Muxer for Writer {
                 let mut crc = Crc32::new(0);
                 crc.process_buf_bytes(&page);
                 page[22..26].copy_from_slice(&crc.crc().to_le_bytes());
-                self.out.inner_mut().write_all(&page).map_err(io)?;
+                out.inner_mut().write_all(&page).map_err(io)?;
             }
         }
         for t in self.tracks.values() {
             if let Clock::Flac(state) = &t.clock
                 && let Some(pos) = state.bos
             {
-                let dst = self.out.inner_mut();
+                let dst = out.inner_mut();
                 let end = dst.seek(std::io::SeekFrom::Current(0)).map_err(io)?;
                 dst.seek(std::io::SeekFrom::Start(pos)).map_err(io)?;
                 // A fresh logical writer rebuilds the fixed-size BOS page
@@ -380,6 +418,6 @@ impl Muxer for Writer {
                 dst.seek(std::io::SeekFrom::Start(end)).map_err(io)?;
             }
         }
-        self.out.inner_mut().flush().map_err(io)
+        out.inner_mut().flush().map_err(io)
     }
 }

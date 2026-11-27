@@ -1,0 +1,148 @@
+"""Compare chained Ogg playback and packet copy with independently decoded links."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from check_ac3 import run, sample_array
+from check_alac import source
+from check_ogg_flac import checksum, page_offsets
+
+
+def split_links(data):
+    starts = []
+    serials = set()
+    ended = True
+    for off, _, end in page_offsets(data):
+        flags = data[off+5]
+        serial = data[off+14:off+18]
+        if ended:
+            assert flags & 2 and serial not in serials
+            starts.append(off)
+            serials.add(serial)
+        else:
+            assert not flags & 2 and serial == current
+        current = serial
+        ended = bool(flags & 4)
+    assert ended
+    return [data[a:b] for a, b in zip(starts, starts[1:] + [len(data)])]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wedeo", required=True, type=Path)
+    parser.add_argument("--oracle", type=Path, default=Path("target/ffmpeg-oracle/ffmpeg"))
+    parser.add_argument("--libopus-reference", default="ffmpeg",
+                        help="FFmpeg installation with the libopus decoder for the independent PCM check")
+    args = parser.parse_args()
+    wd = [args.wedeo, "ffmpeg", "-y"]
+    ff = [args.oracle, "-v", "error", "-y"]
+    probe = args.oracle.with_name("ffprobe")
+
+    def decode(tool, audio, fmt):
+        return run(*tool, "-i", "pipe:0", "-f", fmt, "-", data=audio)
+
+    def packets(audio):
+        doc = json.loads(run(probe, "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                             "-of", "json", "pipe:0", data=audio))
+        return [p["data_hash"] for p in doc["packets"]]
+
+    def tags(link):
+        stream = json.loads(run(probe, "-v", "error", "-show_streams", "-of", "json",
+                                "pipe:0", data=link))["streams"][0]
+        return stream.get("tags", {})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        wav, out, chain = [root / name for name in ("source.wav", "copy.ogg", "chain.ogg")]
+        for codec, mask, bits in [("flac", 3, 24), ("libopus", 3, 16), ("libvorbis", 3, 16)]:
+            fmt = "s32le" if codec == "flac" else "s16le"
+            links = []
+            for i, count in enumerate([16037, 81019, 2073]):
+                source(wav, bits, mask, count, 16000)
+                options = {"flac": ["-frame_size", str([1024, 2048, 512][i])],
+                           "libopus": ["-b:a", str([32000, 64000, 48000][i])],
+                           "libvorbis": ["-q:a", str([2, 5, 3][i])]}[codec]
+                run(*ff, "-i", wav, "-c:a", codec, *options, "-metadata", f"title=part{i}", out)
+                links.append(out.read_bytes())
+            whole = b"".join(links)
+            chain.write_bytes(whole)
+            geometry = ["-show_entries", "stream=start_pts,duration_ts,time_base:format=duration", "-of", "json"]
+            for opts in (geometry, ["-show_packets", "-show_data_hash", "sha256", "-of", "json"]):
+                native = json.loads(run(args.wedeo, "ffprobe", *opts, chain))
+                oracle = json.loads(run(probe, "-v", "error", *opts, chain))
+                if native != oracle and "packets" in oracle:
+                    mismatch = next(((x, y) for x, y in zip(native["packets"], oracle["packets"]) if x != y), None)
+                    raise AssertionError((codec, len(native["packets"]), len(oracle["packets"]), mismatch))
+                assert native == oracle, (codec, native, oracle)
+            reference = b"".join(decode(ff, link, fmt) for link in links)
+            expected = b"".join(decode(wd, link, fmt) for link in links)
+            assert len(reference) == len(expected), (codec, len(reference), len(expected))
+            if codec == "flac":
+                assert expected == reference
+            elif codec == "libvorbis":
+                differences = (abs(a-b) for a, b in zip(sample_array("h", reference), sample_array("h", expected)))
+                assert max(differences) <= 1, codec
+            # Record independent decoder differences separately from the join invariant.
+            # Opus SILK decoding differs between FFmpeg's native decoder and opus1.
+            if codec == "libopus":
+                a, b = sample_array("h", reference), sample_array("h", expected)
+                public_api = [args.libopus_reference, "-v", "error", "-c:a", "libopus", "-request_sample_fmt", "flt"]
+                libopus = sample_array("h", b"".join(decode(public_api, link, fmt) for link in links))
+                assert len(libopus) == len(b)
+                peak = max(abs(x-y) for x, y in zip(libopus, b))
+                assert peak <= 2, peak
+                print("Opus signed-16 peak differences: FFmpeg native", max(abs(x-y) for x, y in zip(a, b)),
+                      "and libopus", peak)
+            payloads = [packets(link) for link in links]
+            for pipe in (False, True):
+                input_args = ["-i", "pipe:0" if pipe else chain]
+                data = whole if pipe else None
+                pcm = run(*wd, *input_args, "-f", fmt, "-", data=data)
+                assert pcm == expected, (codec, pipe, len(pcm), len(expected))
+                result = run(*wd, *input_args, "-c:a", "copy", "-f", "ogg",
+                             "pipe:1" if pipe else out, data=data)
+                copied = split_links(result if pipe else out.read_bytes())
+                assert len(copied) == len(links)
+                titles = [tags(link).get("title") for link in copied]
+                assert titles == [f"part{i}" for i in range(len(links))], (codec, pipe, titles)
+                assert [packets(link) for link in copied] == payloads
+                assert b"".join(decode(ff, link, fmt) for link in copied) == reference
+                if codec == "flac":
+                    report = json.loads(run(args.wedeo, "inspect", "--decoded-proof", "--json",
+                                            input_args[-1], data=data))
+                    track = report["decoded_tracks"][0]
+                    assert track["audio_sample_frames"] == len(expected)//8
+                    assert track["pcm_sha256"] == hashlib.sha256(expected).hexdigest()
+                    assert track["verified_flac_frame_crcs"] == sum(map(len, payloads))
+            run(*wd, "-i", chain, "-c:a", "copy", "-metadata:s:a", "language=fra",
+                "-metadata:s:a:0", "title=", out)
+            for link in split_links(out.read_bytes()):
+                labels = tags(link)
+                assert labels.get("language") == "fra" and "title" not in labels, (codec, labels)
+            # Container copies that cannot carry the link-specific headers must signal failure.
+            dst = root / "copy.mka"
+            result = subprocess.run([*wd, "-i", chain, "-c:a", "copy", dst], capture_output=True, timeout=20)
+            assert result.returncode and b"Ogg link boundaries" in result.stderr
+            result = subprocess.run([*wd, "-i", chain, "-ss", "1.7", "-t", "0.25",
+                                     "-c:a", "copy", out], capture_output=True, timeout=20)
+            assert result.returncode and b"replacement Ogg link" in result.stderr
+            run(*wd, "-i", chain, "-c:a", "pcm_" + fmt, dst)
+            assert decode(wd, dst.read_bytes(), fmt) == expected, codec
+            if codec == "flac":
+                # Change just a frame footer in the second link and repair the outer page CRC.
+                damaged = bytearray(links[1])
+                begin, _, end = list(page_offsets(damaged))[-1]
+                damaged[end-1] ^= 1
+                damaged[begin+22:begin+26] = bytes(4)
+                damaged[begin+22:begin+26] = checksum(damaged[begin:end]).to_bytes(4, "little")
+                result = subprocess.run([args.wedeo, "inspect", "--verify", "--json", "pipe:0"],
+                                        input=links[0]+damaged+links[2], capture_output=True, timeout=20)
+                assert result.returncode and b"crc" in result.stderr.lower(), result.stderr
+            print(f"{codec}: three links, file/pipe playback, independently decoded packet copies and container controls passed")
+
+
+if __name__ == "__main__":
+    main()

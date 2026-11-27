@@ -20,6 +20,13 @@ impl std::io::Seek for SeekIo<'_> {
         self.0.seek(p)
     }
 }
+pub(super) fn open_pages(
+    src: Box<dyn ByteSource>,
+    policy: ErrorPolicy,
+    replacement_pts: Option<i64>,
+) -> Result<Box<dyn Demuxer>> {
+    Ok(Box::new(Reader::new(src, policy, replacement_pts)?))
+}
 pub(crate) struct Factory;
 impl DemuxerFactory for Factory {
     fn descriptor(&self) -> &DemuxerDescriptor {
@@ -88,15 +95,22 @@ impl DemuxerFactory for Factory {
             self.probe(b, ext)
         }
     }
+    fn open_for_probe(
+        &self,
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        super::ogg_chain::open(src, super::ogg_chain::Backend::PacketReport, policy)
+    }
     fn open_for_verify(
         &self,
         src: Box<dyn ByteSource>,
         _: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::new(src, ErrorPolicy::Strict)?))
+        super::ogg_chain::open(src, super::ogg_chain::Backend::Pages, ErrorPolicy::Strict)
     }
     fn open(&self, src: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::new(src, policy)?))
+        super::ogg_chain::open(src, super::ogg_chain::Backend::Pages, policy)
     }
 }
 struct Track {
@@ -128,9 +142,14 @@ struct Reader {
     sealed: bool,
     partial: BTreeMap<u32, PartialPacket>,
     policy: ErrorPolicy,
+    replacement_pts: Option<i64>,
 }
 impl Reader {
-    fn new(src: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
+    fn new(
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        replacement_pts: Option<i64>,
+    ) -> Result<Self> {
         let mut r = Self {
             src: BufByteSource::new(src),
             split: BasePacketReader::new(),
@@ -140,6 +159,7 @@ impl Reader {
             pending: VecDeque::new(),
             sealed: false,
             partial: BTreeMap::new(),
+            replacement_pts,
             policy,
         };
         r.headers()?;
@@ -182,16 +202,7 @@ impl Reader {
             let Some(t) = self.tracks.get(&id) else {
                 continue;
             };
-            let Ok((mut parser, n)) = PageParser::new(h.try_into().unwrap()) else {
-                continue;
-            };
-            let Some(laces) = tail.get(i + 27..i + 27 + n) else {
-                continue;
-            };
-            let len = parser.parse_segments(laces.to_vec());
-            if let Some(body) = tail.get(i + 27 + n..i + 27 + n + len)
-                && parser.parse_packet_data(body.to_vec()).is_ok()
-            {
+            if checked_page_size(&tail[i..]).is_some() {
                 let desc = &mut self.header.tracks[t.index];
                 desc.duration = i64::from_le_bytes(h[6..14].try_into().unwrap()).max(0);
                 self.header.duration = Some(self.header.duration.unwrap_or(0).max(rescale_q(
@@ -443,6 +454,19 @@ impl Reader {
             pkt.side_data.push(SideData::OggPage {
                 end_granule: (p.last_in_page() && gp >= 0).then_some(gp as u64),
             });
+            // ogg_read_packet clears the first timestamp after stream replacement.
+            // FFprobe continues from the preceding packet until the parser can
+            // anchor to this link. Opus can anchor within a non-terminal page.
+            if let Some(pts) = self.replacement_pts {
+                pkt.pts = Timestamp::new(pts);
+                pkt.dts = pkt.pts;
+                self.replacement_pts =
+                    if p.last_in_page() || (desc.codec_id == CodecId::Opus && h[5] & 4 == 0) {
+                        None
+                    } else {
+                        Some(pts.saturating_add(pkt.duration))
+                    };
+            }
             self.pending.push_back(pkt);
         }
         if let Some(t) = self.tracks.get_mut(&serial) {
@@ -476,6 +500,17 @@ pub(super) fn read_comments(mut b: &[u8], meta: &mut Metadata) -> Result<()> {
     }
     Ok(())
 }
+/// Validate one complete page candidate found while scanning the tail.
+pub(super) fn checked_page_size(data: &[u8]) -> Option<usize> {
+    let (mut parser, count) = PageParser::new(data.get(..27)?.try_into().ok()?).ok()?;
+    let start = 27 + count;
+    let end = start + parser.parse_segments(data.get(27..start)?.to_vec());
+    parser
+        .parse_packet_data(data.get(start..end)?.to_vec())
+        .ok()?;
+    Some(end)
+}
+
 impl Demuxer for Reader {
     fn header(&self) -> &ContainerHeader {
         &self.header

@@ -2520,6 +2520,7 @@ fn build_transcode_graph(
                         pkt_contract.clone(),
                         out_id,
                     );
+                    remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
                     if let Some(clip) = trim_clip {
                         remap.trim = Some((clip, true));
                     }
@@ -3001,9 +3002,7 @@ fn build_transcode_graph(
         ));
     }
 
-    for tag in &req.stream_tags {
-        tag.apply(&mut out_header)?;
-    }
+    apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     let sink: Box<dyn ByteSink> = match destination {
         Destination::File => Box::new(FileSink::create(&req.output)?),
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
@@ -3756,12 +3755,13 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         let in_pkt_contract = packet_contract_from_track(in_track);
         let out_pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
 
-        let remap = PacketTransformNode::new(
+        let mut remap = PacketTransformNode::new(
             format!("mux_remap({})", out_id.0),
             in_pkt_contract,
             out_pkt_contract.clone(),
             out_id,
         );
+        remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
         let n_remap = builder.add_node(Box::new(remap));
         builder.connect(*n_demux, in_port, n_remap, 0)?;
         mux_inputs.push(PortContract::Packet(out_pkt_contract));
@@ -3769,9 +3769,7 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         out_header.tracks.push(out_track);
     }
 
-    for tag in &req.stream_tags {
-        tag.apply(&mut out_header)?;
-    }
+    apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     for (k, v) in &req.tags {
         out_header.metadata.set(k, v);
     }
@@ -4077,9 +4075,63 @@ fn packet_contract_for_mux(
     dst
 }
 
+/// Apply the same command-line tag rules when a copy opens a replacement Ogg link.
+struct LinkTags {
+    preserve_global: bool,
+    global: Vec<(String, String)>,
+    streams: Vec<crate::stream_map::StreamTag>,
+}
+
+impl LinkTags {
+    fn new(
+        preserve_global: bool,
+        global: &[(String, String)],
+        streams: &[crate::stream_map::StreamTag],
+    ) -> Option<Self> {
+        (!preserve_global || !global.is_empty() || !streams.is_empty()).then(|| Self {
+            preserve_global,
+            global: global.to_vec(),
+            streams: streams.to_vec(),
+        })
+    }
+
+    fn apply(&self, header: &mut ContainerHeader) -> Result<()> {
+        if !self.preserve_global {
+            header.metadata = Default::default();
+        }
+        for (k, v) in &self.global {
+            header.metadata.set(k, v);
+        }
+        apply_ogg_stream_tags(header, &self.streams)
+    }
+}
+
+// Ogg stores comments on the logical stream. Resolve the inherited dictionary
+// before stream overrides so a deletion cannot be undone by the muxer's merge.
+fn apply_ogg_stream_tags(
+    header: &mut ContainerHeader,
+    tags: &[crate::stream_map::StreamTag],
+) -> Result<()> {
+    if !tags.is_empty() && matches!(header.format_name, "ogg" | "opus" | "oga") {
+        for track in &mut header.tracks {
+            for (k, v) in header.metadata.iter() {
+                if track.metadata.get(k).is_none() {
+                    track.metadata.set(k, v);
+                }
+            }
+        }
+        header.metadata = Default::default();
+    }
+    for tag in tags {
+        tag.apply(header)?;
+    }
+    Ok(())
+}
+
 /// Remaps `pkt.track_id` (fixing `-vn` / `-an` / multi-input stream-index mismatch),
 /// optionally limits packet count, and optionally filters/shifts packet timestamps.
 struct PacketTransformNode {
+    link_tags: Option<LinkTags>,
     name: String,
     inputs: [PortContract; 1],
     outputs: [PortContract; 1],
@@ -4104,6 +4156,7 @@ impl PacketTransformNode {
         target_track_id: TrackId,
     ) -> Self {
         Self {
+            link_tags: None,
             name,
             inputs: [PortContract::Packet(input)],
             outputs: [PortContract::Packet(output)],
@@ -4144,6 +4197,15 @@ impl GraphNode for PacketTransformNode {
                 "expected GraphItem::Packet",
             ));
         };
+        if let Some(tags) = &self.link_tags {
+            for sd in &mut pkt.side_data {
+                if let wedeo::SideData::OggLink { header, .. } = sd {
+                    let header = Arc::make_mut(header);
+                    header.format_name = "ogg";
+                    tags.apply(header)?;
+                }
+            }
+        }
         if let Some(max) = self.max_packets
             && self.sent_packets >= max
         {
@@ -4160,6 +4222,23 @@ impl GraphNode for PacketTransformNode {
                 clip.time_base
             };
             if !clip.contains(ts, tb) {
+                // Dropping the first packet of a replacement link also drops
+                // the only description of its codebooks, tags and priming.
+                if pkt
+                    .side_data
+                    .iter()
+                    .any(|sd| matches!(sd, wedeo::SideData::OggLink { .. }))
+                    && let Some(start) = clip.start.get()
+                    && ts
+                        .rescale(tb, clip.time_base, wedeo::core::Rounding::NearInf)
+                        .get()
+                        .is_some_and(|t| t < start)
+                {
+                    return Err(Error::unsupported(
+                        "packet_remap",
+                        "packet-copy trim starts in a replacement Ogg link; encode the selected audio",
+                    ));
+                }
                 // While waiting for a keyframe before `clip.start`, keep the latest GOP
                 // in case the trimmed window has no keyframe of its own.
                 if self.wait_for_keyframe

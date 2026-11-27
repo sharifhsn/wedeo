@@ -677,8 +677,11 @@ The runtime gate checks full PCM readback through both decoders, multitrack
 payloads, language, pipes, clocks and tail samples. It compares samples
 decoded from the same lossy packets. Source-to-encoded quality and speed
 depend on the encoder and material. Mapping families 0, 1 and discrete 255
-are implemented for Opus. Ambisonic mappings and chained Ogg streams with
-new logical headers remain outside this coverage.
+are implemented for Opus. Ambisonic mappings remain outside this coverage.
+
+Wedeo reads sequential, single-track FLAC, Opus and Vorbis Ogg links from files or pipes. Each link uses its own codec configuration, comments and trim. The checked links retain their codec, sample rate, speaker layout and FLAC precision. Ogg packet copy keeps the link boundaries. A packet-copy trim that would discard a replacement link’s initialization is rejected. To put the complete presentation in another container, decode and encode the audio. For example, `wedeo ffmpeg -i joined.ogg -c:a pcm_s32le master.mka` preserves the decoded FLAC precision. [Chained Ogg runtime regression](scripts/check_ogg_chains.py)
+
+Playback joins independently decoded links. On the two-link Vorbis fixture this produces 23,800 sample frames, while FFmpeg 9.1 decoding the whole chain produces 24,184. On the Opus fixture both produce 72,168 sample frames and the waveforms differ. FFprobe packet timestamps can return to a link-local clock after a new serial. For seekable chains its displayed duration can describe only the final link or be unknown. Use decoded sample counts for the length of the presentation.
 
 A 299-sample, single-packet Opus Matroska file carries both 312 samples of
 encoder delay and 349 samples of tail discard. Wedeo recovers all 299 samples.

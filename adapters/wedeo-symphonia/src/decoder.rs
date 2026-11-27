@@ -86,6 +86,7 @@ pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock)
                 | SideData::NewExtradata(_)
                 | SideData::OriginalAdtsFrame(_)
                 | SideData::OggPage { .. }
+                | SideData::OggLink { .. }
         ) {
             block.side_data.push(sd.clone());
         }
@@ -344,6 +345,14 @@ impl Decoder for SymphoniaDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
+            if let Some(track) = pkt.side_data.iter().find_map(|s| match s {
+                SideData::OggLink { header, .. } => header.tracks.first(),
+                _ => None,
+            }) {
+                let fresh = Self::new(track, self.ctx.clone())?;
+                self.inner = fresh.inner;
+                self.pending_skip = 0;
+            }
             if let Some(count) = self.flac_checks.as_mut() {
                 let checked = pkt
                     .data

@@ -422,6 +422,12 @@ pub enum SideData {
     OggPage {
         end_granule: Option<u64>,
     },
+    /// A subsequent Ogg logical link, with its own decoder configuration and
+    /// metadata. Packet timestamps include the link’s presentation origin.
+    OggLink {
+        header: std::sync::Arc<ContainerHeader>,
+        origin: i64,
+    },
     DisplayMatrix([i32; 9]),
     MasteringDisplay(MasteringDisplayMeta),
     ContentLightLevel {

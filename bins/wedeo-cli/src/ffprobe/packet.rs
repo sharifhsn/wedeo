@@ -201,7 +201,13 @@ impl ProbeClock {
         {
             skip = skip.max(audio.initial_padding);
         }
-        let vorbis_tags = self.first && self.vorbis_comments;
+        let replacement = pkt.side_data.iter().find_map(|sd| match sd {
+            SideData::OggLink { header, .. } => header.tracks.first(),
+            _ => None,
+        });
+        let tags = replacement
+            .map(|t| &t.metadata)
+            .or_else(|| (self.first && self.vorbis_comments).then_some(&t.metadata));
         self.first = false;
         let mut fields = vec![
             (
@@ -253,21 +259,6 @@ impl ProbeClock {
             fields.push(("data_hash", JsonValue::Str(format!("{hash}:{digest}"))));
         }
         let mut side_data = Vec::new();
-        if vorbis_tags {
-            fields.push((
-                "tags",
-                JsonValue::Obj(
-                    t.metadata
-                        .iter()
-                        .map(|(k, v)| (k.into(), JsonValue::Str(v.into())))
-                        .collect(),
-                ),
-            ));
-            side_data.push(JsonValue::obj(vec![(
-                "side_data_type",
-                JsonValue::Str("Strings Metadata".into()),
-            )]));
-        }
         if skip != 0 || discard != 0 {
             let side = JsonValue::obj(vec![
                 ("side_data_type", JsonValue::Str("Skip Samples".into())),
@@ -277,6 +268,26 @@ impl ProbeClock {
                 ("discard_reason", JsonValue::Int(0)),
             ]);
             side_data.push(side);
+        }
+        if let Some(tags) = tags {
+            fields.push((
+                "tags",
+                JsonValue::Obj(
+                    tags.iter()
+                        .map(|(k, v)| (k.into(), JsonValue::Str(v.into())))
+                        .collect(),
+                ),
+            ));
+            side_data.push(JsonValue::obj(vec![(
+                "side_data_type",
+                JsonValue::Str("Strings Metadata".into()),
+            )]));
+        }
+        if replacement.is_some() && t.codec_id == CodecId::Vorbis {
+            side_data.push(JsonValue::obj(vec![(
+                "side_data_type",
+                JsonValue::Str("New Extradata".into()),
+            )]));
         }
         if !side_data.is_empty() {
             fields.push(("side_data_list", JsonValue::Arr(side_data)));

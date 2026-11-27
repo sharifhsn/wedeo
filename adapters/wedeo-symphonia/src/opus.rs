@@ -191,6 +191,17 @@ impl Decoder for OpusDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
+            if let Some(track) = pkt.side_data.iter().find_map(|s| match s {
+                wedeo_core::SideData::OggLink { header, .. } => header.tracks.first(),
+                _ => None,
+            }) {
+                let fresh = Self::new(track, self.ctx.clone())?;
+                self.inner = fresh.inner;
+                self.header_skip = fresh.header_skip;
+                self.skip_left = None;
+                self.first_packet = None;
+            }
+
             let data = pkt.data.data();
 
             let result = match &mut self.inner {

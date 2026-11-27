@@ -9,8 +9,8 @@ use wedeo_audio_ops::{AudioContract, AudioOpList, CompiledAudioOps};
 use wedeo_core::{
     AudioBlock, BorderedPlane, Buffer, BufferPool, CodecId, ContainerHeader, Decoder, Demuxer,
     EncodeHint, Encoder, Error, GpuDeviceId, GpuSurface, MediaUnit, MemoryDomain, Muxer, Packet,
-    PacketFlags, PixelLayout, RecvStatus, Result, SendStatus, StreamHealth, StreamParams, TrackId,
-    VideoFrame, VideoStorage,
+    PacketFlags, PixelLayout, RecvStatus, Result, SendStatus, SideData, StreamHealth, StreamParams,
+    TrackId, VideoFrame, VideoStorage,
 };
 use wedeo_video_ops::{
     CompiledSws, CpuSwsBackend, SwsBackend, SwsOpList, SwsOptions, VideoContract,
@@ -399,6 +399,17 @@ impl GraphNode for MuxerNode {
         let Some(muxer) = self.muxer.as_mut() else {
             return Err(Error::internal("muxer_node", "Muxer already finalized"));
         };
+        if !matches!(self.header.format_name, "ogg" | "oga" | "opus")
+            && pkt
+                .side_data
+                .iter()
+                .any(|s| matches!(s, SideData::OggLink { .. }))
+        {
+            return Err(Error::unsupported(
+                "muxer_node",
+                "packet copy to this container cannot preserve Ogg link boundaries; copy to Ogg or encode the audio",
+            ));
+        }
         if !self.header_written {
             muxer.write_header(&self.header)?;
             self.header_written = true;
