@@ -2520,13 +2520,10 @@ fn build_transcode_graph(
                     )?;
                 }
                 if out_codec_id == CodecId::Aac {
-                    out_ap.bit_rate = i64::from(wedeo::syntax::aac::encoder_bitrate(
-                        dst_sr,
-                        out_ap.channel_layout.nb_channels,
+                    wedeo::codecs::symphonia::aac_encoder::configure(
+                        &mut out_ap,
                         requested_bitrate.unwrap_or(0),
-                    )?);
-                    out_ap.frame_size = 1024;
-                    out_ap.initial_padding = 1024;
+                    )?;
                 }
                 if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3) {
                     let requested =

@@ -18,7 +18,7 @@
 #![forbid(unsafe_code)]
 
 mod aac_decoder;
-mod aac_encoder;
+pub mod aac_encoder;
 mod ac3;
 mod adpcm_encoder;
 mod aifc;

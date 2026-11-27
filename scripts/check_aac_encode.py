@@ -73,16 +73,19 @@ def main():
 
         cases = [(16000,1,"mono"),(44100,2,"stereo"),(48000,3,"3.0"),(48000,4,"4.0"),
                  (44100,5,"5.0"),(48000,6,"5.1"),(48000,5,"5.0(side)"),
-                 (48000,6,"5.1(side)"),(44100,3,"3.0(back)"),(48000,7,"7.0"),(48000,8,"7.1")]
+                 (48000,6,"5.1(side)"),(44100,3,"3.0(back)"),(48000,4,"quad"),(48000,4,"quad(side)"),
+                 (48000,6,"6.0"),(48000,6,"hexagonal"),(48000,7,"6.1"),
+                 (48000,7,"6.1(back)"),(48000,7,"7.0"),(48000,7,"7.0(front)"),
+                 (48000,8,"7.1"),(48000,8,"7.1(wide)"),(48000,8,"7.1(wide-side)")]
         for rate,ch,layout in cases:
             n = rate//4 + 37
-            pcm = source(n,rate,ch,layout,3 if ch in (6,8) else None)
+            pcm = source(n,rate,ch,layout,3 if layout.startswith(("5.1","6.1","7.1")) else None)
             for fmt in ("mp4","matroska","adts"):
                 opts = ["-i",wav,"-c:a","aac","-f",fmt]
                 run(native,"ffmpeg","-y",*opts,out)
                 # FFmpeg uses channel configuration 12 for standard boxed 7.1.
                 # ADTS has a three-bit field; request its explicit speaker map.
-                pce_opts = ["-aac_pce","1"] if layout == "7.1" and fmt == "adts" else []
+                pce_opts = ["-aac_pce","1"] if ch >= 7 and fmt == "adts" else []
                 run(*ref,*opts,*pce_opts,reference)
                 actual = read(out)
                 oracle = read(reference)
@@ -95,7 +98,9 @@ def main():
                 # aacenc.c declares side-surround pairs as back pairs in its PCE.
                 assert native_clocks[0][0].pop("channel_layout") == layout
                 reference_layout = ref_clocks[0][0].pop("channel_layout")
-                assert reference_layout == layout.removesuffix("(side)"), (layout,fmt,reference_layout)
+                aliases = {"6.0":"hexagonal", "6.1":"6.1(back)", "7.1(wide-side)":"7.1(wide)",
+                           "7.0(front)":"7 channels (FL+FR+FC+BL+BR+FLC+FRC)"}
+                assert reference_layout in (layout, aliases.get(layout,layout.removesuffix("(side)"))), (layout,fmt,reference_layout)
                 assert native_clocks == ref_clocks, (layout,fmt,native_clocks,ref_clocks)
                 if fmt == "mp4" and layout in ("mono", "stereo", "3.0", "4.0", "5.0", "5.1"):
                     opts = ["-v", "error", "-show_entries", "stream=extradata_size,extradata_hash",
@@ -132,7 +137,7 @@ def main():
                 for fmt in ("adts","matroska","mp4"):
                     opts = ["-i",wav,"-c:a","aac","-f",fmt]
                     run(native,"ffmpeg","-y",*opts,out)
-                    pce = ["-aac_pce","1"] if layout == "7.1" and fmt == "adts" else []
+                    pce = ["-aac_pce","1"] if ch >= 7 and fmt == "adts" else []
                     run(*ref,*opts,*pce,reference)
                     run(native,"ffmpeg","-y","-i",out,"-c:a","pcm_s16le",extracted)
                     demux = "aac" if fmt == "adts" else None

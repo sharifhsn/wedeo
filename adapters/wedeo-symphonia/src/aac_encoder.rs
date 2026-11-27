@@ -1,4 +1,6 @@
 //! Streaming AAC-LC encoder. Packet timestamps include the MDCT overlap (aacenc.c).
+mod program;
+use program::Config;
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
@@ -31,15 +33,9 @@ impl EncoderFactory for Factory {
         }
         let channels = a.channel_layout.nb_channels;
         let rate = a.sample_rate;
-        let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, channels, a.bit_rate)?;
-        let mut config = encoder_config(rate, &a.channel_layout)?;
-        // put_audio_specific_config in aacenc.c appends the sync extension
-        // 0x2b7, AOT_SBR (5), sbrPresentFlag=0. Our LC encoder also knows
-        // this at header time. Readers can skip probing the first packet.
-        config.extend_from_slice(&[0x56, 0xe5, 0x00]);
+        let config = Config::new(rate, &a.channel_layout, a.bit_rate)?;
         Ok(Box::new(Stream {
-            backend: Elements::new(channels as u16, bitrate),
-            bitrate,
+            backend: Elements::new(&config),
             channels: channels as u16,
             rate,
             id: track.id,
@@ -53,58 +49,12 @@ impl EncoderFactory for Factory {
     }
 }
 
-/// The side and back variants share rusty_aac's coded element plan. Use a
-/// program config to place its tagged elements at their actual speaker positions.
-fn encoder_config(rate: u32, layout: &ChannelLayout) -> Result<Vec<u8>> {
-    let channels = layout.nb_channels as u8;
-    if channels <= 6
-        && layout.channels == wedeo_syntax::aac::channel_layout_from_config(channels).channels
-    {
-        return Ok(rusty_aac::audio_specific_config_bytes(
-            rate,
-            u16::from(channels),
-        ));
-    }
-    // Each CPE has its pair flag in bit 4. Tags 0..3 come from the
-    // core encoder; tag 4 names the extra pair in a seven-speaker bed.
-    let (front, side, back, lfe): (&[u8], &[u8], &[u8], &[u8]) = match layout.wav_channel_mask() {
-        Some(0x103) => (&[0x11], &[], &[0], &[]),
-        Some(0x607) => (&[0, 0x11], &[0x12], &[], &[]),
-        Some(0x60f) => (&[0, 0x11], &[0x12], &[], &[3]),
-        Some(0x637) => (&[0, 0x11], &[0x14], &[0x12], &[]),
-        Some(0x63f) => (&[0, 0x11], &[0x14], &[0x12], &[3]),
-        _ => {
-            return Err(Error::unsupported(
-                "aac",
-                "speaker assignments require an unsupported AAC program configuration",
-            ));
-        }
-    };
-    let index = u32::from(
-        rusty_aac::sf_index_for_rate(rate)
-            .ok_or_else(|| Error::unsupported("aac", "nonindexed sample rate"))?,
-    );
-    let mut b = BitWriter::new();
-    b.write_bits(2, 5); // AAC-LC
-    b.write_bits(index, 4);
-    b.write_bits(0, 7); // channel config and GASpecificConfig flags
-    b.write_bits(0, 4); // PCE instance tag
-    b.write_bits(1, 2); // AAC-LC profile
-    b.write_bits(index, 4);
-    for group in [front, side, back] {
-        b.write_bits(group.len() as u32, 4);
-    }
-    b.write_bits(lfe.len() as u32, 2);
-    b.write_bits(0, 10); // data, coupling and mixdown flags
-    for &tag in front.iter().chain(side).chain(back) {
-        b.write_bits(u32::from(tag), 5);
-    }
-    for &tag in lfe {
-        b.write_bits(u32::from(tag), 4);
-    }
-    b.write_bits(0, ((8 - b.bit_len() % 8) % 8) as u32);
-    b.write_bits(0, 8); // comment length
-    Ok(b.finish())
+/// Configure the encoded track using the actual speaker layout and element budget.
+pub fn configure(a: &mut AudioStreamParams, requested: i64) -> Result<()> {
+    a.bit_rate = i64::from(Config::new(a.sample_rate, &a.channel_layout, requested)?.bitrate);
+    a.frame_size = 1024;
+    a.initial_padding = 1024;
+    Ok(())
 }
 
 fn streaming_encoder(bitrate_bps: u32) -> AacEncoder {
@@ -121,48 +71,51 @@ fn streaming_encoder(bitrate_bps: u32) -> AacEncoder {
     encoder
 }
 
-// rusty_aac encodes up to a 5.1 bed. An additional stereo encoder
-// supplies the side CPE on the same 1024-sample overlap and clock.
+// Encode the bed and optional SCE/CPE on the same overlap and sample clock.
 struct Elements {
     bed: AacEncoder,
-    pair: Option<AacEncoder>,
+    extra: Option<AacEncoder>,
+    bed_pcm: Vec<f32>,
+    extra_pcm: Vec<f32>,
 }
 
 impl Elements {
-    fn new(channels: u16, bitrate: u32) -> Self {
-        let pair_rate = if channels > 6 {
-            // FFmpeg's default budget is 128 kb/s per pair and 16 kb/s for LFE.
-            (u64::from(bitrate) * 128 / if channels == 8 { 469 } else { 453 }) as u32
-        } else {
-            0
-        };
+    fn new(config: &Config) -> Self {
         Self {
-            bed: streaming_encoder(bitrate - pair_rate),
-            pair: (channels > 6).then(|| streaming_encoder(pair_rate.max(1))),
+            bed: streaming_encoder(config.bitrate - config.extra_rate),
+            extra: (!config.extra.is_empty()).then(|| streaming_encoder(config.extra_rate.max(1))),
+            bed_pcm: Vec::new(),
+            extra_pcm: Vec::new(),
         }
     }
 
-    fn push(&mut self, pcm: &[f32], channels: u16, rate: u32) -> Result<()> {
-        let encode = |enc: &mut AacEncoder, samples: &[f32], n| {
-            enc.push_pcm(samples, n, rate)
+    fn push(&mut self, bytes: &[u8], channels: u16, rate: u32, config: &Config) -> Result<()> {
+        let samples = bytes.as_chunks::<4>().0;
+        let append = |dst: &mut Vec<f32>, src: &[[u8; 4]]| {
+            dst.extend(src.iter().copied().map(f32::from_ne_bytes));
+        };
+        let encode = |enc: &mut AacEncoder, pcm: &[f32], n| {
+            enc.push_pcm(pcm, n, rate)
                 .map_err(|e| Error::invalid_data("aac", e.to_string()))
         };
-        if let Some(pair) = &mut self.pair {
-            let n = usize::from(channels);
-            let mut bed = Vec::with_capacity(pcm.len() / n * (n - 2));
-            let mut sides = Vec::with_capacity(pcm.len() / n * 2);
-            for sample in pcm.chunks_exact(n) {
-                bed.extend_from_slice(&sample[..n - 2]);
-                sides.extend_from_slice(&sample[n - 2..]);
+        self.bed_pcm.clear();
+        if let Some(enc) = &mut self.extra {
+            self.extra_pcm.clear();
+            for frame in samples.chunks_exact(usize::from(channels)) {
+                append(&mut self.bed_pcm, &frame[..config.extra.start]);
+                append(&mut self.extra_pcm, &frame[config.extra.clone()]);
+                append(&mut self.bed_pcm, &frame[config.extra.end..]);
             }
-            encode(&mut self.bed, &bed, channels - 2)?;
-            encode(pair, &sides, 2)
+            let added = config.extra.len() as u16;
+            encode(&mut self.bed, &self.bed_pcm, channels - added)?;
+            encode(enc, &self.extra_pcm, added)
         } else {
-            encode(&mut self.bed, pcm, channels)
+            append(&mut self.bed_pcm, samples);
+            encode(&mut self.bed, &self.bed_pcm, channels)
         }
     }
 
-    fn next(&mut self) -> Result<RecvStatus<rusty_aac::encode::EncodedPacket>> {
+    fn next(&mut self, config: &Config) -> Result<RecvStatus<rusty_aac::encode::EncodedPacket>> {
         let pull = |enc: &mut AacEncoder| match enc.next_packet() {
             Ok(p) => Ok(RecvStatus::Ready(p)),
             Err(rusty_aac::Error::Again) => Ok(RecvStatus::NeedMore),
@@ -170,14 +123,14 @@ impl Elements {
             Err(e) => Err(Error::invalid_data("aac", e.to_string())),
         };
         let bed = pull(&mut self.bed)?;
-        let Some(pair) = &mut self.pair else {
+        let Some(extra) = &mut self.extra else {
             return Ok(bed);
         };
-        match (bed, pull(pair)?) {
+        match (bed, pull(extra)?) {
             (RecvStatus::Ready(mut a), RecvStatus::Ready(b))
                 if a.pts == b.pts && a.duration == b.duration =>
             {
-                a.data = append_pair(&a.data, &b.data)?;
+                a.data = append_element(&a.data, &b.data, config.extra.len() == 2)?;
                 Ok(RecvStatus::Ready(a))
             }
             (RecvStatus::NeedMore, RecvStatus::NeedMore) => Ok(RecvStatus::NeedMore),
@@ -192,9 +145,9 @@ impl Elements {
 
 // Only accepts the local encoder's element sequence followed by ID_END and
 // zero byte alignment. Both payloads become one raw_data_block with one END.
-fn append_pair(bed: &[u8], pair: &[u8]) -> Result<Vec<u8>> {
+fn append_element(bed: &[u8], extra: &[u8], paired: bool) -> Result<Vec<u8>> {
     let mut out = BitWriter::new();
-    for (data, retag) in [(bed, false), (pair, true)] {
+    for (data, retag) in [(bed, false), (extra, true)] {
         let last = data
             .last()
             .copied()
@@ -206,10 +159,14 @@ fn append_pair(bed: &[u8], pair: &[u8]) -> Result<Vec<u8>> {
         let mut input = BitReader::new(data);
         let mut bits = payload;
         if retag {
-            if bits < 7 || input.read_bits(7)? != 0x10 {
-                return Err(Error::internal("aac", "expected a stereo CPE tagged zero"));
+            let id = if paired { 0x10 } else { 0 };
+            if bits < 7 || input.read_bits(7)? != id {
+                return Err(Error::internal(
+                    "aac",
+                    "unexpected additional channel element or tag",
+                ));
             }
-            out.write_bits(0x14, 7);
+            out.write_bits(id | 4, 7);
             bits -= 7;
         }
         while bits > 0 {
@@ -227,11 +184,10 @@ fn append_pair(bed: &[u8], pair: &[u8]) -> Result<Vec<u8>> {
 
 struct Stream {
     backend: Elements,
-    bitrate: u32,
     channels: u16,
     rate: u32,
     id: TrackId,
-    config: Vec<u8>,
+    config: Config,
     layout: ChannelLayout,
     origin: Option<i64>,
     samples: i64,
@@ -241,7 +197,7 @@ struct Stream {
 
 impl Encoder for Stream {
     fn extradata(&self) -> &[u8] {
-        &self.config
+        &self.config.header
     }
     fn send_unit(&mut self, unit: Option<&MediaUnit>, _: EncodeHint) -> Result<SendStatus> {
         if self.drain {
@@ -280,13 +236,8 @@ impl Encoder for Stream {
                         .get()
                         .unwrap_or(0)
                 });
-                let samples: Vec<_> = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|v| f32::from_ne_bytes(*v))
-                    .collect();
-                self.backend.push(&samples, self.channels, self.rate)?;
+                self.backend
+                    .push(bytes, self.channels, self.rate, &self.config)?;
                 self.samples = self
                     .samples
                     .checked_add(i64::from(a.nb_samples))
@@ -295,15 +246,15 @@ impl Encoder for Stream {
             }
         } else if !self.eos {
             self.backend.bed.finish();
-            if let Some(pair) = &mut self.backend.pair {
-                pair.finish();
+            if let Some(extra) = &mut self.backend.extra {
+                extra.finish();
             }
             self.eos = true;
         }
         Ok(SendStatus::Accepted)
     }
     fn receive_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        let coded = match self.backend.next()? {
+        let coded = match self.backend.next(&self.config)? {
             RecvStatus::Ready(p) => p,
             RecvStatus::NeedMore => {
                 self.drain = false;
@@ -334,7 +285,7 @@ impl Encoder for Stream {
         Ok(RecvStatus::Ready(p))
     }
     fn flush(&mut self) {
-        self.backend = Elements::new(self.channels, self.bitrate);
+        self.backend = Elements::new(&self.config);
         self.origin = None;
         self.samples = 0;
         self.eos = false;
