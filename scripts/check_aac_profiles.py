@@ -123,6 +123,11 @@ def main():
             header[6] = (header[6] & 252) | (len(group) - 1)
             packed.extend(header + data)
         grouped.write_bytes(packed)
+        packet_args = ["-v", "error", "-show_packets", "-show_data_hash", "sha256", "-of", "json", grouped]
+        ref_packets = json.loads(run(args.oracle.with_name("ffprobe"), *packet_args))["packets"]
+        wd_packets = json.loads(run(args.wedeo, "ffprobe", *packet_args))["packets"]
+        for key in ("pts", "dts", "duration", "data_hash"):
+            assert [v[key] for v in wd_packets] == [v[key] for v in ref_packets], key
         native = run(*wd, "-i", single, "-f", "s16le", "-")
         assert len(native) == 2 * 1024 * len(units)
         assert run(*wd, "-i", "pipe:0", "-f", "s16le", "-", data=packed) == native

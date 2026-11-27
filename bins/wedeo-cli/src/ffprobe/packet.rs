@@ -138,6 +138,10 @@ impl ProbeClock {
                     bytes = original.data()
                 }
                 SideData::OriginalAdtsFrame(original) => {
+                    // libavformat's raw AAC parser reports one core frame
+                    // per ADTS packet, including packets with several RDBs.
+                    duration =
+                        rescale_q_rnd(1024, pkt.time_base, self.output, Rounding::Down, false);
                     bytes = original.data();
                     pos = pos
                         .and_then(|p| p.checked_sub(bytes.len().saturating_sub(pkt.len()) as u64));

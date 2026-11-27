@@ -192,7 +192,13 @@ impl Framer {
         let tb = info
             .time_base
             .ok_or_else(|| bad("missing AAC sample clock"))?;
-        let n = info.duration.ok_or_else(|| bad("missing AAC duration"))?;
+        let n = if self.report && self.inner.format_name() == "aac" {
+            // The AAC parser uses codec frame_size for FFprobe's reporting
+            // clock. Playback advances by all blocks in the transport frame.
+            1024
+        } else {
+            info.duration.ok_or_else(|| bad("missing AAC duration"))?
+        };
         if let Some(params) = info.stream_params {
             desc.params = params;
         }
