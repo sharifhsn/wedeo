@@ -108,6 +108,38 @@ def check_movie_timescales(cli, directory, ff):
     print("Single-track, common and overflow movie timescales matched FFmpeg with complete decoded audio")
 
 
+def check_soundtrack_selection(cli, root, oracle):
+    import wave
+    first, second = root / "left.wav", root / "right.wav"
+    for path, count, sign in [(first, 8631, -1), (second, 7211, 1)]:
+        with wave.open(str(path), "wb") as output:
+            output.setparams((1, 2, 48000, 0, "NONE", ""))
+            output.writeframes(b"".join((sign * (1 + i % 20000)).to_bytes(2, "little", signed=True) for i in range(count)))
+    source = root / "tracks.mkv"
+    run(oracle, "-v", "error", "-i", first, "-i", second, "-map", "0:a", "-map", "1:a",
+        "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra", "-c", "copy", source)
+    ref, got = root / "reference", root / "native"
+    for fmt, args in [
+        ("wav", ["-map", "0:a:0"]), ("wav", ["-map", "0:1"]), ("wav", ["-map", "0:a:m:language:fra"]),
+        ("wav", ["-map", "0:a", "-map", "-0:a:0"]), ("wav", ["-map", "0:a:9?"]),
+        ("matroska", ["-map", "0:a:1", "-map", "0:a:0", "-map", "0:a:1"]),
+    ]:
+        options = ["-y", "-i", source, *args, "-c:a", "pcm_s16le", "-f", fmt]
+        run(oracle, "-v", "error", *options, ref)
+        run(*cli, "ffmpeg", *options, got)
+        expected = streams(ref)
+        assert streams(got) == expected and expected
+        assert all(pcm(got, index) == pcm(ref, index) for index in range(len(expected)))
+    options = ["-y", "-i", source, "-i", first, "-map", "1:a", "-map", "0:a:1", "-c", "copy", "-f", "matroska"]
+    run(oracle, "-v", "error", *options, ref)
+    run(*cli, "ffmpeg", *options, got)
+    assert streams(got) == streams(ref) and pcm(got, 0) == pcm(ref, 0) and pcm(got, 1) == pcm(ref, 1)
+    for spec, message in [("0:a:8", b"matches no streams"), ("0:a", b"one audio track")]:
+        err = subprocess.run([*cli, "ffmpeg", "-y", "-i", source, "-map", spec, "-c", "copy", "-f", "wav", got], capture_output=True)
+        assert err.returncode and message in err.stderr, err.stderr
+    print("Ordered, duplicate, negative, language, optional and multi-input audio maps matched the actual reference tracks.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", help="local CLI executable (default: uvx wedeo)")
@@ -119,6 +151,7 @@ def main():
     sample = Path(__file__).resolve().parents[1] / "web/samples/h264_aac_320x240.mp4"
     print(run("ffmpeg", "-version").splitlines()[0], run(*cli, "--version").strip(), sep="\n")
     with tempfile.TemporaryDirectory() as tmp:
+        check_soundtrack_selection(cli, Path(tmp), args.oracle)
         src = Path(tmp) / "input.mp4"
         run("ffmpeg", "-v", "error", "-i", sample, "-itsoffset", "0.25", "-f", "lavfi", "-i",
             "sine=frequency=880:duration=2:sample_rate=48000", "-map", "0:v:0",

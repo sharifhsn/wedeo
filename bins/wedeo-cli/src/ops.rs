@@ -1657,6 +1657,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
+    pub stream_maps: Vec<crate::stream_map::Rule>,
     pub input: String,
     pub output: String,
     pub format: Option<String>,
@@ -1687,6 +1688,7 @@ pub struct TranscodeReq {
 impl TranscodeReq {
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
+            stream_maps: Vec::new(),
             input: input.into(),
             output: output.into(),
             format: None,
@@ -2014,9 +2016,35 @@ fn build_transcode_graph(
 
     let trim_clip = build_clip_range_from_sec(req.start_sec, req.duration_sec)?;
 
-    for (in_port, in_track) in in_hdr.tracks.iter().enumerate() {
-        let media_type = in_track.params.media_type();
-        match media_type {
+    let explicit = crate::stream_map::resolve(&req.stream_maps, [&in_hdr])?;
+    let automatic = explicit.is_none();
+    let selected = explicit.unwrap_or_else(|| {
+        if out_fmt == "wav" {
+            // FFmpeg's auto-audio choice first honors the default disposition,
+            // then channel count. An earlier stream wins a tie.
+            in_hdr
+                .tracks
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(i, t)| {
+                    Some((
+                        i,
+                        t.disposition.contains(TrackDisposition::DEFAULT),
+                        t.params.audio()?.channel_layout.nb_channels,
+                    ))
+                })
+                .max_by_key(|(_, default, ch)| (*default, *ch))
+                .map(|(i, _, _)| (0, i))
+                .into_iter()
+                .collect()
+        } else {
+            (0..in_hdr.tracks.len()).map(|port| (0, port)).collect()
+        }
+    });
+    for (_, in_port) in selected {
+        let in_track = &in_hdr.tracks[in_port];
+        match in_track.params.media_type() {
             MediaType::Video => {
                 if req.no_video {
                     continue;
@@ -2190,7 +2218,7 @@ fn build_transcode_graph(
                 if !muxer_supports_media(&out_fmt, MediaType::Audio) {
                     continue;
                 }
-                if !req.preserve_all && seen_audio {
+                if automatic && !req.preserve_all && seen_audio {
                     continue;
                 }
                 seen_audio = true;
@@ -3163,6 +3191,9 @@ fn run_mixed_smart_cut(
 
 #[derive(Debug, Clone)]
 pub struct MuxReq {
+    pub stream_maps: Vec<crate::stream_map::Rule>,
+    pub no_video: bool,
+    pub no_audio: bool,
     pub video_inputs: Vec<String>,
     pub audio_inputs: Vec<String>,
     pub extra_inputs: Vec<String>,
@@ -3178,6 +3209,9 @@ pub struct MuxReq {
 impl MuxReq {
     pub fn new(output: impl Into<String>) -> Self {
         Self {
+            stream_maps: Vec::new(),
+            no_video: false,
+            no_audio: false,
             video_inputs: Vec::new(),
             audio_inputs: Vec::new(),
             extra_inputs: Vec::new(),
@@ -3294,6 +3328,7 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         sources.push((p.as_str(), TrackFilter::AllSupported));
     }
 
+    let mut opened = Vec::new();
     for (path, filter) in sources {
         all_inputs.push(path.to_string());
         let demuxer = open_demuxer_path(reg, path, policy)?;
@@ -3309,51 +3344,64 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         }
 
         let n_demux = builder.add_demuxer(demuxer);
-        let mut matched_for_source = 0usize;
-
-        for (in_port, in_track) in in_hdr.tracks.iter().enumerate() {
-            let mt = in_track.params.media_type();
-            let take = match filter {
-                TrackFilter::VideoOnly => mt == MediaType::Video,
-                TrackFilter::AudioOnly => mt == MediaType::Audio,
-                TrackFilter::AllSupported => muxer_supports_media(&out_fmt, mt),
-            };
-            if !take {
-                continue;
+        opened.push((path, filter, in_hdr, n_demux));
+    }
+    let explicit = crate::stream_map::resolve(&req.stream_maps, opened.iter().map(|v| &v.2))?;
+    let selected = if let Some(v) = explicit {
+        v
+    } else {
+        let mut v = Vec::new();
+        for (source, (path, filter, header, _)) in opened.iter().enumerate() {
+            let start = v.len();
+            for (port, t) in header.tracks.iter().enumerate() {
+                let mt = t.params.media_type();
+                if match filter {
+                    TrackFilter::VideoOnly => mt == MediaType::Video,
+                    TrackFilter::AudioOnly => mt == MediaType::Audio,
+                    TrackFilter::AllSupported => muxer_supports_media(&out_fmt, mt),
+                } {
+                    v.push((source, port));
+                }
             }
-            if !muxer_supports_media(&out_fmt, mt) {
-                return Err(Error::unsupported(
+            if v.len() == start {
+                return Err(Error::not_found(
                     "mux",
-                    format!("output format '{out_fmt}' does not support {mt} tracks"),
+                    format!("no matching tracks found in '{path}'"),
                 ));
             }
-
-            matched_for_source += 1;
-            let out_id = TrackId(out_header.tracks.len() as u32);
-            let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
-
-            let in_pkt_contract = packet_contract_from_track(in_track);
-            let out_pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
-
-            let remap = PacketTransformNode::new(
-                format!("mux_remap({})", out_id.0),
-                in_pkt_contract,
-                out_pkt_contract.clone(),
-                out_id,
-            );
-            let n_remap = builder.add_node(Box::new(remap));
-            builder.connect(n_demux, in_port, n_remap, 0)?;
-            mux_inputs.push(PortContract::Packet(out_pkt_contract));
-            pending_mux_edges.push((n_remap, 0));
-            out_header.tracks.push(out_track);
         }
-
-        if matched_for_source == 0 {
-            return Err(Error::not_found(
+        v
+    };
+    for (source, in_port) in selected {
+        let (_, _, in_hdr, n_demux) = &opened[source];
+        let in_track = &in_hdr.tracks[in_port];
+        let mt = in_track.params.media_type();
+        if mt == MediaType::Audio && req.no_audio || mt == MediaType::Video && req.no_video {
+            continue;
+        }
+        if !muxer_supports_media(&out_fmt, mt) {
+            return Err(Error::unsupported(
                 "mux",
-                format!("no matching tracks found in '{path}'"),
+                format!("output '{out_fmt}' does not support {mt} tracks"),
             ));
         }
+        let out_id = TrackId(out_header.tracks.len() as u32);
+        let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
+
+        let in_pkt_contract = packet_contract_from_track(in_track);
+        let out_pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
+
+        let remap = PacketTransformNode::new(
+            format!("mux_remap({})", out_id.0),
+            in_pkt_contract,
+            out_pkt_contract.clone(),
+            out_id,
+        );
+        let n_remap = builder.add_node(Box::new(remap));
+        builder.connect(*n_demux, in_port, n_remap, 0)?;
+        mux_inputs.push(PortContract::Packet(out_pkt_contract));
+        pending_mux_edges.push((n_remap, 0));
+        out_header.tracks.push(out_track);
     }
 
     for (k, v) in &req.tags {

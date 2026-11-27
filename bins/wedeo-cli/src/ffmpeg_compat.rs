@@ -9,7 +9,7 @@
 //! and handling common post-processor flags (`-version`, `-map`, `-movflags`,
 //! `-bsf:*`, `-metadata`, `-sn`/`-dn`/`-ignore_unknown`, `-to`, etc.).
 
-use std::collections::BTreeMap;
+use crate::stream_map::Rule;
 
 use wedeo::core::Chapter;
 use wedeo::{Error, Metadata, Rational, Registry, Result, Timestamp};
@@ -64,42 +64,6 @@ fn normalize_format_alias(fmt: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MapKind {
-    All,
-    Video,
-    Audio,
-    Other,
-}
-
-#[derive(Debug, Clone)]
-struct MapRule {
-    negative: bool,
-    input_idx: usize,
-    kind: MapKind,
-}
-
-fn parse_map_spec(spec: &str) -> Option<MapRule> {
-    let (negative, rest) = match spec.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, spec),
-    };
-    let rest = rest.trim_end_matches('?');
-    let mut parts = rest.split(':');
-    let input_idx = parts.next()?.parse::<usize>().ok()?;
-    let kind = match parts.next() {
-        None => MapKind::All,
-        Some("v") | Some("V") => MapKind::Video,
-        Some("a") => MapKind::Audio,
-        Some(_) => MapKind::Other,
-    };
-    Some(MapRule {
-        negative,
-        input_idx,
-        kind,
-    })
-}
-
 pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     if args.is_empty() {
         return Ok(FfmpegAction::Usage);
@@ -131,7 +95,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut pixel_layout = None;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u32> = None;
-    let mut maps: Vec<MapRule> = Vec::new();
+    let mut maps: Vec<Rule> = Vec::new();
     let mut tags: Vec<(String, String)> = Vec::new();
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut codec_options: Vec<(String, String)> = Vec::new();
@@ -202,9 +166,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-map" => {
                 let spec = next_arg(args, &mut i, "-map")?;
-                if let Some(rule) = parse_map_spec(&spec) {
-                    maps.push(rule);
-                }
+                maps.push(Rule::parse(&spec)?);
             }
             "-metadata" => {
                 let kv = next_arg(args, &mut i, "-metadata")?;
@@ -376,60 +338,11 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         mux.strict = strict;
         mux.overwrite = overwrite;
 
-        let pos_maps: Vec<&MapRule> = maps.iter().filter(|m| !m.negative).collect();
-        if pos_maps.is_empty() {
-            mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
-        } else {
-            // Respect explicit `-map 0:v:0 -map 1:a:0` stream selection (e.g. yt-dlp merging).
-            let mut per_input: BTreeMap<usize, (bool, bool, bool)> = BTreeMap::new();
-            for m in pos_maps {
-                if m.input_idx < inputs.len() {
-                    let e = per_input
-                        .entry(m.input_idx)
-                        .or_insert((false, false, false));
-                    match m.kind {
-                        MapKind::All | MapKind::Other => e.2 = true,
-                        MapKind::Video => e.0 = true,
-                        MapKind::Audio => e.1 = true,
-                    }
-                }
-            }
-            for (idx, (want_v, want_a, want_all)) in per_input {
-                let path = inputs[idx].path.clone();
-                if want_all || (want_v && want_a) {
-                    mux.extra_inputs.push(path);
-                } else if want_v {
-                    mux.video_inputs.push(path);
-                } else if want_a {
-                    mux.audio_inputs.push(path);
-                }
-            }
-            if mux.video_inputs.is_empty()
-                && mux.audio_inputs.is_empty()
-                && mux.extra_inputs.is_empty()
-            {
-                mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
-            }
-        }
+        mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
+        mux.stream_maps = maps;
+        mux.no_video = video_disabled;
+        mux.no_audio = audio_disabled;
         return Ok(FfmpegAction::Mux(mux));
-    }
-
-    // Apply single-input positive `-map` filters (e.g. `-map 0:a:0` disables video).
-    let pos_maps: Vec<&MapRule> = maps.iter().filter(|m| !m.negative).collect();
-    if !pos_maps.is_empty() && !pos_maps.iter().any(|m| m.kind == MapKind::All) {
-        if !pos_maps.iter().any(|m| m.kind == MapKind::Video) {
-            video_disabled = true;
-        }
-        if !pos_maps.iter().any(|m| m.kind == MapKind::Audio) {
-            audio_disabled = true;
-        }
-    }
-    for m in maps.iter().filter(|m| m.negative) {
-        match m.kind {
-            MapKind::Video => video_disabled = true,
-            MapKind::Audio => audio_disabled = true,
-            _ => {}
-        }
     }
 
     let inp = inputs.remove(0);
@@ -454,6 +367,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     }
 
     let mut tr = TranscodeReq::new(inp.path, out_path);
+    tr.stream_maps = maps;
     tr.format = format;
     tr.video_codec = video_codec;
     tr.audio_codec = audio_codec;

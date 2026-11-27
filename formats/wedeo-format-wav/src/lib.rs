@@ -248,6 +248,12 @@ impl WavMuxer {
 
 impl Muxer for WavMuxer {
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
+        if header.tracks.len() != 1 {
+            return Err(Error::invalid_argument(
+                "wav",
+                "WAV requires exactly one audio track",
+            ));
+        }
         let track = header.tracks.first().ok_or_else(|| {
             Error::invalid_argument(COMPONENT, "wav muxer requires 1 audio track")
         })?;

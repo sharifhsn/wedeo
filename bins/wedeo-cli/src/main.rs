@@ -10,6 +10,7 @@ mod ffmpeg_compat;
 mod json;
 mod mcp;
 mod ops;
+mod stream_map;
 
 use std::env;
 use std::path::Path;

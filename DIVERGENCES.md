@@ -760,3 +760,14 @@ A bare `apad` can use an explicit output time limit. Padding drains one
 chunk at a time. Unknown simple filters and filtering with explicit audio
 stream copy return errors. General filter expressions, nonlinear fades,
 multi-input mixing and arbitrary labelled filtergraphs remain open.
+
+## Explicit soundtrack selection
+
+`-map 0:a:1` selects the second audio track of the first input. Positive
+maps append output tracks in command order, including duplicates. Negative
+maps remove matching tracks from the current list. Absolute stream indices,
+media-type-relative indices, metadata matches and optional maps are
+resolved against the opened inputs. A missing required match fails.
+WAV output requires exactly one audio track. Without an explicit map it
+prefers the default soundtrack, then the one with the most channels. Other
+containers can retain Wedeo's existing preserve-all behavior.
