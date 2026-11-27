@@ -239,6 +239,18 @@ impl Muxer for MkvMuxer {
             let track_number = (idx + 1) as u64;
             let track_uid = (idx + 1) as u64;
             let (codec_str, pcm_bits) = matroska_from_codec_id(track.codec_id, self.webm_only)?;
+            let fixed_samples = match track.codec_id {
+                CodecId::Ac3 => 1536,
+                CodecId::Mp2 => 1152,
+                CodecId::Opus
+                | CodecId::Vorbis
+                | CodecId::Alac
+                | CodecId::Aac
+                | CodecId::Flac
+                | CodecId::AdpcmMs
+                | CodecId::AdpcmImaWav => track.params.audio().map_or(0, |a| a.frame_size),
+                _ => 0,
+            };
             let media_type = track.params.media_type();
             let edit = (track.codec_id == CodecId::Aac)
                 .then(|| track.single_media_edit())
@@ -444,16 +456,6 @@ impl Muxer for MkvMuxer {
                             "audio track sample_rate and channels must be non-zero",
                         ));
                     }
-                    let fixed_samples = match track.codec_id {
-                        CodecId::Ac3 => 1536,
-                        CodecId::Opus | CodecId::Vorbis => a.frame_size,
-                        CodecId::Alac
-                        | CodecId::Aac
-                        | CodecId::Flac
-                        | CodecId::AdpcmMs
-                        | CodecId::AdpcmImaWav => a.frame_size,
-                        _ => 0,
-                    };
                     if fixed_samples > 0 && a.sample_rate > 0 {
                         write_uint_element(
                             &mut entry,
@@ -491,6 +493,7 @@ impl Muxer for MkvMuxer {
                                 | CodecId::Vorbis
                                 | CodecId::Aac
                                 | CodecId::Ac3
+                                | CodecId::Mp2
                                 | CodecId::AdpcmMs
                                 | CodecId::AdpcmImaWav
                         ) {
@@ -565,17 +568,7 @@ impl Muxer for MkvMuxer {
                 media_type,
                 sample_rate,
                 next_audio_sample: 0,
-                fixed_audio_samples: match track.codec_id {
-                    CodecId::Ac3 => 1536,
-                    CodecId::Opus
-                    | CodecId::Vorbis
-                    | CodecId::Alac
-                    | CodecId::Aac
-                    | CodecId::Flac
-                    | CodecId::AdpcmMs
-                    | CodecId::AdpcmImaWav => track.params.audio().map_or(0, |a| a.frame_size),
-                    _ => 0,
-                },
+                fixed_audio_samples: fixed_samples,
                 codec_delay_ticks: if padding > 0 {
                     rescale_q(
                         i64::from(padding),
@@ -835,6 +828,7 @@ impl Muxer for MkvMuxer {
                             | CodecId::Vorbis
                             | CodecId::Aac
                             | CodecId::Ac3
+                            | CodecId::Mp2
                             | CodecId::AdpcmMs
                             | CodecId::AdpcmImaWav
                     ) {

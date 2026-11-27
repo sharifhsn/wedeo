@@ -152,6 +152,7 @@ pub struct SymphoniaDecoderWrapper {
 }
 
 enum Backend {
+    Mp2(Box<crate::mp2::Decode>),
     Vorbis(Box<crate::vorbis_decoder::Multi>),
     Aac(Box<crate::aac_decoder::AacDecoder>),
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
@@ -225,7 +226,17 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = if track.codec_id == CodecId::Vorbis
+        let inner = if track.codec_id == CodecId::Mp2 {
+            let speakers = sp
+                .channels
+                .ok_or_else(|| Error::invalid_data("mp2", "missing speakers"))?;
+            Backend::Mp2(Box::new(crate::mp2::Decode::new(
+                registry
+                    .make(&sp, &opts)
+                    .map_err(|e| from_symphonia(COMPONENT, e))?,
+                symphonia::core::audio::SignalSpec::new(audio.sample_rate, speakers),
+            )))
+        } else if track.codec_id == CodecId::Vorbis
             && (3..=8).contains(&audio.channel_layout.nb_channels)
         {
             let channels = sp
@@ -411,6 +422,7 @@ impl Decoder for SymphoniaDecoderWrapper {
 
             let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
+                Backend::Mp2(decoder) => decoder.decode(&sym_pkt),
                 Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Aac(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
@@ -512,7 +524,9 @@ impl Decoder for SymphoniaDecoderWrapper {
             }
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
-            if (self.vorbis || matches!(self.inner, Backend::ImaQt(_))) && trim_start != 0 {
+            if (self.vorbis || matches!(self.inner, Backend::ImaQt(_) | Backend::Mp2(_)))
+                && trim_start != 0
+            {
                 let ticks = rescale_q(
                     trim_start.min(block.nb_samples as usize) as i64,
                     Rational::new(1, effective_sr as i32),
@@ -578,6 +592,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        if let Backend::Mp2(decoder) = &mut self.inner {
+            decoder.reset();
+        }
         if let Backend::Vorbis(decoder) = &mut self.inner {
             decoder.reset();
         }

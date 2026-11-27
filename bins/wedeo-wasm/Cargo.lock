@@ -348,6 +348,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-mp2"
+version = "0.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "385e26f0c5c3d3e1806133069ba7f14ecde67cee7ae2080bb64eb02f8182d773"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-wavpack"
 version = "0.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -892,11 +901,13 @@ dependencies = [
  "oxideav-ac3",
  "oxideav-core",
  "oxideav-flac",
+ "oxideav-mp2",
  "oxideav-wavpack",
  "rustdct",
  "rusty_aac",
  "rusty_vorbis",
  "symphonia",
+ "symphonia-metadata",
  "tempfile",
  "vorbis-enc",
  "wedeo-core",

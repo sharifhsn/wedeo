@@ -30,6 +30,8 @@ oxideav-flac = "=0.0.12"
 flacenc = { version = "=0.5.1", default-features = false }
 oxideav-ac3 = "=0.0.11"
 oxideav-wavpack = "=0.0.4"
+symphonia-metadata = "0.5.5"
+oxideav-mp2 = "=0.0.11"
 oxideav-core = "0.1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

@@ -784,7 +784,11 @@ impl MkvDemuxer {
                 if codec_delay_ns > 0 {
                     let round = if matches!(
                         codec_id,
-                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                        CodecId::Aac
+                            | CodecId::Ac3
+                            | CodecId::Mp2
+                            | CodecId::AdpcmMs
+                            | CodecId::AdpcmImaWav
                     ) {
                         500_000_000
                     } else {
@@ -795,7 +799,11 @@ impl MkvDemuxer {
                         / 1_000_000_000) as u32;
                     if matches!(
                         codec_id,
-                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                        CodecId::Aac
+                            | CodecId::Ac3
+                            | CodecId::Mp2
+                            | CodecId::AdpcmMs
+                            | CodecId::AdpcmImaWav
                     ) && a.initial_padding != 0
                     {
                         pending_side_data.push(SideData::SampleTrim {
@@ -1530,6 +1538,7 @@ impl MkvDemuxer {
                         | CodecId::Opus
                         | CodecId::Aac
                         | CodecId::Ac3
+                        | CodecId::Mp2
                         | CodecId::AdpcmMs
                         | CodecId::AdpcmImaWav
                 ) {
@@ -1739,7 +1748,11 @@ impl Demuxer for MkvDemuxer {
         for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
             if matches!(
                 desc.codec_id,
-                CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                CodecId::Aac
+                    | CodecId::Ac3
+                    | CodecId::Mp2
+                    | CodecId::AdpcmMs
+                    | CodecId::AdpcmImaWav
             ) && let Some(a) = desc.params.audio()
             {
                 t.pending_side_data

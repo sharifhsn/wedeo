@@ -2,183 +2,16 @@
 mod blocks;
 mod encoder;
 mod noise;
-use std::{
-    io::{self, Read},
-    sync::Arc,
-};
+use crate::raw_audio::{Reader, id3_body};
+use std::{io, sync::Arc};
 use wedeo_core::*;
-use wedeo_syntax::ac3::{Config, Header};
+use wedeo_syntax::ac3::Header;
 
-const CLOCK: Rational = Rational::new(1, 90000);
 fn bad(reason: &'static str) -> Error {
     Error::invalid_data("ac3", reason)
 }
 fn io_error(err: io::Error) -> Error {
     Error::io("ac3", &err)
-}
-// ID3v2 sizes are synchsafe: the high bit of every size octet is zero.
-fn id3_body(tag: &[u8]) -> Option<usize> {
-    let head = tag.get(..10)?;
-    if &head[..3] != b"ID3"
-        || !(2..=4).contains(&head[3])
-        || head[6..10].iter().any(|b| b & 128 != 0)
-    {
-        return None;
-    }
-    let n = head[6..10]
-        .iter()
-        .fold(0usize, |n, b| (n << 7) | usize::from(*b));
-    Some(
-        n + if head[3] == 4 && head[5] & 16 != 0 {
-            10
-        } else {
-            0
-        },
-    )
-}
-fn read_frame(src: &mut BufByteSource) -> Result<Option<(Header, Packet)>> {
-    let (pos, head) = loop {
-        let pos = src.tell();
-        let mut head = [0; 8];
-        if src.read(&mut head[..1]).map_err(io_error)? == 0 {
-            return Ok(None);
-        }
-        src.read_exact(&mut head[1..]).map_err(io_error)?;
-        if head.starts_with(b"ID3") {
-            let mut tag = [0; 10];
-            tag[..8].copy_from_slice(&head);
-            src.read_exact(&mut tag[8..]).map_err(io_error)?;
-            src.skip(id3_body(&tag).ok_or_else(|| bad("invalid ID3 tag size"))? as u64)
-                .map_err(io_error)?;
-            continue;
-        }
-        if head.starts_with(b"TAG") && src.size_hint() == Some(pos + 128) {
-            return Ok(None);
-        }
-        break (pos, head);
-    };
-    let h = Header::parse(&head)?;
-    let mut data = vec![0; h.bytes];
-    data[..8].copy_from_slice(&head);
-    src.read_exact(&mut data[8..]).map_err(io_error)?;
-    let mut p = Packet::new(Buffer::from_slice(&data), TrackId(0), CLOCK);
-    p.pos = Some(pos);
-    p.duration = 1536 * 90000 / i64::from(h.config.rate());
-    p.flags |= PacketFlags::KEY;
-    Ok(Some((h, p)))
-}
-struct Reader {
-    source: BufByteSource,
-    header: ContainerHeader,
-    config: Config,
-    first: Option<Packet>,
-    index: Vec<(i64, u64)>,
-    next_dts: i64,
-    health: StreamHealth,
-}
-impl Reader {
-    fn open(source: Box<dyn ByteSource>) -> Result<Self> {
-        let mut source = BufByteSource::new(source);
-        let (h, first) = read_frame(&mut source)?.ok_or_else(|| bad("empty AC-3 source"))?;
-        let mut header = ContainerHeader::new("ac3");
-        let mut track = TrackDescriptor::new(
-            TrackId(0),
-            CodecId::Ac3,
-            CLOCK,
-            StreamParams::Audio(h.config.params()),
-        );
-        header.start_time = Timestamp::new(0);
-        let start = first.pos.unwrap_or(0);
-        if let Some(size) = source
-            .size_hint()
-            .and_then(|s| s.checked_sub(start))
-            .and_then(|s| i64::try_from(s).ok())
-        {
-            track.duration =
-                wedeo_core::time::rescale(size, 8 * 90000, i64::from(h.config.bitrate()));
-            header.duration = Some(rescale_q(track.duration, CLOCK, TIME_BASE_Q));
-        }
-        header.tracks.push(track);
-        Ok(Self {
-            source,
-            header,
-            config: h.config,
-            first: Some(first),
-            index: vec![(0, start)],
-            next_dts: 0,
-            health: StreamHealth::new(),
-        })
-    }
-    fn next_packet(&mut self) -> Result<Option<Packet>> {
-        let mut pkt = if let Some(pkt) = self.first.take() {
-            pkt
-        } else {
-            let Some((h, p)) = read_frame(&mut self.source)? else {
-                return Ok(None);
-            };
-            if h.config.rate() != self.config.rate()
-                || h.config.mode != self.config.mode
-                || h.config.lfe != self.config.lfe
-            {
-                return Err(Error::unsupported(
-                    "ac3",
-                    "stream signal parameters changed",
-                ));
-            }
-            p
-        };
-        if self.source.is_seekable() && self.index.last().is_none_or(|v| v.0 < self.next_dts) {
-            self.index.push((self.next_dts, pkt.pos.unwrap()));
-        }
-        pkt.pts = Timestamp::new(self.next_dts);
-        pkt.dts = pkt.pts;
-        self.next_dts += pkt.duration;
-        Ok(Some(pkt))
-    }
-}
-impl Demuxer for Reader {
-    fn header(&self) -> &ContainerHeader {
-        &self.header
-    }
-    fn health(&self) -> &StreamHealth {
-        &self.health
-    }
-    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        Ok(self
-            .next_packet()?
-            .map_or(RecvStatus::Eof, RecvStatus::Ready))
-    }
-    fn seek(&mut self, target: SeekTarget) -> Result<()> {
-        if !self.source.is_seekable() {
-            return Err(Error::not_seekable("ac3", "forward-only stream"));
-        }
-        let wanted = target
-            .timestamp
-            .get()
-            .ok_or_else(|| bad("missing seek timestamp"))?;
-        let wanted = if target.time_base.is_valid() {
-            rescale_q(wanted, target.time_base, CLOCK)
-        } else {
-            wanted
-        };
-        let i = self
-            .index
-            .partition_point(|&(ts, _)| ts <= wanted)
-            .saturating_sub(1);
-        let (start, pos) = self.index[i];
-        self.source.seek_abs(pos).map_err(io_error)?;
-        self.next_dts = start;
-        self.first = None;
-        while let Some(pkt) = self.next_packet()? {
-            let pts = pkt.pts.raw();
-            if pts >= wanted || (target.backward && pts + pkt.duration > wanted) {
-                self.next_dts = pts;
-                self.first = Some(pkt);
-                break;
-            }
-        }
-        Ok(())
-    }
 }
 pub(crate) struct Ac3Decoder {
     edit: Option<(i64, EditSegment)>,
@@ -382,7 +215,7 @@ impl DemuxerFactory for Factory {
         }
     }
     fn open(&self, src: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::open(src)?))
+        Ok(Box::new(Reader::<Header>::open(src)?))
     }
 }
 struct Writer {

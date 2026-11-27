@@ -2264,6 +2264,11 @@ fn build_transcode_graph(
                             .iter()
                             .min_by_key(|r| r.abs_diff(ap.sample_rate))
                             .unwrap()
+                    } else if out_codec_id == CodecId::Mp2 {
+                        *wedeo::codecs::symphonia::mp2::RATES
+                            .iter()
+                            .min_by_key(|r| r.abs_diff(ap.sample_rate))
+                            .unwrap()
                     } else if out_codec_id == CodecId::Ac3 {
                         wedeo::syntax::ac3::Config::nearest_rate(ap.sample_rate)
                     } else if out_codec_id == CodecId::Aac {
@@ -2279,7 +2284,10 @@ fn build_transcode_graph(
                     .channels
                     .map(ChannelLayout::default_for_count)
                     .unwrap_or_else(|| {
-                        if out_codec_id == CodecId::Ac3 && ap.channel_layout.nb_channels > 6 {
+                        if out_codec_id == CodecId::Mp2 && ap.channel_layout.nb_channels > 2 {
+                            ChannelLayout::stereo()
+                        } else if out_codec_id == CodecId::Ac3 && ap.channel_layout.nb_channels > 6
+                        {
                             ChannelLayout::from_wav_channel_mask(0x60f)
                         } else {
                             ap.channel_layout.clone()
@@ -2349,6 +2357,12 @@ fn build_transcode_graph(
                         out_codec_id,
                         &mut out_ap,
                         size,
+                    )?;
+                }
+                if out_codec_id == CodecId::Mp2 {
+                    wedeo::codecs::symphonia::mp2::configure(
+                        &mut out_ap,
+                        req.audio_bitrate.unwrap_or(0),
                     )?;
                 }
                 if out_codec_id == CodecId::Aac {
@@ -3480,7 +3494,7 @@ fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleF
     }
     if matches!(
         codec,
-        CodecId::AdpcmImaQt | CodecId::AdpcmImaWav | CodecId::AdpcmMs
+        CodecId::Mp2 | CodecId::AdpcmImaQt | CodecId::AdpcmImaWav | CodecId::AdpcmMs
     ) {
         return SampleFormat::S16;
     }

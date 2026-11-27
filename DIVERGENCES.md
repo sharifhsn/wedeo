@@ -628,3 +628,30 @@ encoder delay and 349 samples of tail discard. Wedeo recovers all 299 samples.
 FFmpeg n9.1 exposes 648 samples on that fixture from either writer. Both
 readers recover 299 from the corresponding Ogg presentation. A headers-only
 Opus Ogg input yields zero native samples and EOF during FFmpeg probing.
+
+## MPEG Audio Layer II
+
+`wedeo ffmpeg -i input.wav -c:a mp2 -b:a 192k output.mp2` accepts the
+six MPEG-1/MPEG-2 Layer II rates, mono or stereo, and each version's indexed
+bitrates. Elementary output supports file and stdout. Matroska carries the
+481-sample analysis delay and final discard padding. The streaming encoder
+uses OxideAV's analysis filterbank, scalefactors, quantizer tables and
+codeword writer. Wedeo allocates bits against the actual scalefactor costs
+following FFmpeg's native MP2 encoder. Samples from the two lossy encoders
+can differ. The decoder uses Symphonia for standard frames and OxideAV for
+bitrate/channel combinations its header parser refuses.
+
+Raw Layer II includes complete 1,152-sample coded frames. For Matroska,
+FFmpeg n9.1's last-frame rule can leave part of the input in the encoder's
+filterbank. A 1,152-sample source presents 671 samples on both readers from
+either writer. A 1,153-sample source presents all 1,153. When a single
+Matroska packet needs both start and end trimming, FFmpeg exposes 671
+samples even from a one-sample source. Wedeo applies both trims and
+recovers that one sample. Expecting identical source and decoded lengths
+for every possible MP2 cut would conceal these behaviors.
+
+`scripts/check_mp2.py` checks packet clocks, declared padding, independently
+decoded PCM, speaker-specific signal error, full stream copy and pipes.
+Elementary seeking primes the synthesis filter before returning a partial
+packet. Free-format MPEG audio and MPEG multichannel extensions remain
+outside the measured encoder contract.

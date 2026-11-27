@@ -61,6 +61,7 @@ jobs:
           python3 scripts/check_alac.py --wedeo target/debug/wedeo
           python3 scripts/check_flac.py --wedeo target/debug/wedeo
           python3 scripts/check_ogg_audio.py --wedeo target/debug/wedeo
+          python3 scripts/check_mp2.py --wedeo target/debug/wedeo
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4
