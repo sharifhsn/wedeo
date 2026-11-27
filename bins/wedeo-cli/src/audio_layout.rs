@@ -83,6 +83,20 @@ impl LayoutOptions {
                 continue;
             };
             let current = &mut params.channel_layout;
+            // These decoders establish their speaker order from coded
+            // elements or a codec header after FFmpeg applies input options.
+            let coded = matches!(
+                t.codec_id,
+                CodecId::Aac
+                    | CodecId::Alac
+                    | CodecId::Ac3
+                    | CodecId::Eac3
+                    | CodecId::Opus
+                    | CodecId::Vorbis
+                    | CodecId::Mp2
+                    | CodecId::Mp3
+                    | CodecId::WavPack
+            );
             if let Some(wanted) = self.selected(stream, ordinal) {
                 if current.nb_channels != 0 && current.nb_channels != wanted.nb_channels {
                     return Err(Error::invalid_argument(
@@ -93,26 +107,13 @@ impl LayoutOptions {
                         ),
                     ));
                 }
-                // These decoders establish their speaker order from coded
-                // elements or a codec header after FFmpeg applies input options.
-                let coded = matches!(
-                    t.codec_id,
-                    CodecId::Aac
-                        | CodecId::Alac
-                        | CodecId::Ac3
-                        | CodecId::Eac3
-                        | CodecId::Opus
-                        | CodecId::Vorbis
-                        | CodecId::Mp2
-                        | CodecId::Mp3
-                        | CodecId::WavPack
-                );
-                if !coded || params.channel_layout_is_guess || current.order == ChannelOrder::Unspec
-                {
+                if !coded || current.nb_channels == 0 {
                     current.clone_from(wanted);
                     params.channel_layout_is_guess = false;
                 }
-            } else if current.order == ChannelOrder::Unspec || params.channel_layout_is_guess {
+            } else if !coded
+                && (current.order == ChannelOrder::Unspec || params.channel_layout_is_guess)
+            {
                 let max = self
                     .guess_limits
                     .iter()
