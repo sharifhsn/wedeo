@@ -30,6 +30,7 @@ pub struct TrackState {
 
     // Audio
     pub sample_rate: u32,
+    pub wav_adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pub channels: u16,
     pub channel_mask: Option<u32>,
     pub bits_per_sample: u16,
@@ -46,6 +47,7 @@ pub struct TrackState {
     pub sample_sizes: Vec<u32>,
     pub sample_durations: Vec<u32>,
     pub chunk_offsets: Vec<u64>,
+    pub pcm_chunk_counts: Option<Vec<u32>>,
     pub sync_samples: Vec<u32>,
     pub cts_offsets: Vec<i32>,
     pub has_cts: bool,
@@ -246,6 +248,11 @@ impl Muxer for Mp4Muxer {
                     "fragmented AC-3 needs dac3 before the first packet",
                 ));
             }
+            let wav_adpcm = if let Some(a) = desc.params.audio() {
+                wedeo_syntax::adpcm::WavBlock::from_audio(desc.codec_id, a)?
+            } else {
+                None
+            };
             let ima4 = desc.codec_id == CodecId::AdpcmImaQt;
             if ima4 && self.fragmented {
                 return Err(Error::not_seekable(
@@ -263,7 +270,9 @@ impl Muxer for Mp4Muxer {
                     "invalid IMA4 audio geometry",
                 ));
             }
-            if !(is_supported_codec(desc.codec_id) || self.quicktime && ima4) {
+            if !(is_supported_codec(desc.codec_id)
+                || self.quicktime && (ima4 || wav_adpcm.is_some()))
+            {
                 return Err(Error::unsupported(
                     "mp4/muxer",
                     format!("unsupported codec: {}", desc.codec_id.name()),
@@ -313,7 +322,9 @@ impl Muxer for Mp4Muxer {
                         ap.channel_layout.nb_channels as u16,
                         (ap.bits_per_coded_sample as u16).max(16),
                         ap.bit_rate,
-                        if desc.codec_id == CodecId::Flac {
+                        if wav_adpcm.is_some() {
+                            wedeo_syntax::adpcm::wave_format(desc.codec_id, ap)?
+                        } else if desc.codec_id == CodecId::Flac {
                             if ap.extradata.starts_with(b"fLaC") {
                                 wedeo_syntax::flac::blocks(wedeo_syntax::flac::streaminfo(
                                     &ap.extradata,
@@ -341,6 +352,7 @@ impl Muxer for Mp4Muxer {
             self.tracks.push(TrackState {
                 track_id: desc.id,
                 codec_id: desc.codec_id,
+                wav_adpcm,
                 media_type,
                 timescale,
                 language: desc.language.clone(),
@@ -374,6 +386,7 @@ impl Muxer for Mp4Muxer {
                 sample_sizes: Vec::new(),
                 sample_durations: Vec::new(),
                 chunk_offsets: Vec::new(),
+                pcm_chunk_counts: None,
                 sync_samples: Vec::new(),
                 cts_offsets: Vec::new(),
                 has_cts: false,
@@ -489,16 +502,24 @@ impl Muxer for Mp4Muxer {
         } else {
             1
         };
-        let duration = if track.codec_id == CodecId::AdpcmImaQt {
+        let pcm_indexed = track.wav_adpcm.filter(|_| {
+            !self.fragmented && track.sample_rate <= 65535 && track.timescale == track.sample_rate
+        });
+        let duration = if track.codec_id == CodecId::AdpcmImaQt || pcm_indexed.is_some() {
             // The media table covers whole coded blocks. A presentation edit
             // removes priming and the padding at the end of the final block.
-            let align = usize::from(track.channels) * 34;
+            let (align, frames) = pcm_indexed.map_or((usize::from(track.channels) * 34, 64), |b| {
+                (b.block_bytes(), b.frames_per_block() as i64)
+            });
             if pkt.is_empty() || !pkt.len().is_multiple_of(align) {
-                return Err(Error::invalid_data("mov/muxer", "invalid IMA4 packet size"));
+                return Err(Error::invalid_data(
+                    "mov/muxer",
+                    "invalid QuickTime ADPCM packet size",
+                ));
             }
             let groups = (pkt.len() / align) as i64;
             let coded = rescale_q(
-                groups * 64,
+                groups * frames,
                 Rational::new(1, track.sample_rate as i32),
                 track_tb,
             );
@@ -518,7 +539,7 @@ impl Muxer for Mp4Muxer {
                 }
             }
             u32::try_from(coded)
-                .map_err(|_| Error::invalid_data("mov/muxer", "IMA4 packet duration too large"))?
+                .map_err(|_| Error::invalid_data("mov/muxer", "ADPCM packet duration too large"))?
         } else {
             duration
         };
@@ -554,7 +575,12 @@ impl Muxer for Mp4Muxer {
         };
         if matches!(
             track.codec_id,
-            CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+            CodecId::Alac
+                | CodecId::Aac
+                | CodecId::Ac3
+                | CodecId::Flac
+                | CodecId::AdpcmMs
+                | CodecId::AdpcmImaWav
         ) {
             if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
@@ -659,6 +685,48 @@ impl Muxer for Mp4Muxer {
         }
 
         for track in &mut self.tracks {
+            if let Some(block) = track.wav_adpcm
+                && track.sample_rate <= 65535
+                && track.timescale == track.sample_rate
+                && !track.has_cts
+                && track.duration_ts <= u64::from(u32::MAX)
+                && track.sample_count > 0
+                && track
+                    .sample_sizes
+                    .iter()
+                    .zip(&track.sample_durations)
+                    .all(|(&size, &ticks)| {
+                        (size as usize).is_multiple_of(block.block_bytes())
+                            && (size as usize / block.block_bytes()) * block.frames_per_block()
+                                == ticks as usize
+                    })
+            {
+                // movenc coalesces physically contiguous chunks below 1 MiB.
+                // Index those chunks in PCM ticks. VFR stays packet-indexed.
+                let mut offsets = Vec::new();
+                let mut counts: Vec<u32> = Vec::new();
+                let mut bytes = 0u64;
+                for ((&pos, &size), &frames) in track
+                    .chunk_offsets
+                    .iter()
+                    .zip(&track.sample_sizes)
+                    .zip(&track.sample_durations)
+                {
+                    if offsets
+                        .last()
+                        .is_some_and(|&o| o + bytes == pos && bytes + u64::from(size) < 1 << 20)
+                    {
+                        *counts.last_mut().unwrap() += frames;
+                        bytes += u64::from(size);
+                    } else {
+                        offsets.push(pos);
+                        counts.push(frames);
+                        bytes = u64::from(size);
+                    }
+                }
+                track.chunk_offsets = offsets;
+                track.pcm_chunk_counts = Some(counts);
+            }
             if let Some(start) = track.first_audio_dts
                 && (start != 0 || track.trailing_media_ticks > 0)
                 && track.edit_list.is_empty()
@@ -813,7 +881,12 @@ fn audio_sample_clock(
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
     if matches!(
         desc.codec_id,
-        CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+        CodecId::Alac
+            | CodecId::Aac
+            | CodecId::Ac3
+            | CodecId::Flac
+            | CodecId::AdpcmMs
+            | CodecId::AdpcmImaWav
     ) && (desc.codec_id == CodecId::Aac || desc.edit_list.is_empty())
         && let Some(audio) = desc.params.audio()
         && audio.sample_rate > 0

@@ -189,6 +189,7 @@ pub struct WavMuxer {
     block_align: u16,
     adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     fact_pos: Option<u64>,
+    padded_frames: u64,
     bytes_written: u64,
     data_size: u64,
     fmt_offset: u64,
@@ -205,6 +206,7 @@ impl WavMuxer {
             block_align: 0,
             adpcm: None,
             fact_pos: None,
+            padded_frames: 0,
             bytes_written: 0,
             data_size: 0,
             fmt_offset: 0,
@@ -261,54 +263,9 @@ impl Muxer for WavMuxer {
             ));
         }
         self.adpcm = wedeo_syntax::adpcm::WavBlock::from_audio(track.codec_id, audio)?;
-        let (tag, bits, align, rate, extra) = if let Some(block) = self.adpcm {
-            let tag = if track.codec_id == CodecId::AdpcmImaWav {
-                WAVE_FORMAT_ADPCM_IMA_WAV
-            } else {
-                WAVE_FORMAT_ADPCM_MS
-            };
-            let extra = if audio.extradata.is_empty() {
-                let frames = u16::try_from(block.frames_per_block()).map_err(|_| {
-                    Error::invalid_argument(
-                        COMPONENT,
-                        "ADPCM frames per block exceeds WAVEFORMATEX",
-                    )
-                })?;
-                let mut extra = frames.to_le_bytes().to_vec();
-                if tag == WAVE_FORMAT_ADPCM_MS {
-                    extra.extend(7u16.to_le_bytes());
-                    for (a, b) in [
-                        (256i16, 0i16),
-                        (512, -256),
-                        (0, 0),
-                        (192, 64),
-                        (240, 0),
-                        (460, -208),
-                        (392, -232),
-                    ] {
-                        extra.extend(a.to_le_bytes());
-                        extra.extend(b.to_le_bytes());
-                    }
-                }
-                extra
-            } else {
-                audio.extradata.clone()
-            };
-            let rate = if audio.bit_rate > 0 {
-                audio.bit_rate as u64 / 8
-            } else {
-                u64::from(audio.sample_rate) * block.block_bytes() as u64
-                    / block.frames_per_block() as u64
-            };
-            let rate = u32::try_from(rate)
-                .map_err(|_| Error::invalid_argument(COMPONENT, "WAV byte rate out of range"))?;
-            (
-                tag,
-                audio.bits_per_coded_sample as u16,
-                block.block_bytes() as u16,
-                rate,
-                extra,
-            )
+        if let Some(block) = self.adpcm {
+            self.block_align = block.block_bytes() as u16;
+            self.fmt_payload = wedeo_syntax::adpcm::wave_format(track.codec_id, audio)?;
         } else {
             let (tag, bits) = codec_id_to_wav_format(track.codec_id).ok_or_else(|| {
                 Error::unsupported(
@@ -321,30 +278,32 @@ impl Muxer for WavMuxer {
             })?;
             let rate = audio.sample_rate.saturating_mul(u32::from(align));
             let mask = channel_layout_to_wav_mask(&audio.channel_layout);
-            if needs_waveformatextensible(&audio.channel_layout, mask) {
-                let mut extra = bits.to_le_bytes().to_vec();
-                extra.extend(mask.unwrap_or(0).to_le_bytes());
-                extra.extend(u32::from(tag).to_le_bytes());
-                extra.extend(MEDIASUBTYPE_BASE_GUID);
-                (WAVE_FORMAT_EXTENSIBLE, bits, align, rate, extra)
-            } else {
-                (tag, bits, align, rate, Vec::new())
+            let (tag, bits, align, rate, extra) =
+                if needs_waveformatextensible(&audio.channel_layout, mask) {
+                    let mut extra = bits.to_le_bytes().to_vec();
+                    extra.extend(mask.unwrap_or(0).to_le_bytes());
+                    extra.extend(u32::from(tag).to_le_bytes());
+                    extra.extend(MEDIASUBTYPE_BASE_GUID);
+                    (WAVE_FORMAT_EXTENSIBLE, bits, align, rate, extra)
+                } else {
+                    (tag, bits, align, rate, Vec::new())
+                };
+            self.block_align = align;
+            let fmt = &mut self.fmt_payload;
+            fmt.clear();
+            fmt.extend(tag.to_le_bytes());
+            fmt.extend(channels.to_le_bytes());
+            fmt.extend(audio.sample_rate.to_le_bytes());
+            fmt.extend(rate.to_le_bytes());
+            fmt.extend(align.to_le_bytes());
+            fmt.extend(bits.to_le_bytes());
+            if !extra.is_empty() {
+                let n = u16::try_from(extra.len()).map_err(|_| {
+                    Error::invalid_argument(COMPONENT, "WAV format extension too long")
+                })?;
+                fmt.extend(n.to_le_bytes());
+                fmt.extend(extra);
             }
-        };
-        self.block_align = align;
-        let fmt = &mut self.fmt_payload;
-        fmt.clear();
-        fmt.extend(tag.to_le_bytes());
-        fmt.extend(channels.to_le_bytes());
-        fmt.extend(audio.sample_rate.to_le_bytes());
-        fmt.extend(rate.to_le_bytes());
-        fmt.extend(align.to_le_bytes());
-        fmt.extend(bits.to_le_bytes());
-        if !extra.is_empty() {
-            let n = u16::try_from(extra.len())
-                .map_err(|_| Error::invalid_argument(COMPONENT, "WAV format extension too long"))?;
-            fmt.extend(n.to_le_bytes());
-            fmt.extend(extra);
         }
 
         // RIFF header (12 bytes)
@@ -391,6 +350,13 @@ impl Muxer for WavMuxer {
         let data = pkt.data.data();
         self.write_all(data)?;
         self.data_size = self.data_size.saturating_add(data.len() as u64);
+        if self.adpcm.is_some() {
+            for sd in &pkt.side_data {
+                if let wedeo_core::SideData::SampleTrim { skip_end, .. } = sd {
+                    self.padded_frames += u64::from(*skip_end);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -414,7 +380,10 @@ impl Muxer for WavMuxer {
 
             let sample_count = self.adpcm.map_or_else(
                 || self.data_size / u64::from(self.block_align),
-                |b| b.packet_frames(self.data_size),
+                |b| {
+                    b.packet_frames(self.data_size)
+                        .saturating_sub(self.padded_frames)
+                },
             );
             if let Some(pos) = self.fact_pos {
                 self.sink

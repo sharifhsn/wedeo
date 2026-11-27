@@ -169,6 +169,17 @@ pub struct EncoderDescriptor {
 pub trait Encoder: Send {
     /// Codec configuration record (`avcC`, `hvcC`, `av1C`, `AudioSpecificConfig`), ready after `open`.
     fn extradata(&self) -> &[u8];
+    /// Set the trellis depth for subsequently encoded ADPCM blocks (zero selects the ordinary encoder).
+    fn set_trellis(&mut self, depth: u8) -> Result<()> {
+        if depth == 0 {
+            Ok(())
+        } else {
+            Err(crate::Error::unsupported(
+                "encoder",
+                "trellis is unsupported",
+            ))
+        }
+    }
     /// Submit a decoded unit with optional hint, or `None` to drain end-of-stream.
     fn send_unit(&mut self, unit: Option<&MediaUnit>, hint: EncodeHint) -> Result<SendStatus>;
     /// Pull the next encoded `Packet`.

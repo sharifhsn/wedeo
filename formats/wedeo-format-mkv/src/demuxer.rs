@@ -364,7 +364,12 @@ impl MkvDemuxer {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
                 ts.default_duration_ticks = if matches!(
                     desc.codec_id,
-                    CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+                    CodecId::Alac
+                        | CodecId::Aac
+                        | CodecId::Ac3
+                        | CodecId::Flac
+                        | CodecId::AdpcmMs
+                        | CodecId::AdpcmImaWav
                 ) {
                     rescale_q(
                         ts.default_duration_ticks,
@@ -633,7 +638,15 @@ impl MkvDemuxer {
             ));
         }
 
-        let codec_id = codec_id_from_matroska(&codec_str, bit_depth);
+        let acm = if track_type == TRACK_TYPE_AUDIO && codec_str == "A_MS/ACM" {
+            wedeo_syntax::adpcm::parse_wave_format(&codec_private)?
+        } else {
+            None
+        };
+        let codec_id = acm.as_ref().map_or_else(
+            || codec_id_from_matroska(&codec_str, bit_depth),
+            |(id, _)| *id,
+        );
         let track_id = TrackId(self.header.tracks.len() as u32);
 
         let mut disposition = TrackDisposition::empty();
@@ -705,6 +718,7 @@ impl MkvDemuxer {
                 v.extradata = codec_private;
                 StreamParams::Video(v)
             }
+            TRACK_TYPE_AUDIO if acm.is_some() => StreamParams::Audio(acm.unwrap().1),
             TRACK_TYPE_AUDIO => {
                 let eff_rate = if output_sample_rate > 0.0 {
                     output_sample_rate.round() as u32
@@ -756,7 +770,10 @@ impl MkvDemuxer {
                     a.channel_layout = wedeo_syntax::flac::layout(&codec_private)?;
                 }
                 if codec_delay_ns > 0 {
-                    let round = if matches!(codec_id, CodecId::Aac | CodecId::Ac3) {
+                    let round = if matches!(
+                        codec_id,
+                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                    ) {
                         500_000_000
                     } else {
                         0
@@ -764,7 +781,11 @@ impl MkvDemuxer {
                     a.initial_padding = ((u128::from(codec_delay_ns) * u128::from(final_rate)
                         + round)
                         / 1_000_000_000) as u32;
-                    if matches!(codec_id, CodecId::Aac | CodecId::Ac3) && a.initial_padding != 0 {
+                    if matches!(
+                        codec_id,
+                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                    ) && a.initial_padding != 0
+                    {
                         pending_side_data.push(SideData::SampleTrim {
                             skip_start: a.initial_padding,
                             skip_end: 0,
@@ -1446,7 +1467,23 @@ impl MkvDemuxer {
             let mut pkt = Packet::new(buffer, track.track_id, track.time_base);
             pkt.pts = pts;
             pkt.dts = dts;
-            pkt.duration = if desc.codec_id == CodecId::Flac && per_frame_dur == 0 {
+            pkt.duration = if per_frame_dur == 0
+                && matches!(desc.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
+            {
+                let a = desc
+                    .params
+                    .audio()
+                    .ok_or_else(|| Error::invalid_data("mkv", "expected ACM audio"))?;
+                let b = wedeo_syntax::adpcm::WavBlock::from_audio(desc.codec_id, a)?.unwrap();
+                let n = (payload.len() / b.block_bytes()) * b.frames_per_block();
+                wedeo_core::rescale_q_rnd(
+                    n as i64,
+                    Rational::new(1, a.sample_rate as i32),
+                    track.time_base,
+                    wedeo_core::Rounding::Down,
+                    false,
+                )
+            } else if desc.codec_id == CodecId::Flac && per_frame_dur == 0 {
                 let a = desc
                     .params
                     .audio()
@@ -1475,7 +1512,10 @@ impl MkvDemuxer {
                 && pad_ns > 0
                 && let Some(audio_params) = self.header.tracks[track_idx].params.audio()
             {
-                let rounding = if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3) {
+                let rounding = if matches!(
+                    desc.codec_id,
+                    CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                ) {
                     500_000_000
                 } else {
                     0
@@ -1680,8 +1720,10 @@ impl Demuxer for MkvDemuxer {
         self.in_cluster = false;
         self.cluster_end = None;
         for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
-            if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
-                && let Some(a) = desc.params.audio()
+            if matches!(
+                desc.codec_id,
+                CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+            ) && let Some(a) = desc.params.audio()
             {
                 t.pending_side_data
                     .retain(|s| !matches!(s, SideData::SampleTrim { .. }));

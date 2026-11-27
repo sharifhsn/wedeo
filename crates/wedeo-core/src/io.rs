@@ -47,18 +47,23 @@ pub struct FileSource {
 
 impl FileSource {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let mut file = File::open(path).map_err(|e| Error::io("io/file_source", &e))?;
+        let file = File::open(path).map_err(|e| Error::io("io/file_source", &e))?;
+        Ok(Self::from_file(file))
+    }
+
+    /// Wrap an already opened file (including anonymous temporary storage).
+    pub fn from_file(mut file: File) -> Self {
         let size = file
             .metadata()
             .ok()
             .filter(|m| m.is_file())
             .map(|m| m.len());
         let seekable = size.is_some() || file.stream_position().is_ok();
-        Ok(Self {
+        Self {
             file,
             size,
             seekable,
-        })
+        }
     }
 }
 

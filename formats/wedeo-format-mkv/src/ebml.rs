@@ -980,6 +980,7 @@ pub fn matroska_from_codec_id(codec_id: CodecId, webm_only: bool) -> Result<(&'s
         CodecId::Aac => Ok(("A_AAC", 0)),
         CodecId::Flac => Ok(("A_FLAC", 0)),
         CodecId::Alac => Ok(("A_ALAC", 0)),
+        CodecId::AdpcmImaWav | CodecId::AdpcmMs => Ok(("A_MS/ACM", 0)),
         CodecId::Mp1 => Ok(("A_MPEG/L1", 0)),
         CodecId::Mp2 => Ok(("A_MPEG/L2", 0)),
         CodecId::Mp3 => Ok(("A_MPEG/L3", 0)),

@@ -20,6 +20,7 @@
 mod aac_decoder;
 mod aac_encoder;
 mod ac3;
+mod adpcm_encoder;
 mod aifc;
 mod alac_encoder;
 pub mod channel_layout;
@@ -29,7 +30,6 @@ pub mod demuxer;
 pub mod error;
 mod flac;
 mod ima;
-mod ima4_encoder;
 pub(crate) mod io_bridge;
 pub mod metadata;
 mod ogg_end;
@@ -50,7 +50,13 @@ pub fn register_symphonia(reg: &mut Registry) {
     ac3::register(reg);
     flac::register(reg);
     aifc::register(reg);
-    reg.register_encoder(std::sync::Arc::new(ima4_encoder::Factory));
+    for codec in [
+        wedeo_core::CodecId::AdpcmImaQt,
+        wedeo_core::CodecId::AdpcmImaWav,
+        wedeo_core::CodecId::AdpcmMs,
+    ] {
+        reg.register_encoder(std::sync::Arc::new(adpcm_encoder::Factory(codec)));
+    }
     wavpack::register(reg);
     demuxer::register_demuxer(reg);
     decoder::register_decoders(reg);

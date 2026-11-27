@@ -552,6 +552,27 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
         content.extend_from_slice(&full_box(b"stsc", 0, 0, &empty));
         content.extend_from_slice(&full_box(b"stsz", 0, 0, &[0u8; 8]));
         content.extend_from_slice(&full_box(b"stco", 0, 0, &empty));
+    } else if let Some(chunks) = &track.pcm_chunk_counts {
+        let count = track.duration_ts as u32;
+        let mut stts = 1u32.to_be_bytes().to_vec();
+        stts.extend(count.to_be_bytes());
+        stts.extend(1u32.to_be_bytes());
+        content.extend(full_box(b"stts", 0, 0, &stts));
+        let mut runs = Vec::new();
+        for (i, &frames) in chunks.iter().enumerate() {
+            if i == 0 || frames != chunks[i - 1] {
+                runs.extend((i as u32 + 1).to_be_bytes());
+                runs.extend(frames.to_be_bytes());
+                runs.extend(1u32.to_be_bytes());
+            }
+        }
+        let mut stsc = ((runs.len() / 12) as u32).to_be_bytes().to_vec();
+        stsc.extend(runs);
+        content.extend(full_box(b"stsc", 0, 0, &stsc));
+        let mut stsz = 1u32.to_be_bytes().to_vec();
+        stsz.extend(count.to_be_bytes());
+        content.extend(full_box(b"stsz", 0, 0, &stsz));
+        content.extend(write_chunk_offsets(track));
     } else {
         content.extend_from_slice(&write_stts(track));
         if track.has_cts {
@@ -575,7 +596,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
         CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9 => write_visual_entry(track),
         CodecId::Aac => write_mp4a_entry(track),
         CodecId::Alac => write_alac_entry(track),
-        CodecId::AdpcmImaQt => write_ima4_entry(track),
+        CodecId::AdpcmImaQt | CodecId::AdpcmMs | CodecId::AdpcmImaWav => write_adpcm_entry(track),
         CodecId::Opus => write_opus_entry(track),
         CodecId::Flac => write_flac_entry(track),
         CodecId::Ac3 => write_ac3_entry(track),
@@ -750,12 +771,18 @@ fn write_pasp(sar: Rational) -> Vec<u8> {
 }
 
 // QuickTime stores rates above 65535 Hz in a version-two sound description.
-fn write_ima4_entry(track: &TrackState) -> Vec<u8> {
+fn write_adpcm_entry(track: &TrackState) -> Vec<u8> {
     let mut entry = write_audio_header(track, 16);
-    entry[20..22].copy_from_slice(&(-2i16).to_be_bytes()); // variable-rate compression ID
+    let ch = u32::from(track.channels);
+    let (frames, align) = track.wav_adpcm.map_or((64, 34 * ch), |b| {
+        (b.frames_per_block() as u32, b.block_bytes() as u32)
+    });
+    if track.wav_adpcm.is_none() {
+        entry[20..22].copy_from_slice(&(-2i16).to_be_bytes());
+    }
     if track.sample_rate <= u32::from(u16::MAX) {
         entry[8..10].copy_from_slice(&1u16.to_be_bytes());
-        for field in [64u32, 34, 34 * u32::from(track.channels), 2] {
+        for field in [frames, align / ch, align, 2] {
             entry.extend_from_slice(&field.to_be_bytes());
         }
     } else {
@@ -764,16 +791,21 @@ fn write_ima4_entry(track: &TrackState) -> Vec<u8> {
         entry[24..28].copy_from_slice(&0x10000u32.to_be_bytes());
         entry.extend_from_slice(&72u32.to_be_bytes());
         entry.extend_from_slice(&f64::from(track.sample_rate).to_be_bytes());
-        for field in [
-            u32::from(track.channels),
-            0x7f000000,
-            4,
-            0,
-            34 * u32::from(track.channels),
-            64,
-        ] {
+        for field in [u32::from(track.channels), 0x7f000000, 4, 0, align, frames] {
             entry.extend_from_slice(&field.to_be_bytes());
         }
+    }
+    if track.wav_adpcm.is_some() {
+        let tag = if track.codec_id == CodecId::AdpcmMs {
+            b"ms\x00\x02"
+        } else {
+            b"ms\x00\x11"
+        };
+        let mut children = mp4_box(b"frma", tag);
+        children.extend(mp4_box(tag, &track.extradata));
+        children.extend(mp4_box(&[0; 4], &[]));
+        entry.extend(mp4_box(b"wave", &children));
+        return mp4_box(tag, &entry);
     }
     let mut layout = Vec::new();
     let tag = if track.channels == 1 {

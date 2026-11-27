@@ -15,10 +15,12 @@ impl DemuxerFactory for CafIma4 {
     fn probe(&self, bytes: &[u8], _: Option<&str>) -> u8 {
         if bytes.starts_with(b"caff\x00\x01")
             && bytes.get(8..20) == Some(b"desc\0\0\0\0\0\0\0\x20")
-            && (bytes.get(28..32) == Some(b"ima4")
-                || (bytes.get(28..32) == Some(b"lpcm")
-                    && bytes.get(48..52) == Some(&8u32.to_be_bytes())
-                    && bytes.get(35).is_some_and(|b| b & 1 == 0)))
+            && (matches!(
+                bytes.get(28..32),
+                Some(b"ima4" | b"ms\x00\x02" | b"ms\x00\x11")
+            ) || (bytes.get(28..32) == Some(b"lpcm")
+                && bytes.get(48..52) == Some(&8u32.to_be_bytes())
+                && bytes.get(35).is_some_and(|b| b & 1 == 0)))
         {
             100
         } else {
@@ -36,16 +38,42 @@ impl DemuxerFactory for CafIma4 {
         let rate = f64::from_be_bytes(desc[20..28].try_into().unwrap());
         let channels = word(44);
         let align = word(36);
-        let ima = &desc[28..32] == b"ima4";
-        let (codec, frames, bits, format) = if ima {
-            (CodecId::AdpcmImaQt, 64, 4, SampleFormat::S16)
-        } else {
-            (CodecId::PcmS8, 1, 8, SampleFormat::U8)
+        let (codec, frames, bits, format, expected_align) = match &desc[28..32] {
+            b"ima4" => (
+                CodecId::AdpcmImaQt,
+                64,
+                4,
+                SampleFormat::S16,
+                34 * channels.min(2),
+            ),
+            b"ms\x00\x02" | b"ms\x00\x11" => {
+                let id = if desc[31] == 2 {
+                    CodecId::AdpcmMs
+                } else {
+                    CodecId::AdpcmImaWav
+                };
+                let mut a = AudioStreamParams::new(
+                    rate as u32,
+                    SampleFormat::S32,
+                    ChannelLayout::default_for_count(channels),
+                );
+                a.bits_per_coded_sample = word(48);
+                a.block_align = align;
+                let block = wedeo_syntax::adpcm::WavBlock::from_audio(id, &a)?.unwrap();
+                (
+                    id,
+                    block.frames_per_block() as u32,
+                    word(48),
+                    SampleFormat::S32,
+                    align,
+                )
+            }
+            _ => (CodecId::PcmS8, 1, 8, SampleFormat::U8, channels),
         };
         if !(1.0..=f64::from(i32::MAX)).contains(&rate)
             || !(1..=64).contains(&channels)
-            || (ima && channels > 2)
-            || align != (if ima { 34 } else { 1 }) * channels
+            || (frames > 1 && channels > 2)
+            || align != expected_align
             || word(40) != frames
         {
             return Err(invalid("invalid fixed-size CAF description"));
@@ -82,7 +110,25 @@ impl DemuxerFactory for CafIma4 {
                                 .ok_or_else(|| invalid("CAF chunk size overflow"))?,
                         )
                     };
-                    data = Some((source.tell(), end));
+                    let payload_start = source.tell();
+                    data = Some((payload_start, end));
+                    // A finite pipe may put its trim table after all media.
+                    // Recover it before PCM emission. Keep original offsets
+                    // via a sparse prefix; live unknown-length CAF has no trailer.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if frames > 1
+                        && !source.is_seekable()
+                        && table_groups.is_none()
+                        && len != u64::MAX
+                    {
+                        let mut tmp = tempfile::tempfile().map_err(io_error)?;
+                        tmp.seek(SeekFrom::Start(payload_start)).map_err(io_error)?;
+                        io::copy(&mut source, &mut tmp).map_err(io_error)?;
+                        tmp.rewind().map_err(io_error)?;
+                        source =
+                            BufByteSource::new(Box::new(wedeo_core::FileSource::from_file(tmp)));
+                        source.seek_abs(payload_start).map_err(io_error)?;
+                    }
                     if !source.is_seekable() || len == u64::MAX {
                         break;
                     }
@@ -176,7 +222,7 @@ impl DemuxerFactory for CafIma4 {
             frames,
             priming,
             remainder,
-            packet_size: if ima {
+            packet_size: if frames > 1 {
                 align as usize
             } else {
                 (4096 / align).max(1) as usize * align as usize

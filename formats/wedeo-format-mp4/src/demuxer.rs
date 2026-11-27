@@ -156,6 +156,54 @@ struct TrackParseState {
     ctts: Vec<(u32, i32)>,
 }
 
+/// Older QuickTime files index fixed ADPCM blocks by decoded sample count
+/// (unit stts and nominal one-byte stsz). Translate each chunk directly to
+/// whole block groups as in mov.c, without indexing each PCM sample.
+fn adpcm_chunk_index(
+    t: &TrackParseState,
+    block: wedeo_syntax::adpcm::WavBlock,
+) -> Result<Vec<SampleEntry>> {
+    let frames = block.frames_per_block() as u32;
+    let bytes = block.block_bytes() as u32;
+    let per_packet = if frames >= 160 { 1 } else { 1024 / frames };
+    let mut output = Vec::new();
+    let mut run = 0;
+    let mut dts = 0i64;
+    for (index, &chunk) in t.chunk_offsets.iter().enumerate() {
+        let number = index as u32 + 1;
+        while run + 1 < t.stsc.len() && t.stsc[run + 1].0 <= number {
+            run += 1;
+        }
+        let &(_, count, _) = t
+            .stsc
+            .get(run)
+            .filter(|r| r.0 <= number)
+            .ok_or_else(|| Error::invalid_data("mov", "missing ADPCM chunk mapping"))?;
+        if !count.is_multiple_of(frames) {
+            return Err(Error::invalid_data("mov", "incomplete ADPCM chunk"));
+        }
+        let mut groups = count / frames;
+        let mut offset = chunk;
+        while groups != 0 {
+            let take = groups.min(per_packet);
+            groups -= take;
+            output.push(SampleEntry {
+                offset,
+                size: take * bytes,
+                dts,
+                cts_offset: 0,
+                duration: take * frames,
+                is_keyframe: true,
+            });
+            offset = offset
+                .checked_add(u64::from(take * bytes))
+                .ok_or_else(|| Error::invalid_data("mov", "ADPCM chunk offset overflow"))?;
+            dts += i64::from(take * frames);
+        }
+    }
+    Ok(output)
+}
+
 impl TrackParseState {
     fn new() -> Self {
         Self {
@@ -196,6 +244,7 @@ impl TrackParseState {
 struct Mp4TrackState {
     probe_aac: bool,
     aac_edit_end: Option<i64>,
+    pcm_indexed: bool,
     track_id: TrackId,
     mp4_track_id: u32,
     is_video: bool,
@@ -296,15 +345,37 @@ impl Mp4Demuxer {
 
             let timescale = tps.timescale.max(1);
             let time_base = Rational::new(1, timescale as i32);
-            let samples = build_sample_index(
-                &tps.stts,
-                &tps.stsc,
-                tps.fixed_sample_size,
-                &tps.sample_sizes,
-                &tps.chunk_offsets,
-                &tps.sync_samples,
-                &tps.ctts,
-            );
+            let pcm_indexed = matches!(&stsd.fourcc, b"ms\x00\x02" | b"ms\x00\x11")
+                && tps.fixed_sample_size == 1
+                && matches!(tps.stts.as_slice(), [(_, 1)]);
+            let mut samples = if pcm_indexed {
+                let codec = if stsd.fourcc[3] == 2 {
+                    CodecId::AdpcmMs
+                } else {
+                    CodecId::AdpcmImaWav
+                };
+                let mut a = AudioStreamParams::new(
+                    stsd.sample_rate,
+                    SampleFormat::S32,
+                    ChannelLayout::default_for_count(u32::from(stsd.channel_count)),
+                );
+                a.bits_per_coded_sample = u32::from(stsd.sample_size);
+                a.block_align = stsd.block_align;
+                adpcm_chunk_index(
+                    tps,
+                    wedeo_syntax::adpcm::WavBlock::from_audio(codec, &a)?.unwrap(),
+                )?
+            } else {
+                build_sample_index(
+                    &tps.stts,
+                    &tps.stsc,
+                    tps.fixed_sample_size,
+                    &tps.sample_sizes,
+                    &tps.chunk_offsets,
+                    &tps.sync_samples,
+                    &tps.ctts,
+                )
+            };
             let nb_frames = if samples.is_empty() {
                 None
             } else {
@@ -375,6 +446,17 @@ impl Mp4Demuxer {
                         ap.channel_layout = ChannelLayout::from_wav_channel_mask(mask);
                     }
                 }
+                if matches!(codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav) {
+                    ap.bits_per_coded_sample = if (2..=5).contains(&stsd.sample_size) {
+                        u32::from(stsd.sample_size)
+                    } else {
+                        4
+                    };
+                    ap.block_align = stsd.block_align;
+                    ap.frame_size = wedeo_syntax::adpcm::WavBlock::from_audio(codec_id, &ap)?
+                        .unwrap()
+                        .frames_per_block() as u32;
+                }
                 if codec_id == CodecId::AdpcmImaQt {
                     ap.frame_size = 64;
                     ap.block_align = 34 * u32::from(ch);
@@ -430,6 +512,17 @@ impl Mp4Demuxer {
                 .map(|e| e.to_edit_segment(timescale, movie_timescale, tps.duration))
                 .collect();
 
+            if pcm_indexed
+                && let Some((0, edit)) = desc.single_media_edit()
+                && let Some(last) = samples.last_mut()
+            {
+                // mov.c derives the last indexed packet's duration from the
+                // edited timeline when the sample table is in PCM ticks.
+                let end = edit.media_time.raw().saturating_add(edit.duration);
+                last.duration = last
+                    .duration
+                    .min(end.saturating_sub(last.dts).clamp(0, i64::from(u32::MAX)) as u32);
+            }
             let probe_aac = desc.codec_id == CodecId::Aac
                 && desc
                     .params
@@ -446,6 +539,7 @@ impl Mp4Demuxer {
             tracks.push(Mp4TrackState {
                 probe_aac,
                 aac_edit_end,
+                pcm_indexed,
                 track_id,
                 mp4_track_id,
                 is_video: tps.is_video(),
@@ -918,6 +1012,34 @@ impl Mp4Demuxer {
                     }
                 }
             }
+            if !self.is_fragmented
+                && !track.pcm_indexed
+                && track.current_sample == track.samples.len()
+            {
+                let desc = &self.header.tracks[track_idx];
+                if matches!(desc.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
+                    && let Some((delay, edit)) = desc.single_media_edit()
+                    && let Some(a) = desc.params.audio()
+                {
+                    let pts = pts_val
+                        .saturating_sub(edit.media_time.raw())
+                        .saturating_add(delay);
+                    let total = desc.duration.min(delay.saturating_add(edit.duration));
+                    if pts < total && pts.saturating_add(pkt.duration) > total {
+                        let skip = rescale_q(
+                            pts.saturating_add(pkt.duration) - total,
+                            pkt.time_base,
+                            Rational::new(1, a.sample_rate as i32),
+                        );
+                        if skip > 0 {
+                            pkt.side_data.push(SideData::SampleTrim {
+                                skip_start: 0,
+                                skip_end: skip as u32,
+                            });
+                        }
+                    }
+                }
+            }
             if sample.is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
@@ -1069,6 +1191,8 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
             Some(0xA5) => Some((CodecId::Ac3, SampleFormat::F32Planar)),
             _ => Some((CodecId::Aac, SampleFormat::F32Planar)),
         },
+        b"ms\x00\x02" => Some((CodecId::AdpcmMs, SampleFormat::S32)),
+        b"ms\x00\x11" => Some((CodecId::AdpcmImaWav, SampleFormat::S32)),
         b"ima4" => Some((CodecId::AdpcmImaQt, SampleFormat::S16)),
         b"alac" => Some((CodecId::Alac, SampleFormat::S32Planar)),
         b"Opus" => Some((CodecId::Opus, SampleFormat::F32)),

@@ -446,7 +446,11 @@ impl Muxer for MkvMuxer {
                     }
                     let fixed_samples = match track.codec_id {
                         CodecId::Ac3 => 1536,
-                        CodecId::Alac | CodecId::Aac | CodecId::Flac => a.frame_size,
+                        CodecId::Alac
+                        | CodecId::Aac
+                        | CodecId::Flac
+                        | CodecId::AdpcmMs
+                        | CodecId::AdpcmImaWav => a.frame_size,
                         _ => 0,
                     };
                     if fixed_samples > 0 && a.sample_rate > 0 {
@@ -461,6 +465,12 @@ impl Muxer for MkvMuxer {
                             wedeo_syntax::flac::private_data(&a.extradata, &a.channel_layout)?;
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &private);
                         flac_info_offset = Some((entry.len() - private.len() + 8) as u64);
+                    } else if matches!(track.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav) {
+                        write_bytes_element(
+                            &mut entry,
+                            CODEC_PRIVATE,
+                            &wedeo_syntax::adpcm::wave_format(track.codec_id, a)?,
+                        );
                     } else if track.codec_id == CodecId::Alac {
                         write_bytes_element(
                             &mut entry,
@@ -471,7 +481,10 @@ impl Muxer for MkvMuxer {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
                     if padding > 0 {
-                        let rounding = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) {
+                        let rounding = if matches!(
+                            track.codec_id,
+                            CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                        ) {
                             u64::from(a.sample_rate / 2)
                         } else {
                             0
@@ -540,9 +553,11 @@ impl Muxer for MkvMuxer {
                 next_audio_sample: 0,
                 fixed_audio_samples: match track.codec_id {
                     CodecId::Ac3 => 1536,
-                    CodecId::Alac | CodecId::Aac | CodecId::Flac => {
-                        track.params.audio().map_or(0, |a| a.frame_size)
-                    }
+                    CodecId::Alac
+                    | CodecId::Aac
+                    | CodecId::Flac
+                    | CodecId::AdpcmMs
+                    | CodecId::AdpcmImaWav => track.params.audio().map_or(0, |a| a.frame_size),
                     _ => 0,
                 },
                 codec_delay_ticks: if padding > 0 {
@@ -798,7 +813,10 @@ impl Muxer for MkvMuxer {
         let discard_padding_ns: Option<i64> = if sample_rate > 0 {
             pkt.side_data.iter().find_map(|sd| match *sd {
                 SideData::SampleTrim { skip_end, .. } if skip_end > 0 => {
-                    let rounding = if matches!(codec_id, CodecId::Aac | CodecId::Ac3) {
+                    let rounding = if matches!(
+                        codec_id,
+                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                    ) {
                         u128::from(sample_rate / 2)
                     } else {
                         0

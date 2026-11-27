@@ -752,6 +752,7 @@ pub struct StsdEntry {
     pub channel_mask: Option<u32>,
     pub sample_size: u16,
     pub sample_rate: u32,
+    pub block_align: u32,
     pub avg_bitrate: i64,
     pub initial_padding: u32,
     pub esds_object_type: Option<u8>,
@@ -773,6 +774,7 @@ impl StsdEntry {
             channel_mask: None,
             sample_size: 16,
             sample_rate: 0,
+            block_align: 0,
             avg_bitrate: 0,
             initial_padding: 0,
             esds_object_type: None,
@@ -805,9 +807,11 @@ pub fn parse_stsd(io: &mut BufByteSource, payload_size: u64) -> Result<StsdEntry
         | b"apcn" | b"apcs" | b"apco" | b"ap4h" => {
             parse_visual_sample_entry(io, fourcc, entry_payload)?
         }
-        b"mp4a" | b"ima4" | b"alac" | b"Opus" | b"fLaC" | b"ac-3" | b"sowt" | b"twos" | b"in24"
-        | b"in32" | b"fl32" | b"fl64" | b"raw " | b"NONE" | b"ulaw" | b"alaw" | b"ipcm"
-        | b"fpcm" | b"lpcm" => parse_audio_sample_entry(io, fourcc, entry_payload)?,
+        b"ms\x00\x02" | b"ms\x00\x11" | b"mp4a" | b"ima4" | b"alac" | b"Opus" | b"fLaC"
+        | b"ac-3" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"raw "
+        | b"NONE" | b"ulaw" | b"alaw" | b"ipcm" | b"fpcm" | b"lpcm" => {
+            parse_audio_sample_entry(io, fourcc, entry_payload)?
+        }
         b"tx3g" | b"wvtt" | b"stpp" | b"c608" => {
             let mut e = StsdEntry::empty(fourcc);
             if entry_payload > 0 {
@@ -977,11 +981,14 @@ fn parse_audio_sample_entry(
         .map_err(|e| Error::io("mp4/stsd_audio", &e))?;
     let mut sample_rate = sample_rate_fp >> 16;
 
+    let mut block_align = 0;
     // QuickTime Sound Sample Description v1 adds 16 bytes; v2 adds 36 bytes
     if sound_version == 1 && io.tell() + 16 <= end_pos {
         let _samples_per_pkt = io.read_u32be();
         let bytes_per_pkt = io.read_u32be().unwrap_or(0);
-        let _bytes_per_frame = io.read_u32be();
+        block_align = io
+            .read_u32be()
+            .map_err(|e| Error::io("mp4/stsd_audio", &e))?;
         let bytes_per_sample = io.read_u32be().unwrap_or(0);
         if sample_size == 16 && bytes_per_sample > 0 && bytes_per_sample <= 8 {
             sample_size = (bytes_per_sample * 8) as u16;
@@ -995,7 +1002,9 @@ fn parse_audio_sample_entry(
         let _const_7f000000 = io.read_u32be();
         let bits_v2 = io.read_u32be().unwrap_or(0);
         let format_flags = io.read_u32be().unwrap_or(0);
-        let _bytes_per_pkt = io.read_u32be();
+        block_align = io
+            .read_u32be()
+            .map_err(|e| Error::io("mp4/stsd_audio", &e))?;
         let _frames_per_pkt = io.read_u32be();
         if sr_f64 > 0.0 && sr_f64 < u32::MAX as f64 {
             sample_rate = sr_f64.round() as u32;
@@ -1013,6 +1022,7 @@ fn parse_audio_sample_entry(
     entry.channel_count = channel_count;
     entry.sample_size = sample_size;
     entry.sample_rate = sample_rate;
+    entry.block_align = block_align;
 
     parse_audio_sub_boxes(io, end_pos, &mut entry)?;
 
@@ -1141,6 +1151,23 @@ fn parse_audio_sub_boxes(
                 {
                     entry.avg_bitrate = i64::from(avg_br);
                 }
+            }
+            b"ms\x00\x02" | b"ms\x00\x11" if sub.box_type == entry.fourcc => {
+                if sub_payload > 65553 {
+                    return Err(Error::invalid_data("mov", "oversized ACM description"));
+                }
+                let raw = read_bytes_vec(io, sub_payload as usize)?;
+                let (codec, a) = wedeo_syntax::adpcm::parse_wave_format(&raw)?
+                    .ok_or_else(|| Error::invalid_data("mov", "expected WAV ADPCM description"))?;
+                if (codec == wedeo_core::CodecId::AdpcmMs) != (entry.fourcc[3] == 2) {
+                    return Err(Error::invalid_data("mov", "inconsistent WAV ADPCM tag"));
+                }
+                entry.block_align = a.block_align;
+                entry.channel_count = a.channel_layout.nb_channels as u16;
+                entry.sample_size = a.bits_per_coded_sample as u16;
+                entry.sample_rate = a.sample_rate;
+                entry.extradata = a.extradata;
+                entry.avg_bitrate = a.bit_rate;
             }
             b"wave" | b"Wave" => {
                 parse_audio_sub_boxes(io, sub_end, entry)?;

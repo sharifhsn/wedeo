@@ -22,7 +22,9 @@ struct State {
     codec: CodecId,
     block: u32,
     align: u32,
+    rate: u32,
     start: u64,
+    fixed_table: Option<u64>,
     bytes: u64,
     packets: u64,
     frames: u64,
@@ -79,6 +81,20 @@ impl Muxer for Writer {
                     0,
                     u32::from_be_bytes(c[..4].try_into().unwrap()),
                     0,
+                )
+            }
+            C::AdpcmMs | C::AdpcmImaWav => {
+                let b = wedeo_syntax::adpcm::WavBlock::from_audio(t.codec_id, a)?.unwrap();
+                (
+                    if t.codec_id == C::AdpcmMs {
+                        b"ms\x00\x02"
+                    } else {
+                        b"ms\x00\x11"
+                    },
+                    0,
+                    b.block_bytes() as u32,
+                    b.frames_per_block() as u32,
+                    a.bits_per_coded_sample,
                 )
             }
             C::AdpcmImaQt => (b"ima4", 0, 34 * ch, 64, 4),
@@ -152,6 +168,16 @@ impl Muxer for Writer {
             }
             chunk(&mut header, b"info", &info);
         }
+        // Fixed-size ADPCM has a 24-byte packet table regardless of length.
+        // Reserve it before the samples so subsequent pipe readers can
+        // negotiate priming and tail trim without consuming the entire file.
+        let fixed_table = if align > 0 && block > 1 && self.sink.is_seekable() {
+            let offset = header.len() as u64;
+            chunk(&mut header, b"pakt", &[0; 24]);
+            Some(offset)
+        } else {
+            None
+        };
         header.extend(b"data");
         let start = header.len() as u64;
         header.extend((-1i64).to_be_bytes());
@@ -162,7 +188,9 @@ impl Muxer for Writer {
             codec: t.codec_id,
             block,
             align,
+            rate: a.sample_rate,
             start,
+            fixed_table,
             bytes: 0,
             packets: 0,
             frames: 0,
@@ -203,7 +231,18 @@ impl Muxer for Writer {
                     SideData::SampleTrim { skip_end, .. } => Some(*skip_end),
                     _ => None,
                 })
-                .unwrap_or(0);
+                .unwrap_or_else(|| {
+                    if matches!(s.codec, CodecId::AdpcmImaWav | CodecId::AdpcmMs)
+                        && p.time_base == Rational::new(1, s.rate as i32)
+                        && p.duration > 0
+                    {
+                        i64::from(frames)
+                            .saturating_sub(p.duration)
+                            .clamp(0, i64::from(frames)) as u32
+                    } else {
+                        0
+                    }
+                });
             (groups, frames)
         };
         self.sink.write_all(p.data.data()).map_err(io)?;
@@ -225,7 +264,10 @@ impl Muxer for Writer {
             self.sink
                 .seek(SeekFrom::Start(s.start + 12 + s.bytes))
                 .map_err(io)?;
-            if s.align == 0 || s.priming != 0 || s.remainder != 0 {
+            if s.fixed_table.is_some() || s.align == 0 || s.priming != 0 || s.remainder != 0 {
+                if let Some(pos) = s.fixed_table {
+                    self.sink.seek(SeekFrom::Start(pos)).map_err(io)?;
+                }
                 let valid = s
                     .frames
                     .checked_sub(u64::from(s.priming) + u64::from(s.remainder))
@@ -238,6 +280,11 @@ impl Muxer for Writer {
                 table.extend(s.remainder.to_be_bytes());
                 self.sink.write_all(&table).map_err(io)?;
                 self.sink.write_all(&s.sizes).map_err(io)?;
+                if s.fixed_table.is_some() {
+                    self.sink
+                        .seek(SeekFrom::Start(s.start + 12 + s.bytes))
+                        .map_err(io)?;
+                }
             }
         }
         self.sink.flush().map_err(io)

@@ -89,6 +89,41 @@ one ALAC FullBox, including on repeated remuxes. WAV stream copy retains the ADP
 compressed data, and writes the decoded frame count to the seekable output's
 fact chunk.
 
+### IMA WAV and Microsoft ADPCM output
+
+The native CLI encodes 4-bit `adpcm_ima_wav` and `adpcm_ms` in WAV, Matroska,
+CAF and QuickTime MOV. The WAV block size defaults to 1,024 bytes and accepts
+powers of two from 32 through 8,192. `-trellis 0` uses the reference greedy
+decision. Depths 1 through 16 use a bounded search with 128-sample traceback
+intervals. The Apple IMA4 encoder retains its Rust library path at depth zero
+and supports the trellis option too.
+
+```sh
+wedeo ffmpeg -i input.wav -c:a adpcm_ima_wav -block_size 512 output.wav
+wedeo ffmpeg -i input.wav -c:a adpcm_ms -trellis 3 output.mka
+```
+
+A seekable WAV records the input frame count in its fact chunk and stores a
+complete final ADPCM block padded with silence. Both decoders can therefore
+emit more PCM frames from WAV than the fact count. Matroska and indexed CAF
+can trim the exact padding. For short or highly padded WAVs, FFmpeg's WAV
+reader can reject a correct fact count as implausible and estimate duration
+from byte size. Wedeo exposes the supplied count and independently reports
+the actual decoder output through `inspect --decoded-proof`.
+
+Classic QuickTime can index these codecs in decoded PCM ticks. The reader
+maps the chunk table back to complete compressed blocks. Above the 16.16
+rate limit Wedeo writes a version-two description with the coded block's
+actual byte and frame counts. Some 96 kHz MOVs produced by FFmpeg n9.1
+gave incomplete PCM or an error in its own reader. Wedeo recovered the
+reference WAV's entire coded waveform from the tested MOVs.
+
+Fixed-block CAF files written to seekable sinks put the trim table before
+the media, so a pipe reader knows both trims before emitting audio. The
+native reader stages finite compressed CAF with a trailing table in an
+anonymous temporary file. Live CAF with an unknown data length exposes
+whole blocks. Browser builds do not stage input on disk.
+
 ### Apple Lossless
 
 The general CLI encodes ALAC in M4A/MP4, MOV, Matroska and CAF. The FFmpeg

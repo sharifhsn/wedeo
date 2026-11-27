@@ -116,3 +116,169 @@ impl WavBlock {
             .saturating_add(self.partial_frames((bytes % self.bytes as u64) as usize) as u64)
     }
 }
+
+impl WavBlock {
+    /// Encoder geometry for 4-bit Microsoft and IMA WAVEFORMATEX blocks.
+    pub fn configure_encoder(
+        codec: CodecId,
+        a: &mut AudioStreamParams,
+        bytes: u32,
+    ) -> Result<Self> {
+        if !(32..=8192).contains(&bytes) || !bytes.is_power_of_two() {
+            return Err(Error::invalid_argument(
+                "adpcm",
+                "block_size must be a power of two between 32 and 8192 bytes",
+            ));
+        }
+        if !matches!(codec, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
+            || !(1..=2).contains(&a.channel_layout.nb_channels)
+            || !(1..=i32::MAX as u32).contains(&a.sample_rate)
+        {
+            return Err(Error::invalid_argument(
+                "adpcm",
+                "expected a WAV ADPCM codec, a valid sample rate and mono or stereo",
+            ));
+        }
+        a.bits_per_coded_sample = 4;
+        a.block_align = bytes;
+        let block = Self::from_audio(codec, a)?
+            .ok_or_else(|| Error::unsupported("adpcm", "expected a WAV ADPCM codec"))?;
+        a.frame_size = block.frames as u32;
+        a.bit_rate = i64::from(bytes) * 8 * i64::from(a.sample_rate) / i64::from(a.frame_size);
+        Ok(block)
+    }
+
+    pub fn format_extension(self) -> Result<Vec<u8>> {
+        let frames = u16::try_from(self.frames)
+            .map_err(|_| Error::invalid_argument("adpcm", "frame count exceeds WAVEFORMATEX"))?;
+        let mut extra = frames.to_le_bytes().to_vec();
+        if self.codec == CodecId::AdpcmMs {
+            extra.extend(7u16.to_le_bytes());
+            for (a, b) in [
+                (256i16, 0i16),
+                (512, -256),
+                (0, 0),
+                (192, 64),
+                (240, 0),
+                (460, -208),
+                (392, -232),
+            ] {
+                extra.extend(a.to_le_bytes());
+                extra.extend(b.to_le_bytes());
+            }
+        }
+        Ok(extra)
+    }
+}
+
+/// Serialize the ACM description shared by Matroska CodecPrivate and
+/// the QuickTime wave atom. The codec-specific extension follows cbSize.
+pub fn wave_format(codec: CodecId, a: &AudioStreamParams) -> Result<Vec<u8>> {
+    let block = WavBlock::from_audio(codec, a)?
+        .ok_or_else(|| Error::unsupported("adpcm", "expected WAV ADPCM"))?;
+    let tag = if codec == CodecId::AdpcmMs {
+        2u16
+    } else {
+        17u16
+    };
+    let extra = if a.extradata.is_empty() {
+        block.format_extension()?
+    } else {
+        a.extradata.clone()
+    };
+    let extensible = a.sample_rate > 48000
+        || a.channel_layout
+            .wav_channel_mask()
+            .is_some_and(|m| m != 3 && m != 4);
+    let len = u16::try_from(extra.len() + if extensible { 22 } else { 0 })
+        .map_err(|_| Error::invalid_data("adpcm", "oversized ACM extension"))?;
+    let mut fmt = (if extensible { 0xfffe } else { tag })
+        .to_le_bytes()
+        .to_vec();
+    fmt.extend((block.channels as u16).to_le_bytes());
+    fmt.extend(a.sample_rate.to_le_bytes());
+    let rate = if a.bit_rate > 0 {
+        a.bit_rate as u64 / 8
+    } else {
+        u64::from(a.sample_rate) * block.bytes as u64 / block.frames as u64
+    };
+    fmt.extend(
+        u32::try_from(rate)
+            .map_err(|_| Error::invalid_data("adpcm", "byte rate exceeds WAVEFORMATEX"))?
+            .to_le_bytes(),
+    );
+    fmt.extend((block.bytes as u16).to_le_bytes());
+    fmt.extend((a.bits_per_coded_sample as u16).to_le_bytes());
+    fmt.extend(len.to_le_bytes());
+    if extensible {
+        fmt.extend((a.bits_per_coded_sample as u16).to_le_bytes());
+        fmt.extend(
+            a.channel_layout
+                .wav_channel_mask()
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        fmt.extend(u32::from(tag).to_le_bytes());
+        fmt.extend(BASE_GUID);
+    }
+    fmt.extend(extra);
+    Ok(fmt)
+}
+
+const BASE_GUID: [u8; 12] = [0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113];
+
+pub fn parse_wave_format(data: &[u8]) -> Result<Option<(CodecId, AudioStreamParams)>> {
+    let extensible = data.starts_with(&[0xfe, 0xff]);
+    let tag = if extensible
+        && data.get(28..40) == Some(&BASE_GUID)
+        && data.get(26..28) == Some(&[0, 0])
+    {
+        data.get(24..26)
+    } else {
+        data.get(..2)
+    };
+    let codec = match tag {
+        Some([2, 0]) => CodecId::AdpcmMs,
+        Some([17, 0]) => CodecId::AdpcmImaWav,
+        _ => return Ok(None),
+    };
+    if data.len() < 16 {
+        return Err(Error::invalid_data("adpcm", "incomplete WAVEFORMAT"));
+    }
+    let word = |i| u16::from_le_bytes([data[i], data[i + 1]]);
+    let rate = u32::from_le_bytes(data[4..8].try_into().unwrap());
+    if !(1..=i32::MAX as u32).contains(&rate) {
+        return Err(Error::invalid_data("adpcm", "invalid ACM sampling rate"));
+    }
+    let mut a = AudioStreamParams::new(
+        rate,
+        wedeo_core::SampleFormat::S32,
+        wedeo_core::ChannelLayout::default_for_count(u32::from(word(2))),
+    );
+    a.bit_rate = i64::from(u32::from_le_bytes(data[8..12].try_into().unwrap())) * 8;
+    a.block_align = u32::from(word(12));
+    a.bits_per_coded_sample = u32::from(word(14));
+    if data.len() > 16 {
+        let len = data
+            .get(16..18)
+            .ok_or_else(|| Error::invalid_data("adpcm", "missing ACM extension length"))?;
+        let extra = data
+            .get(18..18 + usize::from(u16::from_le_bytes(len.try_into().unwrap())))
+            .ok_or_else(|| Error::invalid_data("adpcm", "incomplete ACM extension"))?;
+        a.extradata = if extensible {
+            let private = extra
+                .get(22..)
+                .ok_or_else(|| Error::invalid_data("adpcm", "short extensible ACM header"))?;
+            let mask = u32::from_le_bytes(extra[2..6].try_into().unwrap());
+            if mask != 0 && mask.count_ones() == a.channel_layout.nb_channels {
+                a.channel_layout = wedeo_core::ChannelLayout::from_wav_channel_mask(mask);
+            }
+            private
+        } else {
+            extra
+        }
+        .to_vec();
+    }
+    a.frame_size = WavBlock::from_audio(codec, &a)?.unwrap().frames as u32;
+    Ok(Some((codec, a)))
+}

@@ -2029,8 +2029,7 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
-                    let mut out_track = in_track.clone();
-                    out_track.id = out_id;
+                    let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2196,8 +2195,7 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_audio {
-                    let mut out_track = in_track.clone();
-                    out_track.id = out_id;
+                    let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2295,10 +2293,35 @@ fn build_transcode_graph(
                 } else {
                     compatible_audio_encoder_format(out_codec_id, ap.format)
                 };
+                let wav_adpcm = matches!(out_codec_id, CodecId::AdpcmImaWav | CodecId::AdpcmMs);
+                let dst_layout =
+                    if wav_adpcm && req.channels.is_none() && dst_layout.nb_channels > 1 {
+                        ChannelLayout::stereo()
+                    } else {
+                        dst_layout
+                    };
                 let enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                if wav_adpcm {
+                    let opt = |key: &str| {
+                        req.codec_options
+                            .iter()
+                            .rev()
+                            .find(|(name, _)| name.trim_end_matches(":a") == key)
+                            .map(|(_, v)| v.as_str())
+                    };
+                    let size = opt("block_size")
+                        .unwrap_or("1024")
+                        .parse()
+                        .map_err(|_| Error::invalid_argument("adpcm", "invalid block_size"))?;
+                    wedeo::syntax::adpcm::WavBlock::configure_encoder(
+                        out_codec_id,
+                        &mut out_ap,
+                        size,
+                    )?;
+                }
                 if out_codec_id == CodecId::Aac {
                     out_ap.bit_rate = i64::from(wedeo::syntax::aac::encoder_bitrate(
                         dst_sr,
@@ -2379,7 +2402,7 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = if out_codec_id == CodecId::Alac
+                let mut encoder = if out_codec_id == CodecId::Alac
                     && let Some((_, level)) = req.codec_options.iter().rev().find(|(k, _)| {
                         matches!(k.as_str(), "compression_level" | "compression_level:a")
                     }) {
@@ -2395,6 +2418,18 @@ fn build_transcode_graph(
                 } else {
                     enc_factory.open(&out_track, enc_ctx, PassMode::Single)?
                 };
+                if (wav_adpcm || out_codec_id == CodecId::AdpcmImaQt)
+                    && let Some((_, value)) = req
+                        .codec_options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| matches!(k.as_str(), "trellis" | "trellis:a"))
+                {
+                    let depth = value
+                        .parse()
+                        .map_err(|_| Error::invalid_argument("adpcm", "invalid trellis depth"))?;
+                    encoder.set_trellis(depth)?;
+                }
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Audio(ref mut ap_mut) = out_track.params {
                     ap_mut.extradata = extradata.clone();
@@ -2939,8 +2974,7 @@ fn run_mixed_smart_cut(
             pending_mux_edges.push((n_smart, 0));
             out_header.tracks.push(out_track);
         } else if muxer_supports_media(&out_fmt, in_track.params.media_type()) {
-            let mut out_track = in_track.clone();
-            out_track.id = out_id;
+            let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
             let pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
             let mut remap = PacketTransformNode::new(
                 format!("cut_audio_copy({})", out_id.0),
@@ -3164,8 +3198,7 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
 
             matched_for_source += 1;
             let out_id = TrackId(out_header.tracks.len() as u32);
-            let mut out_track = in_track.clone();
-            out_track.id = out_id;
+            let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
 
             let in_pkt_contract = packet_contract_from_track(in_track);
             let out_pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
@@ -3403,7 +3436,10 @@ fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleF
     if matches!(codec, CodecId::Ac3 | CodecId::Aac) {
         return SampleFormat::F32;
     }
-    if codec == CodecId::AdpcmImaQt {
+    if matches!(
+        codec,
+        CodecId::AdpcmImaQt | CodecId::AdpcmImaWav | CodecId::AdpcmMs
+    ) {
         return SampleFormat::S16;
     }
     if codec == CodecId::WavPack {
@@ -3442,6 +3478,26 @@ fn encoded_packet_contract(fmt: &str, codec_id: CodecId, extradata: Vec<u8>) -> 
             .with_extradata_mode(wedeo::graph::ExtradataMode::OutOfBand);
     }
     pc
+}
+
+fn copied_track(
+    input: &TrackDescriptor,
+    id: TrackId,
+    input_format: &str,
+    output_format: &str,
+) -> TrackDescriptor {
+    let mut output = input.clone();
+    output.id = id;
+    // One ACM packet may aggregate several codec blocks. CAF describes a
+    // fixed packet span; copying from WAV/MOV/MKV does not establish one.
+    if matches!(output_format, "matroska" | "mkv")
+        && input_format != "caf"
+        && matches!(output.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
+        && let StreamParams::Audio(a) = &mut output.params
+    {
+        a.frame_size = 0;
+    }
+    output
 }
 
 fn packet_contract_for_mux(
