@@ -145,7 +145,6 @@ pub struct SymphoniaDecoderWrapper {
     restart_aac: bool,
     alac_reorder: bool,
     vorbis: bool,
-    mp3: bool,
     sample_rate: u32,
     channel_layout: ChannelLayout,
     track_id: TrackId,
@@ -162,6 +161,7 @@ enum DecodedPcm<'a> {
 
 enum Backend {
     Mp2(Box<crate::mp2::Decode>),
+    Mp3(Box<crate::mp3::Decode>),
     Vorbis(Box<crate::vorbis_decoder::Multi>),
     Aac(Box<crate::aac_decoder::AacDecoder>),
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
@@ -235,7 +235,9 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = if track.codec_id == CodecId::Mp2 {
+        let inner = if track.codec_id == CodecId::Mp3 {
+            Backend::Mp3(Box::default())
+        } else if track.codec_id == CodecId::Mp2 {
             let speakers = sp
                 .channels
                 .ok_or_else(|| Error::invalid_data("mp2", "missing speakers"))?;
@@ -308,7 +310,6 @@ impl SymphoniaDecoderWrapper {
             pending_skip: 0,
             restart_aac: false,
             vorbis: track.codec_id == CodecId::Vorbis,
-            mp3: track.codec_id == CodecId::Mp3,
             alac_reorder: track.codec_id == CodecId::Alac && audio.channel_layout.nb_channels >= 7,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
@@ -439,6 +440,26 @@ impl Decoder for SymphoniaDecoderWrapper {
 
             let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
+                Backend::Mp3(decoder) => decoder
+                    .frame(
+                        sym_pkt.buf(),
+                        self.sample_rate,
+                        &self.channel_layout,
+                        &self.ctx.pool,
+                        self.ctx.error_policy == ErrorPolicy::Strict,
+                    )
+                    .map(|(block, missing)| {
+                        if missing {
+                            self.health.record(HealthEvent {
+                                track: pkt.track_id,
+                                pts: pkt.pts,
+                                byte_offset: pkt.pos,
+                                kind: HealthIssue::MissingRef,
+                                detail: "MP3 reservoir preroll missing",
+                            });
+                        }
+                        DecodedPcm::Packed(block)
+                    }),
                 Backend::Mp2(decoder) => decoder.decode(&sym_pkt).map(DecodedPcm::Planes),
                 Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
                 Backend::Aac(decoder) => decoder
@@ -553,8 +574,10 @@ impl Decoder for SymphoniaDecoderWrapper {
                 .iter()
                 .any(|s| matches!(s, SideData::MpegTsStreamId(_)))
                 || self.vorbis
-                || self.mp3
-                || matches!(self.inner, Backend::ImaQt(_) | Backend::Mp2(_)))
+                || matches!(
+                    self.inner,
+                    Backend::ImaQt(_) | Backend::Mp2(_) | Backend::Mp3(_)
+                ))
                 && trim_start != 0
             {
                 let ticks = rescale_q(
@@ -614,6 +637,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        if let Backend::Mp3(decoder) = &mut self.inner {
+            **decoder = Default::default();
+        }
         if let Backend::Mp2(decoder) = &mut self.inner {
             decoder.reset();
         }
@@ -690,7 +716,7 @@ static SYMPHONIA_DECODER_DESCRIPTORS: &[DecoderDescriptor] = &[
     audio_desc(
         CodecId::Mp3,
         "mp3_symphonia",
-        "MP3 (MPEG audio layer 3) [symphonia]",
+        "MP3 (MPEG audio layer 3) [rusty_mp3]",
     ),
     audio_desc(CodecId::Vorbis, "vorbis_symphonia", "Vorbis [symphonia]"),
     // ADPCM codecs

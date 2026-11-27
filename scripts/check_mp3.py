@@ -1,12 +1,14 @@
 """Qualify native Layer III through gapless files, pipes and complete container transfers."""
 import argparse
+import array
 import json
+import random
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
-from check_ac3 import run, sample_array
+from check_ac3 import failed_verification, run, sample_array
 from check_aac_encode import signal, snr, swapped
 from check_alac import source
 
@@ -100,6 +102,34 @@ def main():
             run(*wd, "-i", "pipe:0", "-c", "copy", "-f", fmt, copied, data=encoded.read_bytes())
             assert hashes(copied, fmt) == original, fmt
             assert read(copied) == audible, fmt
+        # A full-scale source can synthesize above unity. Attenuation before
+        # integer conversion makes this difference audible inside the S16 range.
+        rng = random.Random(418)
+        noise = array.array("h", (rng.randrange(-32000, 32001) for _ in range(96037)))
+        raw = noise.tobytes() if sys.byteorder == "little" else swapped(noise)
+        run(*ff, "-f", "s16le", "-ar", "32000", "-ac", "1", "-i", "pipe:0", "-c:a", "libmp3lame",
+            "-b:a", "32k", "-abr", "1", "-f", "matroska", encoded, data=raw)
+        reference_pcm = sample_array("f", read(encoded))
+        native_pcm = sample_array("f", run(*wd, "-i", encoded, "-f", "f32le", "-"))
+        assert len(reference_pcm) == len(native_pcm) == len(noise)
+        assert max(map(abs, reference_pcm)) > 1.1
+        assert max(abs(a-b) for a,b in zip(reference_pcm, native_pcm)) < 1e-5
+        attenuated = [sample_array("h", run(*tool, "-i", encoded, "-af", "volume=0.25", "-f", "s16le", "-"))
+                      for tool in (ff, wd)]
+        assert all(len(pcm) == len(noise) for pcm in attenuated)
+        assert max(abs(a-b) for a,b in zip(*attenuated)) <= 1
+        # MPEG-1 mono, 128 kb/s, 44.1 kHz, protected header and 17 zero side-info bytes.
+        protected = bytes.fromhex("ff fa 90 c4 00 ec") + bytes(411)
+        encoded.write_bytes(protected * 5)
+        assert len(run(*ff, "-err_detect", "crccheck+explode", "-i", encoded, "-f", "f32le", "-")) == 5*1152*4
+        valid = json.loads(run(args.wedeo, "inspect", "--verify", "--json", encoded))
+        assert valid["verified"] and valid["decoded_units"] == 5
+        damaged = bytearray(encoded.read_bytes())
+        damaged[2*len(protected)+5] ^= 1
+        encoded.write_bytes(damaged)
+        assert failed_verification(args.wedeo, encoded, "unclean")["health"]["corrupt_packets"] == 1
+        strict = ["-err_detect", "crccheck+explode", "-i", encoded, "-f", "f32le", "-"]
+        assert subprocess.run([*ff, *strict], capture_output=True, timeout=30).returncode != 0
         # Indexed MP3 data can contain a high-scoring HEVC start-code pattern.
         # A complete MPEG header and its following frame establish the format.
         audio = signal(44137, 44100, 2)

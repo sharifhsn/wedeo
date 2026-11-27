@@ -1,7 +1,9 @@
 //! Layer III encoding and gapless file output. The container owns the Xing
 //! index, as in FFmpeg libmp3lame.c and mp3enc.c. Matroska receives audio
 //! access units with presentation timing and never a synthetic index packet.
+mod decode;
 mod rate;
+pub(crate) use decode::Decode;
 use rate::AverageRate;
 use rusty_mp3::{
     encode::{

@@ -744,6 +744,12 @@ encoder keeps its default rate. The CLI supports per-output-stream rate
 options and the MPEG copyright and original bits. Perceptual equivalence to
 LAME remains unqualified.
 
+MP3 decoding uses the frame and reservoir decoder in `rusty_mp3` after
+demuxing. Floating-point output retains synthesis peaks beyond +/-1. A gain
+filter can attenuate those peaks before conversion to integer PCM. Protected
+frames verify their header and side-information CRC-16. Missing reservoir
+preroll is recorded in stream health and fails strict verification.
+
 A seekable MP3 output receives an Info/Xing frame with the actual coded
 length, seek table, delay, padding and checksums. Forward-only output, or
 `-write_xing 0`, carries the complete coded windows. ID3 text metadata
