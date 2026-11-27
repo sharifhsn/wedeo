@@ -664,14 +664,23 @@ impl GraphNode for Join {
         Err(bad("cannot push to an audio branch source"))
     }
     fn pull(&mut self, _: &BufferPool) -> Result<RecvStatus<(usize, GraphItem)>> {
-        Ok(self.next()?.map_or(RecvStatus::Eof, |b| {
-            RecvStatus::Ready((0, GraphItem::Unit(MediaUnit::Audio(b))))
-        }))
-    }
-    fn flush(&mut self, _: &BufferPool) -> Result<Vec<(usize, GraphItem)>> {
-        for lane in &self.lanes {
+        if self.lanes.is_empty() {
+            return Ok(RecvStatus::Eof);
+        }
+        if let Some(block) = self.next()? {
+            return Ok(RecvStatus::Ready((
+                0,
+                GraphItem::Unit(MediaUnit::Audio(block)),
+            )));
+        }
+        // A shortest mix can finish while a sibling still needs the shared input.
+        // Release this consumer's lanes immediately so the splitter stops queueing for it.
+        for lane in self.lanes.drain(..) {
             self.health.merge(&lane.stream.health());
         }
+        Ok(RecvStatus::Eof)
+    }
+    fn flush(&mut self, _: &BufferPool) -> Result<Vec<(usize, GraphItem)>> {
         Ok(vec![])
     }
     fn health(&self) -> Option<&StreamHealth> {

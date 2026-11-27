@@ -2684,7 +2684,7 @@ fn build_transcode_graph(
                         &mut builder,
                         cur_node,
                         ap,
-                        &enc_contract,
+                        std::slice::from_ref(&enc_contract),
                         expr,
                         req.output_audio_clip
                             .and_then(|clip| clip.end.get())

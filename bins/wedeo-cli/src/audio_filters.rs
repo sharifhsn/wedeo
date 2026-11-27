@@ -368,7 +368,7 @@ pub(crate) fn attach(
     builder: &mut GraphBuilder,
     mut node: NodeId,
     source: &AudioStreamParams,
-    output: &AudioContract,
+    outputs: &[AudioContract],
     text: &str,
     limit: Option<f64>,
     pool: &Arc<BufferPool>,
@@ -379,10 +379,10 @@ pub(crate) fn attach(
         source.channel_layout.clone(),
     );
     let source_bits = source.bits_per_coded_sample;
-    let rate = c.sample_rate;
-    let tb = Rational::new(1, rate as i32);
     let mut stages = text.split(',').peekable();
     while let Some(stage) = stages.next() {
+        let rate = c.sample_rate;
+        let tb = Rational::new(1, rate as i32);
         let end = if stages.peek().is_none() {
             limit.map(|s| (s * f64::from(rate)).round() as i64)
         } else {
@@ -420,25 +420,36 @@ pub(crate) fn attach(
                 if !gain.is_finite() {
                     return Err(invalid("volume must be finite"));
                 }
+                let previous = c.format.packed();
                 c.format = match p.get("precision").copied().unwrap_or("float") {
                     "fixed" | "0" => match c.format.packed() {
                         SampleFormat::U8 => SampleFormat::U8,
                         SampleFormat::S16 => SampleFormat::S16,
                         SampleFormat::S32 if (1..=16).contains(&source_bits) => SampleFormat::S16,
-                        SampleFormat::F32 | SampleFormat::F64
-                            if matches!(
-                                output.format.packed(),
-                                SampleFormat::U8 | SampleFormat::S16 | SampleFormat::S32
-                            ) =>
-                        {
-                            output.format.packed()
-                        }
+                        SampleFormat::F32 | SampleFormat::F64 => outputs
+                            .iter()
+                            .map(|o| o.format.packed())
+                            .find(|f| {
+                                matches!(
+                                    f,
+                                    SampleFormat::U8 | SampleFormat::S16 | SampleFormat::S32
+                                )
+                            })
+                            .unwrap_or(SampleFormat::S32),
                         _ => SampleFormat::S32,
                     },
                     "float" | "1" => SampleFormat::F32,
                     "double" | "2" => SampleFormat::F64,
                     _ => return Err(invalid("unsupported volume precision")),
                 };
+                if previous != c.format
+                    && stages.peek().is_none()
+                    && let Some(out) = outputs.iter().find(|out| {
+                        out.format.packed() == c.format && out.channel_layout == c.channel_layout
+                    })
+                {
+                    c.sample_rate = out.sample_rate;
+                }
                 builder.add_audio_filter("volume", c.clone(), Gain(gain, Arc::clone(pool)))?
             }
             "atrim" => {

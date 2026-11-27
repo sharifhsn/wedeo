@@ -1,12 +1,15 @@
 //! Labelled, file-fed audio graphs. Each input is pulled only as far as the
 //! current concat segment or mix output needs, including its decoder/filter tail.
 mod join;
+mod plan;
+mod split;
 use crate::{
     audio_filters,
     ffmpeg_compat::FfmpegInputSpec,
     ops::{self, TranscodeReq},
 };
 use join::{Join, Mode};
+use plan::{Hint, Input, Pad, Plan};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -34,7 +37,7 @@ pub struct Request {
 }
 
 struct Chain {
-    inputs: Vec<String>,
+    inputs: Vec<Input>,
     filters: String,
     join: Option<Mode>,
     count: usize,
@@ -49,7 +52,7 @@ impl Branch {
         mut self,
         text: &str,
         pool: &Arc<BufferPool>,
-        out: &AudioContract,
+        out: &[AudioContract],
         limit: Option<f64>,
     ) -> Result<Self> {
         if !text.is_empty() {
@@ -64,6 +67,8 @@ impl Branch {
             )?;
             self.node = id;
             self.params.format = contract.format;
+            self.params.sample_rate = contract.sample_rate;
+            self.params.channel_layout = contract.channel_layout;
         }
         Ok(self)
     }
@@ -165,19 +170,14 @@ fn port(label: &str, opened: &[OpenInput]) -> Result<(usize, usize)> {
 struct Compiler<'a> {
     reg: &'a Registry,
     inputs: &'a [FfmpegInputSpec],
-    chains: BTreeMap<String, Chain>,
+    plan: Plan,
     pool: Arc<BufferPool>,
     policy: ErrorPolicy,
     opened: Vec<OpenInput>,
-    format: Option<SampleFormat>,
-    rate: Option<u32>,
-    channels: Option<u32>,
-
     limit: Option<f64>,
 }
 impl Compiler<'_> {
-    fn input(&mut self, label: &str) -> Result<Branch> {
-        let (index, port) = port(label, &self.opened)?;
+    fn input(&mut self, index: usize, port: usize) -> Result<Branch> {
         let spec = &self.inputs[index];
         let open = &mut self.opened[index];
         let demux = open.take_demux(spec, self.reg, self.policy)?;
@@ -219,20 +219,34 @@ impl Compiler<'_> {
             params,
         })
     }
-    fn branch(&mut self, label: &str, depth: usize) -> Result<Branch> {
-        if depth > 128 {
-            return Err(bad("audio graph is too deeply nested"));
+    fn compile_stages(&mut self, sinks: Vec<(Pad, Vec<Hint>)>) -> Result<()> {
+        for (index, hints) in self.plan.schedule(sinks)? {
+            let stage = &mut self.plan.stages[index];
+            let count = stage.branches.len();
+            let chain = stage.chain.take().unwrap();
+            let branch = self.compile_chain(chain, &hints)?;
+            self.plan.stages[index].branches = if count == 1 {
+                vec![Some(branch)]
+            } else {
+                split::branches(
+                    branch,
+                    count,
+                    &self.pool,
+                    self.policy == ErrorPolicy::Strict,
+                )?
+            };
         }
-        let Some(chain) = self.chains.remove(label) else {
-            return self.input(label);
-        };
-        self.compile_chain(chain, depth)
+        Ok(())
     }
-    fn compile_chain(&mut self, chain: Chain, depth: usize) -> Result<Branch> {
+    fn compile_chain(&mut self, chain: Chain, hints: &[Hint]) -> Result<Branch> {
         let mut inputs = chain
             .inputs
-            .iter()
-            .map(|s| self.branch(s, depth + 1))
+            .into_iter()
+            .map(|input| match input {
+                Input::Pad(pad) => self.plan.take(pad),
+                Input::Track(i, p) => self.input(i, p),
+                Input::Label(_) => Err(bad("unresolved input label")),
+            })
             .collect::<Result<Vec<_>>>()?;
         if inputs.is_empty() {
             return Err(bad("audio filterchain has no input"));
@@ -256,15 +270,15 @@ impl Compiler<'_> {
                         SampleFormat::F32 | SampleFormat::F64
                     )
                 });
-                let output_float = self
-                    .format
-                    .filter(|f| matches!(f, SampleFormat::F32 | SampleFormat::F64));
-                let compatible_layout = self
-                    .channels
-                    .is_none_or(|ch| ChannelLayout::default_for_count(ch) == c.channel_layout);
-                if needs_conversion && compatible_layout && output_float.is_some() {
-                    c.sample_rate = self.rate.unwrap_or(c.sample_rate);
-                    c.format = output_float.unwrap_or(SampleFormat::F32);
+                let target = hints.iter().find(|h| {
+                    matches!(h.format, Some(SampleFormat::F32 | SampleFormat::F64))
+                        && h.channels.is_none_or(|ch| {
+                            ChannelLayout::default_for_count(ch) == c.channel_layout
+                        })
+                });
+                if needs_conversion && let Some(hint) = target {
+                    c.sample_rate = hint.rate.unwrap_or(c.sample_rate);
+                    c.format = hint.format.unwrap();
                 } else if c.format != SampleFormat::F64 {
                     c.format = SampleFormat::F32;
                 }
@@ -297,41 +311,36 @@ impl Compiler<'_> {
                 node,
                 params,
             }
-            .filter(&chain.filters, &self.pool, &c, self.limit)?
         } else {
             if inputs.len() != 1 {
                 return Err(bad("single-input filter has extra input labels"));
             }
-            if let Some(fmt) = self.format {
-                c.format = fmt;
-            }
+            let outputs: Vec<_> = hints
+                .iter()
+                .map(|h| {
+                    AudioContract::new(
+                        h.format.unwrap_or(c.format),
+                        h.rate.unwrap_or(c.sample_rate),
+                        h.channels
+                            .map(ChannelLayout::default_for_count)
+                            .unwrap_or_else(|| c.channel_layout.clone()),
+                    )
+                })
+                .collect();
             inputs
                 .pop()
                 .unwrap()
-                .filter(&chain.filters, &self.pool, &c, self.limit)?
+                .filter(&chain.filters, &self.pool, &outputs, self.limit)?
         };
         Ok(branch)
     }
     fn output(
         &mut self,
         req: &TranscodeReq,
-        chain: Chain,
-        ordinal: usize,
+        pad: Pad,
         builder: &mut GraphBuilder,
     ) -> Result<(TrackDescriptor, Port)> {
-        let codec = req.audio_encoder(ordinal);
-        if codec == Some("copy") || audio_filters::expression(&req.codec_options, ordinal).is_some()
-        {
-            return Err(bad(
-                "a filtered output requires an encoder and cannot use a separate simple filter",
-            ));
-        }
-        self.format = codec
-            .and_then(CodecId::from_name)
-            .and_then(wedeo::codecs::pcm::codec_id_to_sample_format);
-        self.rate = req.audio_rate(ordinal)?;
-        self.channels = req.audio_channels(ordinal)?;
-        let branch = self.compile_chain(chain, 0)?;
+        let branch = self.plan.take(pad)?;
         let c = contract(&branch.params);
         let id = match c.format {
             SampleFormat::U8 => CodecId::PcmU8,
@@ -380,47 +389,7 @@ pub fn build(
     policy: ErrorPolicy,
     builder: &mut GraphBuilder,
 ) -> Result<(ContainerHeader, Vec<Port>)> {
-    let mut declared = Vec::new();
-    let mut names = BTreeSet::new();
-    for chain in spec.graph.iter().flat_map(|g| g.split(';')) {
-        let mut text = chain.trim();
-        let mut inputs = Vec::new();
-        while let Some(after) = text.strip_prefix('[') {
-            let (label, rest) = after
-                .split_once(']')
-                .ok_or_else(|| bad("unclosed graph input"))?;
-            inputs.push(label.to_string());
-            text = rest.trim_start();
-        }
-        let (filters, label) = if let Some(s) = text.strip_suffix(']') {
-            s.rsplit_once('[')
-                .ok_or_else(|| bad("invalid output label"))?
-        } else {
-            (text, "")
-        };
-        if filters.contains(['[', ']']) || filters.trim().is_empty() {
-            return Err(bad("invalid labelled audio chain"));
-        }
-        let (first, rest) = filters
-            .trim()
-            .split_once(',')
-            .unwrap_or((filters.trim(), ""));
-        let (name, args) = first.split_once('=').unwrap_or((first, ""));
-        let (count, join) = Mode::parse(name, args)?;
-        let tail = if join.is_some() { rest } else { filters.trim() };
-        if !label.is_empty() && !names.insert(label.to_owned()) {
-            return Err(bad("duplicate graph output"));
-        }
-        declared.push((
-            label,
-            Chain {
-                inputs,
-                filters: tail.to_string(),
-                count,
-                join,
-            },
-        ));
-    }
+    let mut plan = Plan::parse(spec.graph.as_deref())?;
     let mut opened = Vec::new();
     let mut stdin = false;
     for spec in &spec.inputs {
@@ -435,46 +404,14 @@ pub fn build(
             demux: Some(demux),
         });
     }
-    let mut slots = Vec::new();
-    for (i, inp) in opened.iter().enumerate() {
-        for (j, t) in inp.header.tracks.iter().enumerate() {
-            if t.params.audio().is_some() {
-                slots.push((i, j));
-            }
-        }
-    }
-    for (_, chain) in &declared {
-        for l in &chain.inputs {
-            if !names.contains(l) {
-                let key = port(l, &opened)?;
-                slots.retain(|&x| x != key);
-            }
-        }
-    }
-    let mut unused = slots.into_iter();
-    let mut outputs = Vec::new();
-    let mut chains = BTreeMap::new();
-    for (label, mut chain) in declared {
-        let required = chain.count;
-        while chain.inputs.len() < required {
-            let (i, p) = unused
-                .next()
-                .ok_or_else(|| bad("no unused audio stream for unlabelled input"))?;
-            chain.inputs.push(format!("{i}:{p}"));
-        }
-        if label.is_empty() {
-            outputs.push((0, chain));
-        } else {
-            chains.insert(label.to_owned(), chain);
-        }
-    }
+    plan.bind_inputs(&opened)?;
+    let mut outputs: Vec<_> = plan.implicit.drain(..).map(|pad| (0, pad)).collect();
     for (position, label) in &spec.mapped {
-        let chain = chains.remove(label).ok_or_else(|| {
-            bad(format!(
-                "missing or already consumed graph output [{label}]"
-            ))
-        })?;
-        outputs.push((*position, chain));
+        let pad = plan
+            .labels
+            .get(label)
+            .ok_or_else(|| bad(format!("missing graph output [{label}]")))?;
+        outputs.push((*position, *pad));
     }
     let physical = crate::stream_map::ordered(&spec.physical, opened.iter().map(|i| &i.header))?
         .unwrap_or_else(|| {
@@ -493,26 +430,33 @@ pub fn build(
     let mut compiler = Compiler {
         reg,
         inputs: &spec.inputs,
-        chains,
+        plan,
         pool: BufferPool::new(),
         policy,
         opened,
-        format: None,
         limit: req.duration_sec,
-        rate: None,
-        channels: None,
     };
+    let mut mapped = physical.iter().peekable();
+    let mut ordinal = 0;
+    let mut sinks = Vec::new();
+    for &(position, pad) in &outputs {
+        while let Some(&(_, i, p)) = mapped.next_if(|(pos, _, _)| *pos < position) {
+            ordinal += usize::from(compiler.opened[i].header.tracks[p].params.audio().is_some());
+        }
+        sinks.push((pad, vec![Hint::output(req, ordinal)?]));
+        ordinal += 1;
+    }
+    compiler.compile_stages(sinks)?;
     let mut physical = physical.into_iter().peekable();
     let mut outputs = outputs.into_iter().peekable();
     let mut source_nodes = BTreeMap::new();
     let mut ports = Vec::new();
-    let mut ordinal = 0;
     loop {
         let next_map = physical.peek().map_or(usize::MAX, |(pos, _, _)| *pos);
         let (mut track, port) = if let Some((_, chain)) =
             outputs.next_if(|(pos, _)| *pos <= next_map)
         {
-            compiler.output(req, chain, ordinal, builder)?
+            compiler.output(req, chain, builder)?
         } else if let Some((_, i, p)) = physical.next() {
             let input = &mut compiler.opened[i];
             let node = if let Some(&node) = source_nodes.get(&i) {
@@ -535,13 +479,9 @@ pub fn build(
         } else {
             break;
         };
-        ordinal += usize::from(track.params.audio().is_some());
         track.id = TrackId(ports.len() as u32);
         hdr.tracks.push(track);
         ports.push(port);
-    }
-    if !compiler.chains.is_empty() {
-        return Err(bad("unconnected output label"));
     }
     Ok((hdr, ports))
 }
