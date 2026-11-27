@@ -725,6 +725,7 @@ MP4 and QuickTime MOV. Examples:
 ```sh
 wedeo ffmpeg -i input.wav -c:a libmp3lame -b:a 128k output.mp3
 wedeo ffmpeg -i input.wav -c:a mp3 -q:a 3 output.mka
+wedeo ffmpeg -i input.wav -c:a libmp3lame -abr 1 -b:a 101k output.mp3
 wedeo ffmpeg -i input.mp3 -c copy output.mp4
 ```
 
@@ -734,8 +735,14 @@ quantization, Huffman coding and bit-reservoir assembly come from
 the coded analysis window at EOF. MPEG-TS and unindexed pipes expose every
 flush frame. Indexed outputs retain the playback trim, including a fully
 discarded final frame. The reservoir operates on MPEG-1 CBR
-through 256 kb/s. VBR, MPEG-2/2.5 and 320 kb/s use independent access units.
-ABR and exhaustive option and perceptual equivalence remain open.
+through 256 kb/s. VBR, ABR, MPEG-2/2.5 and 320 kb/s use independent access
+units. ABR accepts a mean between legal MPEG bitrate indices. Each frame
+uses the table for its MPEG version and its actual coded size feeds back
+into the next bit budget. Silence can use the lowest legal index. An explicit
+quality setting takes priority over ABR. With no explicit bitrate, the
+encoder keeps its default rate. The CLI supports per-output-stream rate
+options and the MPEG copyright and original bits. Perceptual equivalence to
+LAME remains unqualified.
 
 A seekable MP3 output receives an Info/Xing frame with the actual coded
 length, seek table, delay, padding and checksums. Forward-only output, or

@@ -43,19 +43,7 @@ impl Factory {
         stream: usize,
         ordinal: usize,
     ) -> Result<Self> {
-        // FFmpeg applies the last matching output-stream option.
-        let option = |key: &str| {
-            options.iter().rev().find_map(|(name, value)| {
-                let (base, selector) = name.split_once(':').unwrap_or((name, ""));
-                let matches = matches!(selector, "" | "a")
-                    || selector.parse::<usize>().ok() == Some(stream)
-                    || selector
-                        .strip_prefix("a:")
-                        .and_then(|s| s.parse::<usize>().ok())
-                        == Some(ordinal);
-                (base == key && matches).then_some(value.as_str())
-            })
-        };
+        let option = |key| crate::audio_option(options, &[key], stream, ordinal);
         let boolean = |key, default| match option(key) {
             None => Ok(default),
             Some(v) => match v.to_ascii_lowercase().as_str() {

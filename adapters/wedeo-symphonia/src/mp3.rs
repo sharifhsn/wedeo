@@ -1,6 +1,8 @@
 //! Layer III encoding and gapless file output. The container owns the Xing
 //! index, as in FFmpeg libmp3lame.c and mp3enc.c. Matroska receives audio
 //! access units with presentation timing and never a synthetic index packet.
+mod rate;
+use rate::AverageRate;
 use rusty_mp3::{
     encode::{
         Mp3Encode,
@@ -57,12 +59,18 @@ pub fn configure(a: &mut AudioStreamParams, bitrate: i64) -> Result<()> {
     Ok(())
 }
 pub struct Config {
+    copyright: bool,
+    original: bool,
+    abr: bool,
     quality: Option<f32>,
     reservoir: bool,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
+            copyright: false,
+            original: true,
+            abr: false,
             quality: None,
             reservoir: true,
         }
@@ -70,30 +78,54 @@ impl Default for Config {
 }
 impl Config {
     pub fn from_options(opts: &[(String, String)]) -> Result<Self> {
-        let mut c = Self::default();
-        for (k, v) in opts {
-            match k.as_str() {
-                "q:a" | "qscale:a" => {
-                    let q = v.parse::<f32>().map_err(bad)?;
-                    if !(0.0..=9.999).contains(&q) {
-                        return Err(bad("MP3 VBR quality must be between 0 and 9.999"));
-                    }
-                    c.quality = Some(rusty_mp3::vbr_quality_index(q));
-                }
-                "reservoir" => {
-                    c.reservoir = match v.as_str() {
-                        "1" | "true" | "on" => true,
-                        "0" | "false" | "off" => false,
-                        _ => return Err(bad("invalid reservoir switch")),
-                    }
-                }
-                "abr" if !matches!(v.as_str(), "0" | "false" | "off") => {
-                    return Err(Error::unsupported("mp3", "ABR rate control"));
-                }
-                _ => {}
+        Self::from_stream_options(opts, 0, 0)
+    }
+
+    pub fn from_stream_options(
+        opts: &[(String, String)],
+        stream: usize,
+        ordinal: usize,
+    ) -> Result<Self> {
+        let boolean = |key: &str, default| {
+            let Some(v) = crate::audio_option(opts, &[key], stream, ordinal) else {
+                return Ok(default);
+            };
+            match v.to_ascii_lowercase().as_str() {
+                "false" | "n" | "no" | "disable" | "disabled" | "off" => Ok(false),
+                "true" | "y" | "yes" | "enable" | "enabled" | "on" => Ok(true),
+                _ => match v.parse::<i32>() {
+                    Ok(0) => Ok(false),
+                    Ok(1) => Ok(true),
+                    _ => Err(bad(format!("invalid {key} switch"))),
+                },
             }
+        };
+        let quality = crate::audio_option(opts, &["q", "qscale"], stream, ordinal)
+            .map(|v| {
+                let q = v.parse::<f32>().map_err(bad)?;
+                if !(0.0..=9.999).contains(&q) {
+                    return Err(bad("MP3 VBR quality must be between 0 and 9.999"));
+                }
+                Ok(rusty_mp3::vbr_quality_index(q))
+            })
+            .transpose()?;
+        Ok(Self {
+            quality,
+            abr: boolean("abr", false)?,
+            copyright: boolean("copyright", false)?,
+            original: boolean("original", true)?,
+            reservoir: boolean("reservoir", true)?,
+        })
+    }
+
+    pub fn configure(&mut self, a: &mut AudioStreamParams, bitrate: i64) -> Result<()> {
+        configure(a, bitrate)?;
+        self.abr &= self.quality.is_none() && bitrate > 0;
+        if self.abr {
+            // An average may fall between two legal per-frame bitrate indices.
+            a.bit_rate = bitrate;
         }
-        Ok(c)
+        Ok(())
     }
 }
 impl EncoderFactory for Config {
@@ -121,13 +153,18 @@ impl EncoderFactory for Config {
         }
         let br = a.bit_rate;
         configure(&mut a, br)?;
-        let h = rusty_mp3::encoder_header(
+        let mut h = rusty_mp3::encoder_header(
             a.sample_rate,
             a.channel_layout.nb_channels as u16,
             (a.bit_rate / 1000) as u32,
         )
         .map_err(bad)?;
-        let bank = self.reservoir
+        h.copyright = self.copyright;
+        h.original = self.original;
+        let average =
+            (self.abr && br > 0 && self.quality.is_none()).then(|| AverageRate::new(br, h.version));
+        let bank = average.is_none()
+            && self.reservoir
             && self.quality.is_none()
             && h.version == MpegVersion::V1
             && h.bitrate_kbps <= 256;
@@ -140,6 +177,7 @@ impl EncoderFactory for Config {
             banked: 0,
             slot_remainder: 0,
             quality: self.quality,
+            average,
             queue: VecDeque::new(),
             id: t.id,
             origin: Timestamp::NONE,
@@ -162,6 +200,7 @@ struct Stream {
     banked: usize,
     slot_remainder: u32,
     quality: Option<f32>,
+    average: Option<AverageRate>,
     queue: VecDeque<Packet>,
     origin: Timestamp,
     input: i64,
@@ -180,6 +219,9 @@ impl Stream {
         self.coded = 0;
         self.done = false;
         self.origin = Timestamp::NONE;
+        if let Some(a) = &mut self.average {
+            a.reset();
+        }
         self.queue.clear();
     }
     fn packet(&mut self, data: &[u8]) -> Result<()> {
@@ -235,7 +277,12 @@ impl Stream {
         for p in &mut self.planes {
             p.resize(spf, 0.);
         }
-        if self.quality.is_none() {
+        let budget = self
+            .average
+            .as_ref()
+            .map(AverageRate::budget)
+            .or(self.quality);
+        if budget.is_none() {
             let fraction = self.frame_fraction();
             self.head.padding = self.slot_remainder < fraction;
             if self.head.padding {
@@ -251,10 +298,16 @@ impl Stream {
                 self.release_bank()?;
             }
         } else {
-            let bytes = self
-                .state
-                .encode_frame(&self.head, &self.planes, self.quality)
-                .map_err(bad)?;
+            let bytes = if let Some(kbps) = budget {
+                rate::encode(&mut self.state, &self.head, &self.planes, kbps)?
+            } else {
+                self.state
+                    .encode_frame(&self.head, &self.planes, None)
+                    .map_err(bad)?
+            };
+            if let Some(a) = &mut self.average {
+                a.observe(bytes.len(), self.head.sample_rate, spf);
+            }
             self.packet(&bytes)?;
         }
         self.submitted += spf as i64;

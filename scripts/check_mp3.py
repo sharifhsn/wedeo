@@ -22,9 +22,9 @@ def main():
     def read(path):
         return run(*ff, "-i", path, "-f", "f32le", "pipe:1")
 
-    def hashes(path, fmt=None):
+    def hashes(path, fmt=None, stream=0):
         flags = ["-ignore_editlist", "1"] if fmt in ("mov", "mp4") else []
-        data = run(args.oracle.with_name("ffprobe"), "-v", "error", *flags, "-select_streams", "a:0",
+        data = run(args.oracle.with_name("ffprobe"), "-v", "error", *flags, "-select_streams", f"a:{stream}",
                    "-show_entries", "packet=data_hash", "-show_data_hash", "sha256", "-of", "json", path)
         return [p["data_hash"] for p in json.loads(data)["packets"]]
 
@@ -51,6 +51,43 @@ def main():
                 for k in range(ch):
                     assert snr(x[k::ch], y[k::ch]) > 16, (fmt, rate, k)
                     assert snr(y[k::ch], native[k::ch]) > 88, (fmt, rate, k)
+        for rate, mask, kbps in ((8000, 4, 16), (22050, 3, 53), (44100, 3, 96), (48000, 3, 157)):
+            n, ch = rate * 2 + 37, mask.bit_count()
+            source(wav, 16, mask, n, rate)
+            opts = ["-i", wav, "-c:a", "libmp3lame", "-abr", "1", "-b:a", f"{kbps}k", "-f", "matroska"]
+            fields = ["-show_entries", "packet=pts,dts,duration,size", "-of", "json"]
+            clocks = []
+            for tool, path in ((wd, encoded), (ff, ref)):
+                run(*tool, *opts, path)
+                pkts = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", *fields, path))["packets"]
+                clocks.append([(p["pts"], p["dts"], p["duration"]) for p in pkts])
+                sizes = [int(p["size"]) for p in pkts]
+                spf = 576 if rate < 32000 else 1152
+                mean = sum(sizes) * 8 * rate / (len(pkts) * spf * 1000)
+                assert .85 * kbps <= mean <= 1.15 * kbps, (rate, kbps, mean)
+                if kbps in (53, 157):
+                    assert len(set(sizes)) > 1
+                assert len(read(path)) == n * ch * 4
+            assert clocks[0] == clocks[1]
+            original, actual = sample_array("f", read(wav)), sample_array("f", read(encoded))
+            assert all(snr(original[c::ch], actual[c::ch]) > 18 for c in range(ch))
+
+        # Check the last matching selector against two independent single-track encodes.
+        opts = ["-i", wav, "-c:a", "libmp3lame", "-b:a", "101k"]
+        run(*wd, *opts, "-abr", "0", "-f", "matroska", encoded)
+        run(*wd, *opts, "-abr", "1", "-f", "matroska", ref)
+        run(*wd, *opts, "-map", "0:a", "-map", "0:a", "-abr", "on", "-abr:a:0", "off",
+            "-f", "matroska", copied)
+        assert hashes(copied) == hashes(encoded)
+        assert hashes(copied, stream=1) == hashes(ref) != hashes(encoded)
+        # Inspect every physical audio header. ffprobe's file position excludes
+        # the optional ID3 and Xing headers.
+        run(*wd, "-i", wav, "-c:a", "mp3", "-abr", "1", "-b:a", "157k", "-copyright", "1",
+            "-original", "0", "-f", "mp3", encoded)
+        positions = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
+                                   "packet=pos", "-of", "json", encoded))["packets"]
+        data = encoded.read_bytes()
+        assert positions and all(data[int(p["pos"]) + 3] & 12 == 8 for p in positions)
         # One audible sample can be followed by a whole padding-only packet.
         # Copy the physical index and the exact edit, including from stdin.
         source(wav, 16, 4, 1, 8000)
@@ -128,7 +165,7 @@ def main():
         bad = subprocess.run([*wd, "-i", wav, "-c:a", "mp3", "-q:a", "99", "-f", "mp3", copied],
                              capture_output=True, timeout=30)
         assert bad.returncode and b"quality" in bad.stderr
-    print("Layer III file/pipe encoding, gapless trims, independently decoded PCM, stream-copy clocks and ID3 passed.")
+    print("Layer III CBR/VBR/ABR encoding, stream selection, MPEG header flags, gapless trims, file/pipe copies and decoded PCM passed.")
 
 
 if __name__ == "__main__":

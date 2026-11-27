@@ -52,6 +52,25 @@ mod wavpack;
 
 use wedeo_core::Registry;
 
+/// Last matching global, absolute-stream, or audio-ordinal encoder option.
+fn audio_option<'a>(
+    options: &'a [(String, String)],
+    keys: &[&str],
+    stream: usize,
+    ordinal: usize,
+) -> Option<&'a str> {
+    options.iter().rev().find_map(|(name, value)| {
+        let (base, selector) = name.split_once(':').unwrap_or((name, ""));
+        let applies = matches!(selector, "" | "a")
+            || selector.parse::<usize>().ok() == Some(stream)
+            || selector
+                .strip_prefix("a:")
+                .and_then(|s| s.parse::<usize>().ok())
+                == Some(ordinal);
+        (applies && keys.contains(&base)).then_some(value.as_str())
+    })
+}
+
 /// Register the Symphonia fallback demuxer (`"symphonia"`) and all supported Symphonia /
 /// `opus-decoder` audio decoders into `reg`.
 ///
