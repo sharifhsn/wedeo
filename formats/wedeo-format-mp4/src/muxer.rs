@@ -492,6 +492,30 @@ impl Muxer for Mp4Muxer {
         } else {
             duration
         };
+        // movenc represents AC-3 tail padding in elst while stts and
+        // mdhd measure whole coded syncframes. Keep incoming raw clock
+        // rounding when the packet carries no end-discard information.
+        let duration = if track.codec_id == CodecId::Ac3 && !self.fragmented {
+            let sample_tb = Rational::new(1, track.sample_rate as i32);
+            track.trailing_media_ticks = pkt
+                .side_data
+                .iter()
+                .filter_map(|side| match side {
+                    wedeo_core::SideData::SampleTrim { skip_end, .. } => {
+                        Some(rescale_q(i64::from(*skip_end), sample_tb, track_tb))
+                    }
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(0);
+            if track.trailing_media_ticks > 0 {
+                duration.max(rescale_q(1536, sample_tb, track_tb) as u32)
+            } else {
+                duration
+            }
+        } else {
+            duration
+        };
         if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) {
             if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))

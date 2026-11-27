@@ -109,7 +109,7 @@ pub(super) fn synthesize(state: &mut Ac3State, bsi: &Bsi) {
 
 // Kaiser-Bessel-derived half window, alpha 5 (libavcodec/kbdwin.c).
 // Accumulate in binary64 before rounding each window coefficient to binary32.
-fn window() -> &'static [f32; 256] {
+pub(crate) fn window() -> &'static [f32; 256] {
     static WINDOW: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
     WINDOW.get_or_init(|| {
         let alpha = (5.0 * std::f64::consts::PI / 256.0).powi(2);

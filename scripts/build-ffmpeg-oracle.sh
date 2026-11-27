@@ -10,6 +10,6 @@ cd "$root/target/ffmpeg-oracle"
     --disable-everything --enable-ffmpeg --enable-ffprobe --enable-protocol=file,pipe \
     --enable-demuxer=ivf,h264,mov,matroska,wav,pcm_s16le,aac,flac,ogg,mp3,aiff,caf,au,wv,ac3 \
     --enable-decoder=h264,vp9,pcm_s16le,pcm_s24le,pcm_s32le,pcm_s16be,pcm_f32le,pcm_f64le,pcm_u8,aac,alac,flac,vorbis,opus,mp3float,adpcm_ms,adpcm_ima_wav,adpcm_ima_qt,pcm_alaw,pcm_mulaw,pcm_s8,pcm_s24be,pcm_s32be,pcm_f32be,pcm_f64be,rawvideo,wavpack,ac3 \
-    --enable-encoder=adpcm_ima_qt,rawvideo,pcm_s16le,pcm_s32le,pcm_f32le,pcm_s24le,pcm_f64le,pcm_u8,pcm_s8,pcm_s16be,pcm_s24be,pcm_s32be,pcm_f32be,pcm_f64be,pcm_mulaw,pcm_alaw --enable-muxer=framecrc,framemd5,null,rawvideo,pcm_s16le,pcm_s32le,pcm_f32le,pcm_s24le,pcm_f64le,pcm_u8,wav,mp4,au,wv,matroska,aiff,caf,mov,ac3 \
+    --enable-encoder=ac3,adpcm_ima_qt,rawvideo,pcm_s16le,pcm_s32le,pcm_f32le,pcm_s24le,pcm_f64le,pcm_u8,pcm_s8,pcm_s16be,pcm_s24be,pcm_s32be,pcm_f32be,pcm_f64be,pcm_mulaw,pcm_alaw --enable-muxer=framecrc,framemd5,null,rawvideo,pcm_s16le,pcm_s32le,pcm_f32le,pcm_s24le,pcm_f64le,pcm_u8,wav,mp4,au,wv,matroska,aiff,caf,mov,ac3 \
     --enable-filter=scale,format,aresample --enable-parser=h264,vp9,aac,av1,flac,mpegaudio,vorbis,opus,ac3
 make -j2 ffmpeg ffprobe

@@ -142,6 +142,40 @@ def main():
             # With uvx this reproduces the published stream-selection example.
             return
 
+        # Re-encoding two AAC tracks exercises both a priming edit and a
+        # delayed track with an empty edit. Keep the video packets untouched.
+        movie, reference_movie = Path(tmp) / "encoded.mp4", Path(tmp) / "encoded-reference.mp4"
+        options = ["-c:v", "copy", "-c:a", "ac3", "-b:a", "96000"]
+        run(args.oracle, "-v", "error", "-i", src, "-map", "0", *options, reference_movie)
+        run(*cli, "ffmpeg", "-i", src, *options, movie)
+        assert streams(movie)[0] == original[0]
+        assert [codec for codec, packets in streams(movie)] == ["h264", "ac3", "ac3"]
+        probe = Path(args.oracle).with_name("ffprobe")
+        def timing(path):
+            report = json.loads(run(probe, "-v", "error", "-select_streams", "a", "-show_entries",
+                                    "stream=index,start_pts,duration_ts,time_base:packet=stream_index,pts,dts,duration,size",
+                                    "-of", "json", path))
+            return [(stream, [p for p in report["packets"] if p["stream_index"] == stream["index"]])
+                    for stream in report["streams"]]
+
+        assert timing(movie) == timing(reference_movie)
+        # Decode the newly written AC-3 with both readers and re-encode it.
+        # This exercises the positive start in the native AC-3 decoder too.
+        again, again_ref = Path(tmp) / "reopened.mp4", Path(tmp) / "reopened-reference.mp4"
+        run(args.oracle, "-v", "error", "-i", movie, "-map", "0", *options, again_ref)
+        run(*cli, "ffmpeg", "-i", movie, *options, again)
+        assert timing(again) == timing(again_ref)
+        for index in range(2):
+            def samples(path):
+                return array.array("h", subprocess.check_output([args.oracle, "-v", "error", "-xerror",
+                    "-i", path, "-map", f"0:a:{index}", "-f", "s16le", "-"]))
+            actual, expected = samples(movie), samples(reference_movie)
+            assert len(actual) == len(expected) and any(expected)
+            power = sum(v*v for v in expected)
+            error = sum((a-b)**2 for a,b in zip(actual, expected))
+            assert error < power / 1000, (index, "encoded waveform alignment")
+        print("Two AAC-to-AC-3 presentations matched packet clocks and decoded frame counts, with original AVC packets")
+
         check_adts(cli, src, Path(tmp))
         check_alac_copy(cli, src, Path(tmp), args.oracle)
         check_movie_timescales(cli, Path(tmp), args.oracle)

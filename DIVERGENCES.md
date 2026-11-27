@@ -448,5 +448,33 @@ and packet payloads across three sample rates and seven channel layouts. It
 also covers swapped 16-bit word order, input pipes, seeking, the start and tail
 of a container edit, a corrupt CRC and a truncated final frame. Standalone
 packet copy preserves the source byte order. MOV and Matroska output use
-canonical syncframe byte order. Pulse-coded audio to AC-3 encoding, E-AC-3 and
-all AC-3 syntax variants remain outside the qualified decode and remux scope.
+canonical syncframe byte order. E-AC-3 and exhaustive AC-3 syntax coverage remain open.
+
+Wedeo can also encode PCM with `-c:a ac3`. It negotiates a base AC-3 rate,
+uses the standard per-layout default bitrate if one is omitted, and carries
+the 256-sample analysis delay into the output container. To encode a stereo
+file at 192 kb/s:
+
+```sh
+wedeo ffmpeg -i stereo.wav -c:a ac3 -b:a 192k soundtrack.ac3
+```
+
+The native encoder uses RustDCT and shares the decoder's bit allocation and
+window. It budgets mantissas against the actual syncframe size, including
+44.1 kHz frame-size alternation. Its selected tools include grouping and reuse
+of exponents and stereo rematrixing. FFmpeg's high-frequency channel coupling
+is an outstanding quality difference. `scripts/check_ac3_encode.py` measures
+the source-to-decoded SNR separately for each speaker and compares clocks,
+padding and decoder-reported sample counts through EOS. Native readback of
+an encoder-authored MOV, MP4 or Matroska file retains the source sample count
+on the tested boundary cases. On very short single-packet files FFmpeg 9.1 can
+decode fewer or more samples from either encoder: for example, a one-sample
+source presents zero samples in MOV and 1,280 in Matroska. Raw AC-3 always
+contains complete 1,536-sample syncframes. Encoded bitstreams
+from the two encoders can differ.
+
+For a regular MOV audio edit, the AAC decoder accounts for both coded preroll
+and any preceding empty edits. The multitrack regression re-encodes two AAC
+tracks with distinct starts, copies the original AVC packets, and reopens the
+AC-3 presentation. It compares both track timelines and all packet clocks
+against FFmpeg. Arbitrary playlists of multiple nonempty edits remain open.

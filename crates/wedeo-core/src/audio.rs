@@ -250,7 +250,11 @@ impl ChannelLayout {
         match nb_channels {
             1 => Self::mono(),
             2 => Self::stereo(),
+            3 => Self::from_wav_channel_mask(0x0b),  // 2.1
+            4 => Self::from_wav_channel_mask(0x107), // 4.0
+            5 => Self::from_wav_channel_mask(0x37),  // 5.0 (back)
             6 => Self::surround_5_1(),
+            7 => Self::from_wav_channel_mask(0x70f), // 6.1
             8 => Self::surround_7_1(),
             n => Self::unspec(n),
         }

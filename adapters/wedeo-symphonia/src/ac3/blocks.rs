@@ -9,9 +9,9 @@ use oxideav_ac3::tables::{
     BAPTAB, BNDSZ, BNDTAB, DBPBTAB, FASTDEC, FASTGAIN, FLOORTAB, HTH, LATAB, MASKTAB,
     QUANTIZATION_BITS, SLOWDEC, SLOWGAIN,
 };
-mod allocation;
+pub(super) mod allocation;
 mod coefficients;
-mod synthesis;
+pub(super) mod synthesis;
 use super::noise::Dither;
 use oxideav_ac3::audblk::{Ac3State, BLOCKS_PER_FRAME, MAX_FBW, N_COEFFS};
 
@@ -476,6 +476,7 @@ fn parse_block(
             0,
             end,
             si.fscod,
+            bsi.bsid.saturating_sub(8),
             state.fsnroffst[ch],
             state.fgaincod[ch],
             false,
@@ -490,6 +491,7 @@ fn parse_block(
             start,
             end,
             si.fscod,
+            bsi.bsid.saturating_sub(8),
             state.cpl_fsnroffst,
             state.cpl_fgaincod,
             true,
@@ -503,6 +505,7 @@ fn parse_block(
             0,
             7,
             si.fscod,
+            bsi.bsid.saturating_sub(8),
             state.lfefsnroffst,
             state.lfefgaincod,
             false,

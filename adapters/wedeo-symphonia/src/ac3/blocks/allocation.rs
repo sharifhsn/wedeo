@@ -6,12 +6,13 @@ use super::*;
     clippy::needless_range_loop,
     reason = "ATSC bit allocation spans indexed spectral bands with independent masks and boundaries"
 )]
-pub(super) fn run_bit_allocation(
+pub(crate) fn run_bit_allocation(
     state: &mut Ac3State,
     ch: usize,
     start: usize,
     end: usize,
     fscod: u8,
+    rate_shift: u8,
     fsnroffst: u8,
     fgaincod: u8,
     is_coupling: bool,
@@ -48,8 +49,8 @@ pub(super) fn run_bit_allocation(
     }
 
     // 3) Excitation / masking (§7.2.2.4-7.2.2.5).
-    let sdecay = SLOWDEC[state.sdcycod as usize];
-    let fdecay = FASTDEC[state.fdcycod as usize];
+    let sdecay = SLOWDEC[state.sdcycod as usize] >> rate_shift;
+    let fdecay = FASTDEC[state.fdcycod as usize] >> rate_shift;
     let sgain = SLOWGAIN[state.sgaincod as usize];
     let dbknee = DBPBTAB[state.dbpbcod as usize];
     let floor = FLOORTAB[state.floorcod as usize];
@@ -144,7 +145,16 @@ pub(super) fn run_bit_allocation(
         if (state.channels[ch].bndpsd[bin] as i32) < dbknee {
             exc += (dbknee - state.channels[ch].bndpsd[bin] as i32) >> 2;
         }
-        mask[bin] = exc.max(hth_row[bin] as i32);
+        // Three 44.1 kHz threshold entries in OxideAV 0.0.11 differ
+        // from FFmpeg's ac3_hearing_threshold_tab.
+        let band = bin >> rate_shift;
+        let threshold = match (fscod, band) {
+            (1, 25) => 0x350,
+            (1, 28) => 0x320,
+            (1, 34) => 0x2f0,
+            _ => hth_row[band],
+        };
+        mask[bin] = exc.max(i32::from(threshold));
     }
 
     // Apply delta bit allocation (§7.2.2.6). Per-band ±6 dB mask offsets
@@ -186,6 +196,13 @@ pub(super) fn run_bit_allocation(
     // Persist masking curve onto the channel state for diagnostics.
     for bin in bndstrt..bndend {
         state.channels[ch].mask[bin] = mask[bin] as i16;
+    }
+
+    // The minimum SNR offset promises zero mantissa bits even for loud bins.
+    // Keep the masking curve above: the encoder reuses it during rate control.
+    if snroffset == -960 {
+        state.channels[ch].bap[start..end].fill(0);
+        return;
     }
 
     // 4) Compute bit allocation pointers (§7.2.2.7).

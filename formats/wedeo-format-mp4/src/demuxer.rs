@@ -789,8 +789,31 @@ impl Demuxer for Mp4Demuxer {
                     && audio.sample_rate > 0
                     && pkt.duration > 0
                 {
+                    let mut keep_ticks = pkt.duration;
+                    if let Some((delay, edit)) = desc.single_media_edit()
+                        && (desc.codec_id == CodecId::Aac || delay > 0)
+                    {
+                        // mov.c bounds the final packet in presentation time.
+                        // On a delayed track the packet can start beyond the
+                        // reported stream duration, where no discard is signalled.
+                        let pts = pkt
+                            .pts
+                            .raw()
+                            .saturating_sub(edit.media_time.raw())
+                            .saturating_add(delay);
+                        let total = desc.duration.min(delay.saturating_add(edit.duration));
+                        if pts >= total {
+                            keep_ticks = rescale_q(
+                                i64::from(audio.frame_size),
+                                Rational::new(1, audio.sample_rate as i32),
+                                pkt.time_base,
+                            );
+                        } else {
+                            keep_ticks = keep_ticks.min(total.saturating_sub(pts));
+                        }
+                    }
                     let keep = rescale_q(
-                        pkt.duration,
+                        keep_ticks,
                         pkt.time_base,
                         Rational::new(1, audio.sample_rate as i32),
                     );

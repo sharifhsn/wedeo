@@ -2147,16 +2147,42 @@ fn build_transcode_graph(
                     dec_contract = dec_contract.with_frame_size(Some(ap.frame_size));
                 }
 
-                let dst_sr = req.sample_rate.unwrap_or(ap.sample_rate);
+                let dst_sr = req.sample_rate.unwrap_or_else(|| {
+                    if out_codec_id == CodecId::Ac3 {
+                        wedeo::syntax::ac3::Config::nearest_rate(ap.sample_rate)
+                    } else {
+                        ap.sample_rate
+                    }
+                });
                 let dst_layout = req
                     .channels
                     .map(ChannelLayout::default_for_count)
-                    .unwrap_or_else(|| ap.channel_layout.clone());
+                    .unwrap_or_else(|| {
+                        if out_codec_id == CodecId::Ac3 && ap.channel_layout.nb_channels > 6 {
+                            ChannelLayout::from_wav_channel_mask(0x60f)
+                        } else {
+                            ap.channel_layout.clone()
+                        }
+                    });
                 let dst_fmt = compatible_audio_encoder_format(out_codec_id, ap.format);
                 let enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                if out_codec_id == CodecId::Ac3 {
+                    let requested =
+                        u32::try_from(req.audio_bitrate.unwrap_or(0)).map_err(|_| {
+                            Error::invalid_argument("transcode", "invalid AC-3 bit rate")
+                        })?;
+                    let cfg = wedeo::syntax::ac3::Config::for_encode(
+                        dst_sr,
+                        &out_ap.channel_layout,
+                        requested,
+                    )?;
+                    out_ap.bit_rate = i64::from(cfg.bitrate());
+                    out_ap.frame_size = 1536;
+                    out_ap.initial_padding = 256;
+                }
                 if out_codec_id == CodecId::WavPack {
                     out_ap.bits_per_coded_sample = if dst_sr == ap.sample_rate
                         && out_ap.channel_layout == ap.channel_layout
@@ -3182,6 +3208,9 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
+    if codec == CodecId::Ac3 {
+        return SampleFormat::F32;
+    }
     if codec == CodecId::AdpcmImaQt {
         return SampleFormat::S16;
     }

@@ -6,8 +6,8 @@ use symphonia::core::formats::Packet as SymphoniaPacket;
 
 use wedeo_core::{
     AudioBlock, ChannelLayout, CodecContext, CodecId, Decoder, DecoderDescriptor, DecoderFactory,
-    Error, ErrorPolicy, HealthEvent, HealthIssue, MediaType, MediaUnit, OptionSchema, Packet,
-    Rational, RecvStatus, Registry, Result, SendStatus, SideData, StreamHealth, Timestamp,
+    EditSegment, Error, ErrorPolicy, HealthEvent, HealthIssue, MediaType, MediaUnit, OptionSchema,
+    Packet, Rational, RecvStatus, Registry, Result, SendStatus, SideData, StreamHealth, Timestamp,
     TrackDescriptor, TrackId, rescale_q,
 };
 
@@ -136,7 +136,7 @@ pub struct SymphoniaDecoderWrapper {
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
-    aac_media_start: Option<i64>,
+    aac_edit: Option<(i64, EditSegment)>,
     ima4_media_range: Option<(i64, i64)>,
     ctx: CodecContext,
     health: StreamHealth,
@@ -272,8 +272,8 @@ impl SymphoniaDecoderWrapper {
                 }
                 _ => None,
             },
-            aac_media_start: if track.codec_id == CodecId::Aac {
-                single_edit_start(track, track_time_base)
+            aac_edit: if track.codec_id == CodecId::Aac {
+                track.single_media_edit()
             } else {
                 None
             },
@@ -425,18 +425,24 @@ impl Decoder for SymphoniaDecoderWrapper {
                 block.pts = block.pts.checked_add(ticks).unwrap_or(Timestamp::NONE);
             }
             let trim_end = trim_end.saturating_add(pad_frames);
-            // Decode AAC preroll to populate the overlap buffer before applying a
-            // single normal-rate MOV edit. Packet copy retains coded media time.
-            if let (Some(start), Some(pts)) = (self.aac_media_start, pkt.pts.get()) {
-                let start = rescale_q(start, self.track_time_base, effective_tb);
-                let presentation_pts = pts.saturating_sub(start);
-                let skip = rescale_q(
-                    presentation_pts.saturating_neg().max(0),
-                    effective_tb,
-                    Rational::new(1, effective_sr as i32),
+            // Decode preroll to establish the AAC overlap state. Empty edits
+            // shift presentation time without inserting silent PCM into this track.
+            if let (Some((delay, edit)), Some(pts)) = (self.aac_edit, pkt.pts.get()) {
+                let start = rescale_q(edit.media_time.raw(), edit.time_base, effective_tb);
+                let offset = pts.saturating_sub(start);
+                let samples = Rational::new(1, effective_sr as i32);
+                trim_start = trim_start.max(
+                    rescale_q(offset.saturating_neg().max(0), effective_tb, samples)
+                        .clamp(0, i64::from(block.nb_samples)) as usize,
                 );
-                trim_start = trim_start.max(skip as usize);
-                block.pts = Timestamp::new(presentation_pts.max(0));
+                if offset >= rescale_q(edit.duration, edit.time_base, effective_tb) {
+                    continue;
+                }
+                block.pts = Timestamp::new(offset.max(0).saturating_add(rescale_q(
+                    delay,
+                    edit.time_base,
+                    effective_tb,
+                )));
             }
             if trim_start > 0 || trim_end > 0 {
                 trim_audio_block(&mut block, trim_start, trim_end);

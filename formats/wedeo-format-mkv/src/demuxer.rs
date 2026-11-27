@@ -1427,7 +1427,13 @@ impl MkvDemuxer {
                 && pad_ns > 0
                 && let Some(audio_params) = self.header.tracks[track_idx].params.audio()
             {
-                let trim_samples = ((pad_ns as u128 * u128::from(audio_params.sample_rate))
+                let rounding = if desc.codec_id == CodecId::Ac3 {
+                    500_000_000
+                } else {
+                    0
+                };
+                let trim_samples = ((pad_ns as u128 * u128::from(audio_params.sample_rate)
+                    + rounding)
                     / 1_000_000_000) as u32;
                 if trim_samples > 0 {
                     pkt.side_data.push(SideData::SampleTrim {

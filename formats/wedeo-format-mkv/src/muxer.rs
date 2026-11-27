@@ -440,7 +440,12 @@ impl Muxer for MkvMuxer {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
                     if a.initial_padding > 0 {
-                        let delay_ns = (u64::from(a.initial_padding) * 1_000_000_000)
+                        let rounding = if track.codec_id == CodecId::Ac3 {
+                            u64::from(a.sample_rate / 2)
+                        } else {
+                            0
+                        };
+                        let delay_ns = (u64::from(a.initial_padding) * 1_000_000_000 + rounding)
                             / u64::from(a.sample_rate);
                         write_uint_element(&mut entry, CODEC_DELAY, delay_ns);
                     }
@@ -682,7 +687,13 @@ impl Muxer for MkvMuxer {
         let discard_padding_ns: Option<i64> = if sample_rate > 0 {
             pkt.side_data.iter().find_map(|sd| match *sd {
                 SideData::SampleTrim { skip_end, .. } if skip_end > 0 => {
-                    let ns = (u128::from(skip_end) * 1_000_000_000) / u128::from(sample_rate);
+                    let rounding = if codec_id == CodecId::Ac3 {
+                        u128::from(sample_rate / 2)
+                    } else {
+                        0
+                    };
+                    let ns =
+                        (u128::from(skip_end) * 1_000_000_000 + rounding) / u128::from(sample_rate);
                     Some(ns as i64)
                 }
                 _ => None,
@@ -693,7 +704,14 @@ impl Muxer for MkvMuxer {
 
         // Subtitles with explicit duration or audio packets carrying DiscardPadding
         // use BlockGroup + Block; ordinary Video/Audio use compact SimpleBlock.
-        if (media_type == MediaType::Subtitle && dur_ticks > 0) || discard_padding_ns.is_some() {
+        let explicit_duration = dur_ticks > 0
+            && (media_type == MediaType::Subtitle
+                || (codec_id == CodecId::Ac3 && sample_rate > 0 && {
+                    let interval = 1_536_000u64;
+                    !(interval / u64::from(sample_rate)..=interval.div_ceil(u64::from(sample_rate)))
+                        .contains(&(dur_ticks as u64))
+                }));
+        if explicit_duration || discard_padding_ns.is_some() {
             let mut block_data = Vec::with_capacity(4 + payload.len());
             write_vint_size(&mut block_data, track_number);
             block_data.extend_from_slice(&delta.to_be_bytes());
@@ -702,7 +720,7 @@ impl Muxer for MkvMuxer {
 
             let mut group_body = Vec::with_capacity(32 + block_data.len());
             write_bytes_element(&mut group_body, BLOCK, &block_data);
-            if media_type == MediaType::Subtitle && dur_ticks > 0 {
+            if explicit_duration {
                 write_uint_element(&mut group_body, BLOCK_DURATION, dur_ticks as u64);
             }
             if !is_key {

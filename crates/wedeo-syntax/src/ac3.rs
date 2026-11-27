@@ -21,6 +21,61 @@ pub struct Config {
     bitrate_code: u8,
 }
 impl Config {
+    pub fn for_encode(rate: u32, layout: &ChannelLayout, bitrate: u32) -> Result<Self> {
+        let rate_code = RATES.iter().position(|&r| r == rate).ok_or_else(|| {
+            Error::unsupported("ac3", "sample rate must be 32000, 44100 or 48000 Hz")
+        })? as u8;
+        let mut mask = layout
+            .wav_channel_mask()
+            .ok_or_else(|| Error::unsupported("ac3", "speaker assignments required"))?;
+        // FFmpeg accepts back-surround input as the equivalent two-surround AC-3 mode.
+        if mask & 0x30 == 0x30 && mask & 0x600 == 0 {
+            mask = (mask & !0x30) | 0x600;
+        }
+        let mode = (1usize..8)
+            .find(|&m| MASK[m] == mask & !8)
+            .ok_or_else(|| Error::unsupported("ac3", "unsupported speaker layout"))?
+            as u8;
+        let fbw = (mask & !8).count_ones() as usize;
+        let target = if bitrate == 0 {
+            [96, 192, 320, 384, 448][fbw - 1] * 1000
+        } else {
+            bitrate
+        };
+        let bitrate_code = KBPS
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, k)| (**k * 1000).abs_diff(target))
+            .unwrap()
+            .0 as u8;
+        Ok(Self {
+            rate_code,
+            bsid: 8,
+            bsmod: 0,
+            mode,
+            lfe: mask & 8 != 0,
+            bitrate_code,
+        })
+    }
+    /// Closest supported base AC-3 rate when the caller omitted an output rate.
+    pub fn nearest_rate(rate: u32) -> u32 {
+        *RATES.iter().min_by_key(|r| r.abs_diff(rate)).unwrap()
+    }
+    pub fn rate_code(self) -> u8 {
+        self.rate_code
+    }
+    pub fn bitrate_code(self) -> u8 {
+        self.bitrate_code
+    }
+    pub fn frame_bytes(self, large: bool) -> usize {
+        let k = KBPS[self.bitrate_code as usize];
+        2 * (match self.rate_code {
+            0 => 2 * k,
+            1 => 320 * k / 147 + u32::from(large),
+            _ => 3 * k,
+        }) as usize
+    }
+
     pub fn from_dac3(b: &[u8]) -> Result<Self> {
         let &[a, b, c] = b else {
             return Err(invalid());
@@ -108,22 +163,17 @@ impl Header {
             + 2 * u32::from(mode & 4 != 0)
             + 2 * u32::from(mode == 2);
         let lfe = u16::from_be_bytes([head[6], head[7]]) & (1 << (12 - optional)) != 0;
-        let kbps = KBPS[usize::from(code / 2)];
-        let words = match rate_code {
-            0 => 2 * kbps,
-            1 => 320 * kbps / 147 + u32::from(code & 1),
-            _ => 3 * kbps,
+        let config = Config {
+            rate_code,
+            bsid,
+            bsmod: head[5] & 7,
+            mode,
+            lfe,
+            bitrate_code: code / 2,
         };
         Ok(Self {
-            config: Config {
-                rate_code,
-                bsid,
-                bsmod: head[5] & 7,
-                mode,
-                lfe,
-                bitrate_code: code / 2,
-            },
-            bytes: 2 * words as usize,
+            config,
+            bytes: config.frame_bytes(code & 1 != 0),
             swapped,
         })
     }

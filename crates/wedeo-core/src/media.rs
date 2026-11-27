@@ -648,6 +648,42 @@ pub struct TrackDescriptor {
 }
 
 impl TrackDescriptor {
+    /// One normal-rate media segment preceded by optional empty edits.
+    /// Return presentation delay and the segment, all in track time-base ticks.
+    pub fn single_media_edit(&self) -> Option<(i64, EditSegment)> {
+        let (media, prefix) = self.edit_list.split_last()?;
+        if media.rate != Rational::new(1, 1)
+            || media.media_time.is_none()
+            || !media.time_base.is_valid()
+            || !self.time_base.is_valid()
+        {
+            return None;
+        }
+        let delay = prefix.iter().try_fold(0i64, |delay, empty| {
+            if !empty.media_time.is_none() || empty.duration < 0 || !empty.time_base.is_valid() {
+                return None;
+            }
+            delay.checked_add(crate::time::rescale_q(
+                empty.duration,
+                empty.time_base,
+                self.time_base,
+            ))
+        })?;
+        Some((
+            delay,
+            EditSegment {
+                media_time: media.media_time.rescale(
+                    media.time_base,
+                    self.time_base,
+                    crate::time::Rounding::NearInf,
+                ),
+                duration: crate::time::rescale_q(media.duration, media.time_base, self.time_base),
+                time_base: self.time_base,
+                rate: media.rate,
+            },
+        ))
+    }
+
     pub fn new(id: TrackId, codec_id: CodecId, time_base: Rational, params: StreamParams) -> Self {
         Self {
             id,

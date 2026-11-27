@@ -1,5 +1,6 @@
 //! Raw AC-3 syncframes, sample-domain decoding and standalone packet copy.
 mod blocks;
+mod encoder;
 mod noise;
 use std::{
     io::{self, Read},
@@ -180,7 +181,7 @@ impl Demuxer for Reader {
     }
 }
 pub(crate) struct Ac3Decoder {
-    edit: Option<EditSegment>,
+    edit: Option<(i64, EditSegment)>,
     state: Box<oxideav_ac3::audblk::Ac3State>,
     noise: noise::Dither,
     ctx: CodecContext,
@@ -191,12 +192,7 @@ pub(crate) struct Ac3Decoder {
 impl Ac3Decoder {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Self {
         Self {
-            edit: match track.edit_list.as_slice() {
-                [edit] if !edit.media_time.is_none() && edit.rate == Rational::new(1, 1) => {
-                    Some(*edit)
-                }
-                _ => None,
-            },
+            edit: track.single_media_edit(),
             state: Box::default(),
             noise: noise::Dither::default(),
             ctx,
@@ -260,7 +256,7 @@ impl Ac3Decoder {
         out.duration = p.duration;
         let (mut start, mut end) = crate::decoder::extract_sample_trim(p);
         let samples = Rational::new(1, h.config.rate() as i32);
-        if let (Some(edit), Some(pts)) = (&self.edit, p.pts.get()) {
+        if let (Some((delay, edit)), Some(pts)) = (self.edit, p.pts.get()) {
             let first = rescale_q(edit.media_time.raw(), edit.time_base, p.time_base);
             let stop = rescale_q(
                 edit.media_time.raw().saturating_add(edit.duration),
@@ -270,11 +266,19 @@ impl Ac3Decoder {
             start = start.max(
                 rescale_q(first.saturating_sub(pts), p.time_base, samples).clamp(0, 1536) as usize,
             );
-            end = end.max(
-                1536 - rescale_q(stop.saturating_sub(pts), p.time_base, samples).clamp(0, 1536)
-                    as usize,
-            );
-            out.pts = Timestamp::new(pts.saturating_sub(first));
+            // For a leading empty edit the MP4 demuxer resolves the
+            // terminal discard in presentation ticks (as in mov.c).
+            if delay == 0 || pts >= stop {
+                end = end.max(
+                    1536 - rescale_q(stop.saturating_sub(pts), p.time_base, samples).clamp(0, 1536)
+                        as usize,
+                );
+            }
+            out.pts = Timestamp::new(pts.saturating_sub(first).saturating_add(rescale_q(
+                delay,
+                edit.time_base,
+                p.time_base,
+            )));
         }
         if start != 0
             && let Some(pts) = out.pts.get()
@@ -423,5 +427,6 @@ impl MuxerFactory for Factory {
 }
 pub(crate) fn register(r: &mut Registry) {
     r.register_demuxer(Arc::new(Factory));
+    r.register_encoder(Arc::new(encoder::Factory));
     r.register_muxer(Arc::new(Factory));
 }
