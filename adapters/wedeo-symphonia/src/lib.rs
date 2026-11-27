@@ -28,6 +28,7 @@ pub mod metadata;
 mod ogg_end;
 pub mod opus;
 pub mod sample_format;
+mod wavpack;
 
 use wedeo_core::Registry;
 
@@ -37,6 +38,7 @@ use wedeo_core::Registry;
 /// **Important:** Call this function **after** native format and codec registrations so
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
+    wavpack::register(reg);
     demuxer::register_demuxer(reg);
     decoder::register_decoders(reg);
     opus::register_opus_decoder(reg);

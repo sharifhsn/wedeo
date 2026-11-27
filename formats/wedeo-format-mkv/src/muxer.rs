@@ -811,6 +811,11 @@ fn normalize_packet_payload(
     length_size: Option<u8>,
     data: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if codec_id == CodecId::WavPack {
+        return Ok(std::borrow::Cow::Owned(wedeo_syntax::wavpack::to_matroska(
+            data,
+        )?));
+    }
     if !matches!(codec_id, CodecId::H264 | CodecId::Hevc) || !is_annexb_start_code(data) {
         return Ok(std::borrow::Cow::Borrowed(data));
     }

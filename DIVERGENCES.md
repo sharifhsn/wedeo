@@ -384,3 +384,17 @@ variable that controls MV suppression when colZeroFlag is set.
 **Wedeo**: Does not track the flag as a named variable. The equivalent
 behavior (set both refs to 0 and zero-out MVs when both neighbor refs
 are unavailable) is implemented inline in the spatial direct code path.
+
+## WavPack lossless audio
+
+The native CLI reads and writes standalone WavPack and Matroska WavPack tracks.
+For example, `wedeo ffmpeg -i input.wav -c:a wavpack output.wv` encodes the
+audio. Use `-c copy` to carry the existing compressed signal into Matroska.
+The codec adapter uses OxideAV. File and stdin decode, stdout stream copy and
+encoder output from mono through the tested surround layouts are covered in
+`scripts/check_wavpack.py`. The check uses an independent FFmpeg decoder with
+sample and extension CRC checks enabled. Integer PCM through 32 bits and IEEE
+binary32 are covered. The coded blocks carry their custom sample rate so
+independent decoders can start at a later block.
+
+DSD and paired hybrid correction files (.wvc) are outside this lossless path.

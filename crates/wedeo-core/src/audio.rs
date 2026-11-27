@@ -256,35 +256,51 @@ impl ChannelLayout {
         }
     }
 
+    const WAV_CHANNELS: [(u32, Channel); 18] = [
+        (1 << 0, Channel::FrontLeft),
+        (1 << 1, Channel::FrontRight),
+        (1 << 2, Channel::FrontCenter),
+        (1 << 3, Channel::LowFrequency),
+        (1 << 4, Channel::BackLeft),
+        (1 << 5, Channel::BackRight),
+        (1 << 6, Channel::FrontLeftOfCenter),
+        (1 << 7, Channel::FrontRightOfCenter),
+        (1 << 8, Channel::BackCenter),
+        (1 << 9, Channel::SideLeft),
+        (1 << 10, Channel::SideRight),
+        (1 << 11, Channel::TopCenter),
+        (1 << 12, Channel::TopFrontLeft),
+        (1 << 13, Channel::TopFrontCenter),
+        (1 << 14, Channel::TopFrontRight),
+        (1 << 15, Channel::TopBackLeft),
+        (1 << 16, Channel::TopBackCenter),
+        (1 << 17, Channel::TopBackRight),
+    ];
+
+    /// WAVE speaker mask when the channels are representable in wire order.
+    pub fn wav_channel_mask(&self) -> Option<u32> {
+        if self.channels.is_empty() || self.nb_channels as usize != self.channels.len() {
+            return None;
+        }
+        let mut mask = 0;
+        for channel in &self.channels {
+            let &(bit, _) = Self::WAV_CHANNELS.iter().find(|(_, ch)| ch == channel)?;
+            if bit <= mask {
+                return None;
+            }
+            mask |= bit;
+        }
+        Some(mask)
+    }
+
     /// Construct a layout from a WAV / `WAVEFORMATEXTENSIBLE` channel mask.
     pub fn from_wav_channel_mask(mask: u32) -> Self {
-        const WAV_CHANNELS: [(u32, Channel); 18] = [
-            (1 << 0, Channel::FrontLeft),
-            (1 << 1, Channel::FrontRight),
-            (1 << 2, Channel::FrontCenter),
-            (1 << 3, Channel::LowFrequency),
-            (1 << 4, Channel::BackLeft),
-            (1 << 5, Channel::BackRight),
-            (1 << 6, Channel::FrontLeftOfCenter),
-            (1 << 7, Channel::FrontRightOfCenter),
-            (1 << 8, Channel::BackCenter),
-            (1 << 9, Channel::SideLeft),
-            (1 << 10, Channel::SideRight),
-            (1 << 11, Channel::TopCenter),
-            (1 << 12, Channel::TopFrontLeft),
-            (1 << 13, Channel::TopFrontCenter),
-            (1 << 14, Channel::TopFrontRight),
-            (1 << 15, Channel::TopBackLeft),
-            (1 << 16, Channel::TopBackCenter),
-            (1 << 17, Channel::TopBackRight),
-        ];
-
         if mask == 0 {
             return Self::unspec(0);
         }
 
         let mut channels = Vec::new();
-        for &(bit, ch) in &WAV_CHANNELS {
+        for &(bit, ch) in &Self::WAV_CHANNELS {
             if mask & bit != 0 {
                 channels.push(ch);
             }

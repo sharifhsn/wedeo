@@ -348,6 +348,41 @@ fn wav_adpcm_decodes_and_seeks_on_compressed_block_boundaries() {
 }
 
 #[test]
+fn wavpack_index_seeks_and_drains_the_exact_pcm_suffix() {
+    let scratch = tempfile::tempdir().unwrap();
+    let wav = generate_base_wav(scratch.path(), "source.wav", 96000, 2);
+    let wv = scratch.path().join("compressed.wv");
+    transcode_fixture(&wav, &wv, &["-c:a", "wavpack"]);
+    let reference = decode_ffmpeg_oracle_raw(&wv, "s16le", "pcm_s16le");
+    let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &wv).unwrap();
+    let first = reader.next_block().unwrap().unwrap();
+    let boundary = i64::from(first.nb_samples);
+    assert!(boundary > 1 && (boundary as usize * 4) < reference.len());
+    for (timestamp, backward, start) in [
+        (boundary - 1, false, boundary),
+        (boundary - 1, true, 0),
+        (boundary + 1, true, boundary),
+    ] {
+        reader
+            .seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(timestamp),
+                time_base: Rational::new(1, 96000),
+                backward,
+            })
+            .unwrap();
+        let mut offset = start as usize * 4;
+        while let Some(block) = reader.next_block().unwrap() {
+            assert_eq!(block.pts.get(), Some((offset / 4) as i64));
+            let bytes = block.planes[0].data();
+            assert!(reference[offset..].starts_with(bytes));
+            offset += bytes.len();
+        }
+        assert_eq!(offset, reference.len());
+    }
+}
+
+#[test]
 fn symphonia_vorbis_stereo_and_mono_decode_near_bitexact_vs_ffmpeg_oracle() {
     let scratch = tempfile::tempdir().unwrap();
     let dir = scratch.path();

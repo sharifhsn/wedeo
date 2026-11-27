@@ -5,11 +5,11 @@ use std::io::{self, Read, SeekFrom};
 use std::sync::Arc;
 
 use wedeo_core::{
-    AudioStreamParams, BufByteSource, Buffer, ByteSink, ByteSource, Channel, ChannelLayout,
-    CodecId, ContainerHeader, Demuxer, DemuxerDescriptor, DemuxerFactory, Error, ErrorPolicy,
-    HealthEvent, HealthIssue, Muxer, MuxerDescriptor, MuxerFactory, Packet, PacketFlags, Rational,
-    RecvStatus, Registry, Result, SampleFormat, SeekTarget, StreamHealth, StreamParams,
-    TIME_BASE_Q, Timestamp, TrackDescriptor, TrackId, rescale_q,
+    AudioStreamParams, BufByteSource, Buffer, ByteSink, ByteSource, ChannelLayout, CodecId,
+    ContainerHeader, Demuxer, DemuxerDescriptor, DemuxerFactory, Error, ErrorPolicy, HealthEvent,
+    HealthIssue, Muxer, MuxerDescriptor, MuxerFactory, Packet, PacketFlags, Rational, RecvStatus,
+    Registry, Result, SampleFormat, SeekTarget, StreamHealth, StreamParams, TIME_BASE_Q, Timestamp,
+    TrackDescriptor, TrackId, rescale_q,
 };
 
 pub mod au;
@@ -145,40 +145,7 @@ fn wav_format_to_codec(
 /// Compute `WAVEFORMATEXTENSIBLE` `dwChannelMask` from a `ChannelLayout`.
 /// Returns `None` if the layout is unspecified or contains channels outside the 18-bit WAV mask.
 pub fn channel_layout_to_wav_mask(layout: &ChannelLayout) -> Option<u32> {
-    if layout.channels.is_empty() {
-        return None;
-    }
-    let mut mask = 0u32;
-    let mut prev_bit = 0u32;
-    for &ch in &layout.channels {
-        let bit = match ch {
-            Channel::FrontLeft => 1 << 0,
-            Channel::FrontRight => 1 << 1,
-            Channel::FrontCenter => 1 << 2,
-            Channel::LowFrequency => 1 << 3,
-            Channel::BackLeft => 1 << 4,
-            Channel::BackRight => 1 << 5,
-            Channel::FrontLeftOfCenter => 1 << 6,
-            Channel::FrontRightOfCenter => 1 << 7,
-            Channel::BackCenter => 1 << 8,
-            Channel::SideLeft => 1 << 9,
-            Channel::SideRight => 1 << 10,
-            Channel::TopCenter => 1 << 11,
-            Channel::TopFrontLeft => 1 << 12,
-            Channel::TopFrontCenter => 1 << 13,
-            Channel::TopFrontRight => 1 << 14,
-            Channel::TopBackLeft => 1 << 15,
-            Channel::TopBackCenter => 1 << 16,
-            Channel::TopBackRight => 1 << 17,
-            _ => return None,
-        };
-        if bit <= prev_bit {
-            return None;
-        }
-        prev_bit = bit;
-        mask |= bit;
-    }
-    Some(mask)
+    layout.wav_channel_mask()
 }
 
 fn needs_waveformatextensible(layout: &ChannelLayout, mask: Option<u32>) -> bool {
@@ -1205,9 +1172,9 @@ mod tests {
             order: wedeo_core::ChannelOrder::Native,
             nb_channels: 3,
             channels: vec![
-                Channel::FrontLeft,
-                Channel::FrontRight,
-                Channel::LowFrequency,
+                wedeo_core::Channel::FrontLeft,
+                wedeo_core::Channel::FrontRight,
+                wedeo_core::Channel::LowFrequency,
             ],
         };
         let audio = AudioStreamParams::new(48_000, SampleFormat::U8, layout.clone());

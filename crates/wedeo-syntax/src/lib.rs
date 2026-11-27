@@ -11,6 +11,8 @@ pub mod adpcm;
 #[cfg(feature = "alac")]
 pub mod alac;
 pub mod raw;
+#[cfg(feature = "wavpack")]
+pub mod wavpack;
 
 #[cfg(any(feature = "h264", feature = "hevc"))]
 mod startcode;

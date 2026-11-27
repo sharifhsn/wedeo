@@ -2157,6 +2157,19 @@ fn build_transcode_graph(
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                if out_codec_id == CodecId::WavPack {
+                    out_ap.bits_per_coded_sample = if dst_sr == ap.sample_rate
+                        && out_ap.channel_layout == ap.channel_layout
+                        && dst_fmt == SampleFormat::S32
+                        && (matches!(in_track.codec_id, CodecId::PcmS24le | CodecId::PcmS24be)
+                            || (in_track.codec_id == CodecId::WavPack
+                                && ap.bits_per_coded_sample == 24))
+                    {
+                        24
+                    } else {
+                        (dst_fmt.bytes_per_sample() * 8) as u32
+                    };
+                }
 
                 let mut out_track = TrackDescriptor::new(
                     out_id,
@@ -2189,13 +2202,25 @@ fn build_transcode_graph(
                 if let Some(clip) = trim_clip {
                     let n_trim = builder.add_audio_filter(
                         "trim_audio",
-                        dec_contract,
+                        dec_contract.clone(),
                         TrimFilter::new(clip, true),
                     )?;
                     builder.connect(cur_node, 0, n_trim, 0)?;
                     cur_node = n_trim;
                 }
 
+                if in_track.codec_id == CodecId::WavPack && in_hdr.format_name != "wv" {
+                    let bridge = builder.add_probed_audio_ops(
+                        dec_contract.clone(),
+                        enc_contract.clone(),
+                        req.strict
+                            || (out_codec_id == CodecId::WavPack
+                                && dst_sr == ap.sample_rate
+                                && enc_contract.channel_layout == dec_contract.channel_layout),
+                    )?;
+                    builder.connect(cur_node, 0, bridge, 0)?;
+                    cur_node = bridge;
+                }
                 let n_enc = builder.add_encoder(
                     encoder,
                     PortContract::Audio(enc_contract),
@@ -3118,7 +3143,7 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" => mt == MediaType::Audio,
+        "wav" | "au" | "wv" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3157,6 +3182,13 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
+    if codec == CodecId::WavPack {
+        return match src.packed() {
+            SampleFormat::F64 => SampleFormat::F32,
+            SampleFormat::S64 => SampleFormat::S32,
+            packed => packed,
+        };
+    }
     wedeo::codecs::pcm::codec_id_to_sample_format(codec).unwrap_or(src)
 }
 

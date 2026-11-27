@@ -456,7 +456,7 @@ static SYMPHONIA_DECODER_DESCRIPTORS: &[DecoderDescriptor] = &[
         "flac_symphonia",
         "FLAC (Free Lossless Audio Codec) [symphonia]",
     ),
-    audio_desc(CodecId::WavPack, "wavpack_symphonia", "WavPack [symphonia]"),
+    audio_desc(CodecId::WavPack, "wavpack_symphonia", "WavPack [OxideAV]"),
     audio_desc(
         CodecId::Mp1,
         "mp1_symphonia",
@@ -597,6 +597,9 @@ impl DecoderFactory for SymphoniaDecoderFactory {
     }
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        if track.codec_id == CodecId::WavPack {
+            return Ok(Box::new(crate::wavpack::WvDecoder::new(track, ctx)?));
+        }
         Ok(Box::new(SymphoniaDecoderWrapper::new(track, ctx)?))
     }
 

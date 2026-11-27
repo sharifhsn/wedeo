@@ -726,6 +726,8 @@ pub struct AudioOpsNode {
     inputs: [PortContract; 1],
     outputs: [PortContract; 1],
     internal_pool: Arc<BufferPool>,
+    strict_input: bool,
+    saw_input: bool,
 }
 
 impl AudioOpsNode {
@@ -740,6 +742,8 @@ impl AudioOpsNode {
             inputs,
             outputs,
             internal_pool: BufferPool::new(),
+            strict_input: false,
+            saw_input: false,
         })
     }
 
@@ -773,20 +777,35 @@ impl GraphNode for AudioOpsNode {
                 "AudioOpsNode expects MediaUnit::Audio",
             ));
         };
-        if block.format != self.ops.src.format
+        let changed = block.format != self.ops.src.format
             || block.sample_rate != self.ops.src.sample_rate
-            || block.channel_layout != self.ops.src.channel_layout
-        {
+            || block.channel_layout != self.ops.src.channel_layout;
+        if changed || (self.strict_input && !self.saw_input) {
             let actual_src = AudioContract {
                 format: block.format,
                 sample_rate: block.sample_rate,
                 channel_layout: block.channel_layout.clone(),
                 frame_size: self.ops.src.frame_size,
             };
-            let rebuilt = AudioOpList::build(actual_src, self.ops.dst.clone())?;
-            self.compiled = CompiledAudioOps::compile(&rebuilt)?;
-            self.ops = rebuilt;
+            if self.strict_input {
+                let loss = classify_audio_conversion_loss(&actual_src, &self.ops.dst);
+                if !loss.is_empty() {
+                    return Err(Error::invalid_argument(
+                        "audio_ops_node",
+                        format!(
+                            "strict mode rejected decoded audio conversion: {}",
+                            loss.join(", ")
+                        ),
+                    ));
+                }
+            }
+            if changed {
+                let rebuilt = AudioOpList::build(actual_src, self.ops.dst.clone())?;
+                self.compiled = CompiledAudioOps::compile(&rebuilt)?;
+                self.ops = rebuilt;
+            }
         }
+        self.saw_input = true;
         let blocks = self.compiled.process(block, &self.internal_pool)?;
         Ok(blocks
             .into_iter()
@@ -1612,6 +1631,19 @@ impl GraphBuilder {
         backend: &dyn SwsBackend,
     ) -> Result<NodeId> {
         let node = SwsNode::with_backend(ops, backend)?;
+        Ok(self.add_node(Box::new(node)))
+    }
+
+    /// Add an audio bridge even when container hints match. Some containers
+    /// reveal the actual integer/float format only in the compressed packet.
+    pub fn add_probed_audio_ops(
+        &mut self,
+        src: AudioContract,
+        dst: AudioContract,
+        strict: bool,
+    ) -> Result<NodeId> {
+        let mut node = AudioOpsNode::new(AudioOpList::build(src, dst)?)?;
+        node.strict_input = strict;
         Ok(self.add_node(Box::new(node)))
     }
 

@@ -103,7 +103,47 @@ impl MkvDemuxer {
             pending_packets: VecDeque::new(),
         };
         demuxer.read_container_header()?;
+        demuxer.probe_wavpack_tracks()?;
         Ok(demuxer)
+    }
+
+    // Matroska BitDepth cannot distinguish 32-bit integers from IEEE floats.
+    // Inspect the coded flags before a transcode chooses its encoder format.
+    // Keep lookahead bounded for delayed tracks and replay everything on pipes.
+    fn probe_wavpack_tracks(&mut self) -> Result<()> {
+        let mut waiting: Vec<_> = self
+            .header
+            .tracks
+            .iter()
+            .filter(|t| t.codec_id == CodecId::WavPack)
+            .map(|t| t.id)
+            .collect();
+        let mut replay = VecDeque::new();
+        let mut bytes = 0;
+        while !waiting.is_empty() && replay.len() < 128 && bytes < 8 * 1024 * 1024 {
+            let RecvStatus::Ready(packet) = self.read_packet()? else {
+                break;
+            };
+            if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
+                let h = wedeo_syntax::wavpack::Header::parse(packet.data.data())?;
+                if h.frames != 0 {
+                    let track = &mut self.header.tracks[packet.track_id.0 as usize];
+                    if let StreamParams::Audio(a) = &mut track.params {
+                        let signal = wedeo_syntax::wavpack::Signal::parse(packet.data.data())?;
+                        a.format = signal.format();
+                        a.sample_rate = signal.rate;
+                        a.channel_layout = signal.layout();
+                        a.bits_per_coded_sample = h.bytes_per_sample() * 8;
+                    }
+                    waiting.swap_remove(i);
+                }
+            }
+            bytes += packet.len();
+            replay.push_back(packet);
+        }
+        replay.append(&mut self.pending_packets);
+        self.pending_packets = replay;
+        Ok(())
     }
 
     /// Expose the parsed `Cues` table for inspection and testing.
@@ -1325,11 +1365,20 @@ impl MkvDemuxer {
                 }
             };
 
-            let mut pkt = Packet::new(
-                Buffer::from_slice(&frame_payload[range]),
-                track.track_id,
-                track.time_base,
-            );
+            let desc = &self.header.tracks[track_idx];
+            let payload = &frame_payload[range];
+            let buffer = if desc.codec_id == CodecId::WavPack {
+                let audio = desc.params.audio().ok_or_else(|| {
+                    Error::invalid_data("mkv/demuxer", "WavPack audio track expected")
+                })?;
+                Buffer::from_slice(&wedeo_syntax::wavpack::from_matroska(
+                    payload,
+                    &audio.extradata,
+                )?)
+            } else {
+                Buffer::from_slice(payload)
+            };
+            let mut pkt = Packet::new(buffer, track.track_id, track.time_base);
             pkt.pts = pts;
             pkt.dts = dts;
             pkt.duration = per_frame_dur;
