@@ -103,19 +103,19 @@ impl MkvDemuxer {
             pending_packets: VecDeque::new(),
         };
         demuxer.read_container_header()?;
-        demuxer.probe_wavpack_tracks()?;
+        demuxer.probe_audio_tracks()?;
         Ok(demuxer)
     }
 
-    // Matroska BitDepth cannot distinguish 32-bit integers from IEEE floats.
+    // WavPack integer/float precision and AC-3 speaker assignments live in coded headers.
     // Inspect the coded flags before a transcode chooses its encoder format.
     // Keep lookahead bounded for delayed tracks and replay everything on pipes.
-    fn probe_wavpack_tracks(&mut self) -> Result<()> {
+    fn probe_audio_tracks(&mut self) -> Result<()> {
         let mut waiting: Vec<_> = self
             .header
             .tracks
             .iter()
-            .filter(|t| t.codec_id == CodecId::WavPack)
+            .filter(|t| matches!(t.codec_id, CodecId::WavPack | CodecId::Ac3))
             .map(|t| t.id)
             .collect();
         let mut replay = VecDeque::new();
@@ -125,17 +125,29 @@ impl MkvDemuxer {
                 break;
             };
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
-                let h = wedeo_syntax::wavpack::Header::parse(packet.data.data())?;
-                if h.frames != 0 {
-                    let track = &mut self.header.tracks[packet.track_id.0 as usize];
-                    if let StreamParams::Audio(a) = &mut track.params {
-                        let signal = wedeo_syntax::wavpack::Signal::parse(packet.data.data())?;
-                        a.format = signal.format();
-                        a.sample_rate = signal.rate;
-                        a.channel_layout = signal.layout();
-                        a.bits_per_coded_sample = h.bytes_per_sample() * 8;
+                let track = &mut self.header.tracks[packet.track_id.0 as usize];
+                if let StreamParams::Audio(a) = &mut track.params {
+                    if track.codec_id == CodecId::Ac3 {
+                        let header = wedeo_syntax::ac3::Header::parse(packet.data.data())?;
+                        let config = header.config.params();
+                        a.format = config.format;
+                        a.frame_size = config.frame_size;
+                        a.sample_rate = config.sample_rate;
+                        a.channel_layout = config.channel_layout;
+                        a.extradata = config.extradata;
+                        a.bit_rate = config.bit_rate;
+                        waiting.swap_remove(i);
+                    } else {
+                        let h = wedeo_syntax::wavpack::Header::parse(packet.data.data())?;
+                        if h.frames != 0 {
+                            let signal = wedeo_syntax::wavpack::Signal::parse(packet.data.data())?;
+                            a.format = signal.format();
+                            a.sample_rate = signal.rate;
+                            a.channel_layout = signal.layout();
+                            a.bits_per_coded_sample = h.bytes_per_sample() * 8;
+                            waiting.swap_remove(i);
+                        }
                     }
-                    waiting.swap_remove(i);
                 }
             }
             bytes += packet.len();
@@ -341,8 +353,15 @@ impl MkvDemuxer {
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks =
-                    (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64;
+                ts.default_duration_ticks = if desc.codec_id == CodecId::Ac3 {
+                    rescale_q(
+                        ts.default_duration_ticks,
+                        Rational::new(1, 1_000_000_000),
+                        self.segment_time_base,
+                    )
+                } else {
+                    (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
+                };
             }
         }
 
@@ -703,8 +722,20 @@ impl MkvDemuxer {
                 a.frame_size = frame_size;
                 a.bits_per_coded_sample = bit_depth;
                 if codec_delay_ns > 0 {
-                    a.initial_padding =
-                        ((codec_delay_ns as u128 * u128::from(final_rate)) / 1_000_000_000) as u32;
+                    let round = if codec_id == CodecId::Ac3 {
+                        500_000_000
+                    } else {
+                        0
+                    };
+                    a.initial_padding = ((u128::from(codec_delay_ns) * u128::from(final_rate)
+                        + round)
+                        / 1_000_000_000) as u32;
+                    if codec_id == CodecId::Ac3 && a.initial_padding != 0 {
+                        pending_side_data.push(SideData::SampleTrim {
+                            skip_start: a.initial_padding,
+                            skip_end: 0,
+                        });
+                    }
                 }
                 let _ = seek_preroll_ns;
                 a.extradata = codec_private;
@@ -1594,7 +1625,19 @@ impl Demuxer for MkvDemuxer {
         self.pending_packets.clear();
         self.in_cluster = false;
         self.cluster_end = None;
-        for t in &mut self.tracks {
+        for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
+            if desc.codec_id == CodecId::Ac3
+                && let Some(a) = desc.params.audio()
+            {
+                t.pending_side_data
+                    .retain(|s| !matches!(s, SideData::SampleTrim { .. }));
+                if Some(seek_pos) == self.first_cluster_offset && a.initial_padding > 0 {
+                    t.pending_side_data.push(SideData::SampleTrim {
+                        skip_start: a.initial_padding,
+                        skip_end: 0,
+                    });
+                }
+            }
             t.last_max_pts = None;
             t.saw_reordering = false;
         }

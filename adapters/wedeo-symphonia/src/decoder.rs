@@ -499,6 +499,7 @@ const fn audio_desc(
 }
 
 static SYMPHONIA_DECODER_DESCRIPTORS: &[DecoderDescriptor] = &[
+    audio_desc(CodecId::Ac3, "ac3", "Dolby Digital [OxideAV]"),
     // Compressed & lossless codecs
     audio_desc(
         CodecId::Aac,
@@ -657,6 +658,9 @@ impl DecoderFactory for SymphoniaDecoderFactory {
     }
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        if track.codec_id == CodecId::Ac3 {
+            return Ok(Box::new(crate::ac3::Ac3Decoder::new(track, ctx)));
+        }
         if track.codec_id == CodecId::WavPack {
             return Ok(Box::new(crate::wavpack::WvDecoder::new(track, ctx)?));
         }

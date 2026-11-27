@@ -354,6 +354,9 @@ impl Mp4Demuxer {
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
                 ap.bits_per_coded_sample = u32::from(stsd.sample_size);
+                if codec_id == CodecId::Ac3 && !stsd.extradata.is_empty() {
+                    ap = wedeo_syntax::ac3::Config::from_dac3(&stsd.extradata)?.params();
+                }
                 if codec_id == CodecId::AdpcmImaQt {
                     ap.frame_size = 64;
                     ap.block_align = 34 * u32::from(ch);
@@ -780,7 +783,7 @@ impl Demuxer for Mp4Demuxer {
             // Interior timestamp rounding is not an instruction to discard PCM.
             if !self.is_fragmented && track.current_sample == track.samples.len() {
                 let desc = &self.header.tracks[track_idx];
-                if desc.codec_id == CodecId::Aac
+                if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
                     && let Some(audio) = desc.params.audio()
                     && audio.frame_size > 0
                     && audio.sample_rate > 0

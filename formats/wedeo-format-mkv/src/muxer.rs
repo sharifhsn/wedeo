@@ -429,7 +429,14 @@ impl Muxer for MkvMuxer {
                             "audio track sample_rate and channels must be non-zero",
                         ));
                     }
-                    if !a.extradata.is_empty() {
+                    if track.codec_id == CodecId::Ac3 && a.sample_rate > 0 {
+                        write_uint_element(
+                            &mut entry,
+                            DEFAULT_DURATION,
+                            1_000_000_000u64 * 1536 / u64::from(a.sample_rate),
+                        );
+                    }
+                    if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
                     if a.initial_padding > 0 {
@@ -811,6 +818,9 @@ fn normalize_packet_payload(
     length_size: Option<u8>,
     data: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if codec_id == CodecId::Ac3 {
+        return wedeo_syntax::ac3::Header::parse(data)?.canonical(data);
+    }
     if codec_id == CodecId::WavPack {
         return Ok(std::borrow::Cow::Owned(wedeo_syntax::wavpack::to_matroska(
             data,

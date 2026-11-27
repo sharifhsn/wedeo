@@ -423,3 +423,30 @@ MOV sample clocks and actual decoded audio against the pinned FFmpeg build.
 It includes raw packet copies, CAF priming across block boundaries, short
 endings, seekable and streamed inputs, and invalid step indices. Producing CAF,
 fragmented IMA4 MOV, and arbitrary multisegment edits remain outside this gate.
+
+## Dolby Digital (AC-3)
+
+The native CLI reads base AC-3 from standalone files or stdin, Matroska, and
+MP4/MOV. For decoded PCM and packet-preserving container changes:
+
+```sh
+wedeo ffmpeg -i soundtrack.ac3 -c:a pcm_f32le decoded.wav
+wedeo ffmpeg -i soundtrack.ac3 -c copy presentation.mp4
+wedeo ffmpeg -i presentation.mp4 -c copy restored.ac3
+```
+
+The decoder emits native-rate planar binary32 in speaker order, checks both
+syncframe CRC regions, and drains overlap state through each coded frame.
+OxideAV provides the bitstream information parser, bit reader, decoder state,
+tables, CRC and inverse transforms. The base audio block implementation adapts
+its private stages for FFmpeg-compatible dither, coupling, dequantization,
+windowing and strict error handling. The source attribution and MIT license
+are in the adapter. No external media executable is invoked by Wedeo.
+
+The process gate compares full sample arrays, speaker-specific signals, clocks
+and packet payloads across three sample rates and seven channel layouts. It
+also covers swapped 16-bit word order, input pipes, seeking, the start and tail
+of a container edit, a corrupt CRC and a truncated final frame. Standalone
+packet copy preserves the source byte order. MOV and Matroska output use
+canonical syncframe byte order. Pulse-coded audio to AC-3 encoding, E-AC-3 and
+all AC-3 syntax variants remain outside the qualified decode and remux scope.

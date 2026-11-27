@@ -745,3 +745,48 @@ fn ima4_seek_resets_implicit_predictor_bits_and_drains_the_suffix() {
         assert_eq!(&got, expected);
     }
 }
+
+#[test]
+fn ac3_reader_seeks_to_a_syncframe_and_resets_overlap_and_dither() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let wav = generate_base_wav(dir, "source.wav", 48000, 2);
+    let raw = dir.join("source.ac3");
+    transcode_fixture(&wav, &raw, &["-c:a", "ac3", "-b:a", "192k"]);
+    let bytes = std::fs::read(&raw).unwrap();
+    // 48 kHz, 192 kb/s encodes 768 bytes per 1,536 sample frames.
+    assert!(bytes.len() > 4 * 768 && bytes.len().is_multiple_of(768));
+    let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &raw).unwrap();
+    let suffix = dir.join("suffix.ac3");
+    for (tick, backward, first) in [(2 * 2880 + 1, true, 2), (2880 + 1, false, 2), (0, true, 0)] {
+        reader
+            .seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(tick),
+                time_base: Rational::new(1, 90000),
+                backward,
+            })
+            .unwrap();
+        std::fs::write(&suffix, &bytes[first * 768..]).unwrap();
+        let expected = decode_ffmpeg_oracle_raw(&suffix, "f32le", "pcm_f32le");
+        let mut peak = 0.0_f32;
+        let mut offset = 0;
+        let mut blocks = 0;
+        while let Some(block) = reader.next_block().unwrap() {
+            assert_eq!(block.pts.get(), Some(((first + blocks) * 2880) as i64));
+            assert_eq!(block.format, SampleFormat::F32Planar);
+            assert_eq!(block.nb_samples, 1536);
+            for n in 0..1536 {
+                for plane in &block.planes {
+                    let got = f32::from_ne_bytes(plane.data()[n * 4..][..4].try_into().unwrap());
+                    let reference = f32::from_le_bytes(expected[offset..][..4].try_into().unwrap());
+                    peak = peak.max((got - reference).abs());
+                    offset += 4;
+                }
+            }
+            blocks += 1;
+        }
+        assert_eq!(offset, expected.len());
+        assert!(peak < 3.0e-6, "peak {peak}");
+    }
+}

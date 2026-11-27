@@ -3143,7 +3143,7 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
+        "wav" | "au" | "ac3" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {

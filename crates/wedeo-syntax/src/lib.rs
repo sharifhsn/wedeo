@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "ac3")]
+pub mod ac3;
 #[cfg(feature = "adpcm")]
 pub mod adpcm;
 #[cfg(feature = "alac")]

@@ -33,9 +33,9 @@ pub struct TrackState {
     pub channels: u16,
     pub bits_per_sample: u16,
     pub bit_rate: i64,
-    aac_frame_samples: u32,
+    audio_frame_samples: u32,
     first_audio_dts: Option<i64>,
-    last_aac_dts: Option<i64>,
+    last_audio_dts: Option<i64>,
     trailing_media_ticks: i64,
 
     pub extradata: Vec<u8>,
@@ -236,6 +236,15 @@ impl Muxer for Mp4Muxer {
         let mut has_audio = false;
 
         for (i, desc) in header.tracks.iter().enumerate() {
+            if self.fragmented
+                && desc.codec_id == CodecId::Ac3
+                && desc.params.audio().is_none_or(|a| a.extradata.is_empty())
+            {
+                return Err(Error::invalid_data(
+                    "mp4/muxer",
+                    "fragmented AC-3 needs dac3 before the first packet",
+                ));
+            }
             let ima4 = desc.codec_id == CodecId::AdpcmImaQt;
             if ima4 && self.fragmented {
                 return Err(Error::not_seekable(
@@ -337,13 +346,16 @@ impl Muxer for Mp4Muxer {
                 bits_per_sample,
                 bit_rate,
                 extradata,
-                aac_frame_samples: desc
+                audio_frame_samples: desc
                     .params
                     .audio()
-                    .filter(|a| desc.codec_id == CodecId::Aac && a.sample_rate == timescale)
+                    .filter(|a| {
+                        matches!(desc.codec_id, CodecId::Ac3 | CodecId::Aac)
+                            && a.sample_rate == timescale
+                    })
                     .map_or(0, |a| a.frame_size),
                 first_audio_dts: None,
-                last_aac_dts: None,
+                last_audio_dts: None,
                 trailing_media_ticks: 0,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
@@ -420,12 +432,12 @@ impl Muxer for Mp4Muxer {
             .get()
             .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
         let track = &mut self.tracks[track_idx];
-        let samples = i64::from(track.aac_frame_samples);
+        let samples = i64::from(track.audio_frame_samples);
         let input_dts = pkt.dts.get().or(pkt.pts.get());
         if samples > 0
-            && let (Some(ts), Some(last)) = (input_dts, track.last_aac_dts)
+            && let (Some(ts), Some(last)) = (input_dts, track.last_audio_dts)
         {
-            dts = aac_sample_clock(
+            dts = audio_sample_clock(
                 ts,
                 pkt.time_base,
                 track_tb,
@@ -480,8 +492,8 @@ impl Muxer for Mp4Muxer {
         } else {
             duration
         };
-        if track.codec_id == CodecId::Aac {
-            if let Some(previous) = track.last_aac_dts {
+        if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) {
+            if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
                     .ok()
                     .filter(|&d| d > 0);
@@ -497,12 +509,27 @@ impl Muxer for Mp4Muxer {
                 }
             }
             track.first_audio_dts.get_or_insert(dts);
-            track.last_aac_dts = Some(dts);
+            track.last_audio_dts = Some(dts);
         }
+        let payload = pkt.data.data();
+        let canonical;
+        let data = if track.codec_id == CodecId::Ac3 {
+            let coded = wedeo_syntax::ac3::Header::parse(payload)?;
+            if coded.config.bsid > 8 {
+                return Err(Error::unsupported(
+                    "mp4/muxer",
+                    "half-rate AC-3 is undefined in ISO BMFF",
+                ));
+            }
+            if track.extradata.is_empty() {
+                track.extradata = coded.config.dac3().to_vec();
+            }
+            canonical = coded.canonical(payload)?;
+            canonical.as_ref()
+        } else {
+            payload
+        };
         let is_key = pkt.flags.contains(PacketFlags::KEY);
-        let data = pkt.data.as_slice().ok_or_else(|| {
-            Error::invalid_argument("mp4/muxer", "packet data must be CPU-accessible")
-        })?;
 
         if self.fragmented {
             let is_video_key = self.tracks[track_idx].media_type == MediaType::Video && is_key;
@@ -676,7 +703,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
 
 // av_rescale_delta in libavutil/mathematics.c retains the expected next audio
 // sample when it lies inside the quantization interval of a coarse timestamp.
-fn aac_sample_clock(
+fn audio_sample_clock(
     ts: i64,
     input: Rational,
     output: Rational,
@@ -706,7 +733,7 @@ fn aac_sample_clock(
 }
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
-    if desc.codec_id == CodecId::Aac
+    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
         && desc.edit_list.is_empty()
         && let Some(audio) = desc.params.audio()
         && audio.sample_rate > 0

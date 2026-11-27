@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+mod ac3;
 mod aifc;
 pub mod channel_layout;
 pub mod codec_map;
@@ -40,6 +41,7 @@ use wedeo_core::Registry;
 /// **Important:** Call this function **after** native format and codec registrations so
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
+    ac3::register(reg);
     aifc::register(reg);
     reg.register_encoder(std::sync::Arc::new(ima4_encoder::Factory));
     wavpack::register(reg);
