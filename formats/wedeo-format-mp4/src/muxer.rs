@@ -887,6 +887,16 @@ impl Mp4Muxer {
                 } else {
                     end_trim
                 };
+            if track.codec_id == CodecId::Mp3
+                && samples > 0
+                && end_trim == samples
+                && let Some(previous) = track.last_dts
+            {
+                // A wholly discarded flush packet can overlap the preceding
+                // granule on the encoder clock. The MP4 edit already removes
+                // those samples; stts must still describe the coded window.
+                dts = dts.max(previous.saturating_add(samples));
+            }
             if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3) && samples > 0
             {
                 track.trailing_media_ticks = if end_trim == samples {

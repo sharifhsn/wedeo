@@ -12,8 +12,9 @@ use std::{collections::VecDeque, io::SeekFrom};
 use wedeo_core::*;
 
 pub const RATES: [u32; 9] = [44100, 48000, 32000, 22050, 24000, 16000, 11025, 12000, 8000];
-const DELAY: usize = 576 + lametag::DECODER_DELAY;
-const PRIMER: usize = 576 - lametag::ENCODER_DELAY;
+const GRANULE: usize = 576;
+const DELAY: usize = GRANULE + lametag::DECODER_DELAY;
+const PRIMER: usize = GRANULE - lametag::ENCODER_DELAY;
 const BANK_FRAMES: usize = 8;
 fn bad(e: impl std::fmt::Display) -> Error {
     Error::invalid_data("mp3", e.to_string())
@@ -188,12 +189,18 @@ impl Stream {
         }
         let spf = h.version.samples_per_frame() as i64;
         let mut p = Packet::new(Buffer::from_slice(data), self.id, self.tb);
-        p.pts = self
-            .origin
-            .checked_add(self.coded - DELAY as i64)
-            .unwrap_or(Timestamp::NONE);
+        let coded_start = self.coded - DELAY as i64;
+        p.duration = (self.input - coded_start).clamp(0, spf);
+        // ff_af_queue_remove timestamps a fully discarded postroll packet
+        // from the previous input block when the last removal spans both
+        // a complete PCM block and the short tail.
+        let start = if p.duration == 0 && self.input > spf {
+            coded_start - self.input % spf
+        } else {
+            coded_start
+        };
+        p.pts = self.origin.checked_add(start).unwrap_or(Timestamp::NONE);
         p.dts = p.pts;
-        p.duration = (self.input + DELAY as i64 - self.coded).clamp(0, spf);
         p.flags |= PacketFlags::KEY;
         if p.duration < spf {
             p.side_data.push(SideData::SampleTrim {
@@ -267,8 +274,10 @@ impl Encoder for Stream {
         }
         let Some(u) = u else {
             if !self.done && self.input > 0 {
-                let spf = self.head.version.samples_per_frame() as i64;
-                let end = (self.input + DELAY as i64).max(2 * spf);
+                // LAME flushes one granule of analysis delay and at least one
+                // granule of end padding. Decoder delay counts toward the
+                // playback trim, but does not determine the coded frame count.
+                let end = self.input + 2 * GRANULE as i64;
                 while self.submitted < end {
                     self.submit()?;
                 }

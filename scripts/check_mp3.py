@@ -22,8 +22,9 @@ def main():
     def read(path):
         return run(*ff, "-i", path, "-f", "f32le", "pipe:1")
 
-    def hashes(path):
-        data = run(args.oracle.with_name("ffprobe"), "-v", "error", "-select_streams", "a:0",
+    def hashes(path, fmt=None):
+        flags = ["-ignore_editlist", "1"] if fmt in ("mov", "mp4") else []
+        data = run(args.oracle.with_name("ffprobe"), "-v", "error", *flags, "-select_streams", "a:0",
                    "-show_entries", "packet=data_hash", "-show_data_hash", "sha256", "-of", "json", path)
         return [p["data_hash"] for p in json.loads(data)["packets"]]
 
@@ -34,6 +35,7 @@ def main():
             (8000, 4, 2713, [], "mp3"), (22050, 3, 7397, ["-b:a", "64k"], "matroska"),
             (44100, 3, 56037, ["-b:a", "128k"], "mp3"), (48000, 3, 24097, ["-q:a", "3"], "mp4"),
             (16000, 4, 9535, ["-reservoir", "0"], "mov"), (48000, 4, 1, [], "mp3"),
+            (8000, 4, 577, ["-strict", "-1"], "mp4"), (44100, 3, 9233, [], "mov"),
             (11025, 4, 3737, ["-strict", "-1"], "mp4"),
         ]:
             ch = mask.bit_count()
@@ -49,6 +51,18 @@ def main():
                 for k in range(ch):
                     assert snr(x[k::ch], y[k::ch]) > 16, (fmt, rate, k)
                     assert snr(y[k::ch], native[k::ch]) > 88, (fmt, rate, k)
+        # One audible sample can be followed by a whole padding-only packet.
+        # Copy the physical index and the exact edit, including from stdin.
+        source(wav, 16, 4, 1, 8000)
+        run(*wd, "-i", wav, "-c:a", "mp3", "-strict", "-1", "-f", "mp4", encoded)
+        original = hashes(encoded, "mp4")
+        assert len(original) == 3
+        audible = read(encoded)
+        assert len(audible) == 4
+        for fmt in ("mp3", "matroska", "mov", "mp4"):
+            run(*wd, "-i", "pipe:0", "-c", "copy", "-f", fmt, copied, data=encoded.read_bytes())
+            assert hashes(copied, fmt) == original, fmt
+            assert read(copied) == audible, fmt
         # Indexed MP3 data can contain a high-scoring HEVC start-code pattern.
         # A complete MPEG header and its following frame establish the format.
         audio = signal(44137, 44100, 2)

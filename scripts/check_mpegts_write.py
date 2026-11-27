@@ -78,6 +78,23 @@ def main():
         for index in range(2):
             assert decode(ff, native, index) == decode(ff, reference, index)
 
+        # Transport exposes every coded MP3 frame, including flush packets
+        # which a gapless file discards. Compare explicit PES clocks and
+        # drain both decoders at both MPEG granule sizes.
+        short = root/"short.wav"
+        fields = ["-show_entries", "packet=pts,dts,duration", "-of", "json"]
+        for rate in (8000, 22050, 44100):
+            frame = 576 if rate < 32000 else 1152
+            for n in (1, 47, 48, frame, frame + 1, 8 * frame + 17):
+                source(short, 16, 4, n, rate)
+                clocks = []
+                for tool, out in ((ff, reference), (wd, native)):
+                    run(*tool, "-i", short, "-c:a", "libmp3lame", "-muxdelay", "0", out)
+                    clocks.append(json.loads(run(*fp, *fields, out))["packets"])
+                assert clocks[0] == clocks[1], (rate, n)
+                expected = len(clocks[0]) * frame * 2
+                assert len(decode(ff, native)) == len(decode(wd, native)) == len(decode(ff, reference)) == expected
+
         for codec in ("mp2", "mp3", "ac3", "eac3", "dependent"):
             if codec == "dependent":
                 raw = repo/"tests/wedeo-oracle/data/eac3_71_tones.eac3"

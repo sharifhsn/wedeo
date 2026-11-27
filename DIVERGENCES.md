@@ -731,7 +731,9 @@ wedeo ffmpeg -i input.mp3 -c copy output.mp4
 The `libmp3lame` CLI spelling selects Wedeo's Rust encoder. The analysis,
 quantization, Huffman coding and bit-reservoir assembly come from
 `rusty_mp3`. Wedeo bounds reservoir assembly to eight frames and drains
-the analysis and decoder delay at EOF. The reservoir operates on MPEG-1 CBR
+the coded analysis window at EOF. MPEG-TS and unindexed pipes expose every
+flush frame. Indexed outputs retain the playback trim, including a fully
+discarded final frame. The reservoir operates on MPEG-1 CBR
 through 256 kb/s. VBR, MPEG-2/2.5 and 320 kb/s use independent access units.
 ABR and exhaustive option and perceptual equivalence remain open.
 

@@ -425,7 +425,7 @@ pub fn build(
     );
     // Resolve the visible stream map first. A physical copy branch may need a
     // second cursor over the same source as a decoded filtergraph input.
-    if matches!(out_fmt, "mp4" | "mov") && req.start_sec.is_none() && req.duration_sec.is_none() {
+    if req.start_sec.is_none() && req.duration_sec.is_none() {
         let mut aliases = BTreeMap::new();
         let mut audio = 0;
         for (position, i, p) in &mut physical {
@@ -435,7 +435,10 @@ pub fn build(
             }
             let ordinal = audio + outputs.iter().filter(|(pos, _)| pos <= position).count();
             audio += 1;
-            if req.audio_encoder(ordinal) == Some("copy") && clip(&spec.inputs[*i])?.is_none() {
+            if crate::ops::stores_audio_edits(out_fmt, track)
+                && req.audio_encoder(ordinal) == Some("copy")
+                && clip(&spec.inputs[*i])?.is_none()
+            {
                 let key = (*i, *p);
                 let alias = match aliases.entry(key) {
                     std::collections::btree_map::Entry::Occupied(e) => *e.get(),

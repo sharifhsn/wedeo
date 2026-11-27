@@ -316,6 +316,7 @@ struct Mp4TrackState {
     probe_audio: bool,
     audio_edit_end: Option<i64>,
     verify_edit_end: Option<usize>,
+    mp3_postroll: Option<SampleEntry>,
     pcm_indexed: bool,
     linear_pcm_width: Option<u32>,
     seek_skip: u32,
@@ -744,6 +745,11 @@ impl Mp4Demuxer {
                 None
             };
             let present_sequence = sequence.is_some() && purpose != DemuxPurpose::Verify;
+            // Preserve the index entry for a single fully discarded MPEG audio
+            // flush packet. Only a complete copy into a trim-aware container
+            // requests this entry; playback and FFprobe keep their edit view.
+            let final_entry = samples.last().copied();
+            let stored_count = samples.len();
             let verify_edit_end =
                 if sequence.is_none() && !is_fragmented && tps.is_audio() && tps.ctts.is_empty() {
                     apply_audio_edit(
@@ -755,6 +761,17 @@ impl Mp4Demuxer {
                 } else {
                     None
                 };
+            let mp3_postroll = final_entry.filter(|last| {
+                purpose == DemuxPurpose::Playback
+                    && matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
+                    && desc.single_media_edit().is_some_and(|(delay, edit)| {
+                        delay == 0
+                            && edit.duration > 0
+                            && last.dts >= edit.media_time.raw().saturating_add(edit.duration)
+                    })
+                    && !samples.is_empty()
+                    && samples.len() + 1 == stored_count
+            });
             let probe_audio = matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
                 || desc.codec_id == CodecId::Aac
                     && desc
@@ -797,6 +814,7 @@ impl Mp4Demuxer {
                 probe_audio,
                 audio_edit_end,
                 verify_edit_end,
+                mp3_postroll,
                 pcm_indexed,
                 linear_pcm_width,
                 seek_skip: 0,
@@ -1493,6 +1511,12 @@ impl Demuxer for Mp4Demuxer {
         let Some(t) = self.tracks.iter_mut().find(|t| t.track_id == id) else {
             return Err(Error::invalid_argument("mp4/remux", "unknown track"));
         };
+        if self.header.tracks[id.0 as usize].codec_id == CodecId::Mp3
+            && let Some(last) = t.mp3_postroll.take()
+        {
+            t.verify_edit_end = Some(t.samples.len());
+            std::sync::Arc::make_mut(&mut t.samples).push(last);
+        }
         if t.present_sequence
             && let Some(s) = &t.sequence
         {
@@ -1530,6 +1554,11 @@ impl Demuxer for Mp4Demuxer {
             .get(id.0 as usize)
             .ok_or_else(|| Error::invalid_argument("mp4/remux", "unknown track"))?;
         if !src.present_sequence {
+            // A decoder on the same port already consumes SampleTrim. A fully
+            // discarded final packet does not need a second playback cursor.
+            if src.mp3_postroll.is_some() {
+                self.preserve_track_edits(id)?;
+            }
             return Ok(None);
         }
         let mut track = src.clone();
