@@ -9,6 +9,7 @@ mod audio_layout;
 mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;
+mod ffprobe;
 mod flac_output;
 mod frame_rgb24;
 mod input_clock;
@@ -24,7 +25,7 @@ use std::process;
 
 use wedeo::{Error, Registry, Result, default_registry};
 
-use crate::ffmpeg_compat::{FfmpegResult, execute_ffmpeg, execute_ffprobe};
+use crate::ffmpeg_compat::{FfmpegResult, execute_ffmpeg};
 use crate::ops::{
     CutMode, CutReq, ExplainReq, InspectLevel, InspectReq, MuxReq, TranscodeReq,
     format_codecs_table, format_formats_table, parse_pixel_layout, parse_size, parse_timestamp_sec,
@@ -603,9 +604,7 @@ fn cmd_ffmpeg(reg: &Registry, args: &[String]) -> Result<()> {
 }
 
 fn cmd_ffprobe(reg: &Registry, args: &[String]) -> Result<()> {
-    let out = execute_ffprobe(reg, args)?;
-    print!("{out}");
-    Ok(())
+    ffprobe::run(reg, args, &mut std::io::stdout().lock())
 }
 
 fn cmd_install_shim(args: &[String]) -> Result<()> {

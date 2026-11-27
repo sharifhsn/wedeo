@@ -324,6 +324,7 @@ struct TrackState {
 
 /// Symphonia container demuxer owning its `ByteSource` cleanly via `WedeoMediaSource`.
 pub struct SymphoniaDemuxer {
+    elementary_mp3: bool,
     reader: Box<dyn FormatReader>,
     header: ContainerHeader,
     track_states: Vec<TrackState>,
@@ -446,11 +447,17 @@ impl SymphoniaDemuxer {
             tracks.push(desc);
         }
 
+        let elementary_mp3 = tracks.len() == 1
+            && tracks[0].codec_id == CodecId::Mp3
+            && magic.is_some_and(|m| {
+                m.starts_with(b"ID3") || rusty_mp3::header::FrameHeader::parse(m).is_ok()
+            });
         let mut header = ContainerHeader::new("symphonia");
         header.tracks = tracks;
         header.metadata = metadata;
 
         Ok(Self {
+            elementary_mp3,
             reader,
             header,
             track_states,
@@ -769,6 +776,21 @@ pub fn probe_symphonia(head: &[u8], ext: Option<&str>) -> u8 {
 /// Factory for the `"symphonia"` fallback audio demuxer.
 pub struct SymphoniaDemuxerFactory;
 
+impl SymphoniaDemuxerFactory {
+    pub(crate) fn open_report(
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        let reader = SymphoniaDemuxer::open(source, policy)?;
+        if reader.elementary_mp3 {
+            return Ok(Box::new(crate::mp3::PacketReader::new(
+                reader.reader.into_inner(),
+                reader.header,
+            )?));
+        }
+        Ok(Box::new(reader))
+    }
+}
 impl DemuxerFactory for SymphoniaDemuxerFactory {
     fn descriptor(&self) -> &DemuxerDescriptor {
         &SYMPHONIA_DEMUXER_DESCRIPTOR
@@ -776,6 +798,14 @@ impl DemuxerFactory for SymphoniaDemuxerFactory {
 
     fn probe(&self, head: &[u8], ext: Option<&str>) -> u8 {
         probe_symphonia(head, ext)
+    }
+
+    fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Self::open_report(source, policy)
     }
 
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {

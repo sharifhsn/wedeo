@@ -101,7 +101,7 @@ fn parse_sub_ts_ms(tok: &str) -> Option<i64> {
     Some(((h * 60 + m) * 60 + sec) * 1000 + ms)
 }
 
-fn try_open_text_subtitle_demuxer(
+pub(crate) fn try_open_text_subtitle_demuxer(
     path: &str,
     ext: Option<&str>,
 ) -> Result<Option<Box<dyn Demuxer>>> {
@@ -1175,6 +1175,17 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
     } else {
         open_demuxer_path(reg, &req.input, policy)?
     };
+    inspect_open(reg, req, &mut *demuxer, true)
+}
+
+/// Inspect a demuxer already opened by the caller. Packet reporters can use the
+/// same input afterwards, including when it is a forward-only pipe.
+pub(crate) fn inspect_open(
+    reg: &Registry,
+    req: &InspectReq,
+    demuxer: &mut dyn Demuxer,
+    inspect_tree: bool,
+) -> Result<InspectReport> {
     let hdr = demuxer.header().clone();
 
     let duration_sec = hdr.duration.and_then(|d| {
@@ -1210,7 +1221,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
         })
         .collect();
 
-    let container_ast = if Path::new(&req.input).is_file() {
+    let container_ast = if inspect_tree && Path::new(&req.input).is_file() {
         inspect_container_ast(&req.input, hdr.format_name)?
     } else {
         Vec::new()

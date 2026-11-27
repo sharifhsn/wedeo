@@ -430,6 +430,7 @@ fn find_adts_sync(buf: &[u8]) -> Option<usize> {
 
 /// Raw AAC ADTS framer implementing [`ElementaryFramer`] with exact `1024 / sample_rate` timing.
 pub struct AacAdtsFramer {
+    preserve_transport: bool,
     last_config: Option<(u8, u32, u8)>,
     last_pce: Vec<u8>,
 }
@@ -437,6 +438,7 @@ pub struct AacAdtsFramer {
 impl AacAdtsFramer {
     pub fn new() -> Self {
         Self {
+            preserve_transport: false,
             last_config: None,
             last_pce: Vec::new(),
         }
@@ -450,6 +452,10 @@ impl Default for AacAdtsFramer {
 }
 
 impl ElementaryFramer for AacAdtsFramer {
+    fn preserve_transport(&mut self) {
+        self.preserve_transport = true;
+    }
+
     fn format_name(&self) -> &'static str {
         "aac"
     }
@@ -615,7 +621,8 @@ impl ElementaryFramer for AacAdtsFramer {
     ) -> wedeo_core::Packet {
         use wedeo_core::{Buffer, Packet, SideData, TrackId};
         // The usual unprotected MPEG-4 VBR header is reproduced by the muxer.
-        if range.start == 7
+        if !self.preserve_transport
+            && range.start == 7
             && frame[1] == 0xf1
             && frame[2] & 2 == 0
             && frame[3] & 0x3c == 0

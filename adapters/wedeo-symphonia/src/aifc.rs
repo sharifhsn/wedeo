@@ -73,7 +73,11 @@ struct Reader {
 }
 
 impl Reader {
-    fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+    fn open(
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        packet_report: bool,
+    ) -> Result<Box<dyn Demuxer>> {
         let seekable = source.is_seekable();
         let mut source = Source(BufByteSource::new(source));
         let mut header = ContainerHeader::new("aiff");
@@ -92,7 +96,8 @@ impl Reader {
                     it.read_data(&chunk, &mut chan).map_err(aiff_error)?;
                     continue;
                 }
-                if info.sample_format != FileFormat::CompressedIma4
+                if !packet_report
+                    && info.sample_format != FileFormat::CompressedIma4
                     && legacy_pcm(info.comm_compression_type)
                 {
                     continue;
@@ -123,6 +128,7 @@ impl Reader {
         };
         let layout = wedeo_syntax::apple_channels::read(&chan, info.channels as u32);
         if seekable
+            && !packet_report
             && info.sample_format != FileFormat::CompressedIma4
             && legacy_pcm(info.comm_compression_type)
         {
@@ -321,8 +327,15 @@ impl DemuxerFactory for Factory {
         // streams retain Symphonia's packet reader and container metadata.
         95
     }
+    fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Reader::open(source, policy, true)
+    }
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Reader::open(source, policy)
+        Reader::open(source, policy, false)
     }
 }
 pub(super) fn register(reg: &mut Registry) {

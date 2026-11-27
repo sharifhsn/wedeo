@@ -405,16 +405,17 @@ impl MkvDemuxer {
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks = if matches!(
-                    desc.codec_id,
-                    CodecId::Alac
-                        | CodecId::Aac
-                        | CodecId::Ac3
-                        | CodecId::Eac3
-                        | CodecId::Flac
-                        | CodecId::AdpcmMs
-                        | CodecId::AdpcmImaWav
-                ) {
+                ts.default_duration_ticks = if desc.params.video().is_some()
+                    || matches!(
+                        desc.codec_id,
+                        CodecId::Alac
+                            | CodecId::Aac
+                            | CodecId::Ac3
+                            | CodecId::Eac3
+                            | CodecId::Flac
+                            | CodecId::AdpcmMs
+                            | CodecId::AdpcmImaWav
+                    ) {
                     rescale_q(
                         ts.default_duration_ticks,
                         Rational::new(1, 1_000_000_000),
@@ -1613,8 +1614,8 @@ impl MkvDemuxer {
         Ok(())
     }
 
-    fn parse_block_group(&mut self, group_pos: u64, end_pos: u64) -> Result<()> {
-        let mut block_bytes: Option<Vec<u8>> = None;
+    fn parse_block_group(&mut self, end_pos: u64) -> Result<()> {
+        let mut block_bytes = None;
         let mut block_duration: Option<i64> = None;
         let mut has_reference_block = false;
         let mut discard_padding_ns: Option<i64> = None;
@@ -1625,7 +1626,7 @@ impl MkvDemuxer {
             };
             match child.id {
                 BLOCK => {
-                    block_bytes = Some(read_bytes(&mut self.io, child.size)?);
+                    block_bytes = Some((child.data_offset, read_bytes(&mut self.io, child.size)?));
                 }
                 BLOCK_DURATION => {
                     block_duration = Some(read_uint(&mut self.io, child.size)? as i64);
@@ -1641,9 +1642,9 @@ impl MkvDemuxer {
             }
         }
 
-        if let Some(data) = block_bytes {
+        if let Some((block_pos, data)) = block_bytes {
             self.parse_and_enqueue_block(
-                group_pos,
+                block_pos,
                 &data,
                 false,
                 block_duration,
@@ -1691,14 +1692,7 @@ impl Demuxer for MkvDemuxer {
                 }
                 SIMPLE_BLOCK => {
                     let data = read_bytes(&mut self.io, hdr.size)?;
-                    self.parse_and_enqueue_block(
-                        hdr.header_offset,
-                        &data,
-                        true,
-                        None,
-                        false,
-                        None,
-                    )?;
+                    self.parse_and_enqueue_block(hdr.data_offset, &data, true, None, false, None)?;
                 }
                 BLOCK_GROUP => {
                     if hdr.size == SIZE_UNKNOWN {
@@ -1707,7 +1701,7 @@ impl Demuxer for MkvDemuxer {
                             "BlockGroup with unknown size",
                         ));
                     }
-                    self.parse_block_group(hdr.header_offset, hdr.data_offset + hdr.size)?;
+                    self.parse_block_group(hdr.data_offset + hdr.size)?;
                 }
                 EBML_VOID | EBML_CRC32 => {
                     skip_element(&mut self.io, hdr.size)?;

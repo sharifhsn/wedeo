@@ -9,7 +9,7 @@ The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `li
 
 `scripts/check_raw_pcm.py` compares the full signed 16-bit input ramp, arbitrary coded bytes, full-width decoded samples, file and pipe paths, and partial-frame process exits with FFmpeg. The VIDC encoder matches FFmpeg's table, which uses only five output byte values across that ramp. Stream copy preserves all 256 possible source codewords.
 
-The FFprobe-compatible CLI reports raw stream metadata. Its packet-reporting and codec-side `-ar` timestamp behavior still differ from FFprobe. Use the demuxer option `-sample_rate` for raw stream metadata comparisons.
+The FFprobe-compatible CLI streams packet records and hashes. On raw PCM, `-sample_rate` sets the stream clock while codec-side `-ar` sets the sample rate used to interpret the bytes. `scripts/check_ffprobe_packets.py` exercises files, nonseekable pipes, partial frames, selected streams, and the two clocks. Packet grouping and gapless side data still differ on some edited, multichannel and very short container tracks. Packet counts and decoded frame counts are separate measurements. Native `inspect --decoded-proof` provides decoded track receipts.
 
 ## Channel Detection
 

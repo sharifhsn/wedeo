@@ -76,6 +76,18 @@ impl DemuxerFactory for Factory {
         }
         0
     }
+    fn probe_for_report(&self, b: &[u8], ext: Option<&str>) -> u8 {
+        // The page reader retains the file position, including with single-stream Opus.
+        if b.starts_with(b"OggS\0")
+            && b.get(5).is_some_and(|flags| flags & 2 != 0)
+            && let Some(&n) = b.get(26)
+            && b.get(27 + n as usize..35 + n as usize) == Some(b"OpusHead")
+        {
+            100
+        } else {
+            self.probe(b, ext)
+        }
+    }
     fn open(&self, src: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         Ok(Box::new(Reader::new(src)?))
     }

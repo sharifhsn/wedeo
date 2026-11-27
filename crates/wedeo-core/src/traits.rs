@@ -48,7 +48,19 @@ pub trait DemuxerFactory: Send + Sync {
     fn descriptor(&self) -> &DemuxerDescriptor;
     /// Return confidence score in `0..=100` (`0` = no match, `100` = definite match).
     fn probe(&self, head: &[u8], ext: Option<&str>) -> u8;
+    /// Some readers expose file packet positions in addition to decoded timelines.
+    fn probe_for_report(&self, head: &[u8], ext: Option<&str>) -> u8 {
+        self.probe(head, ext)
+    }
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>>;
+    /// Open for packet inspection, retaining transport framing and file interleaving.
+    fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open(source, policy)
+    }
     fn options(&self) -> &'static [OptionSchema] {
         &[]
     }

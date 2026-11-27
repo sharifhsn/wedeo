@@ -638,10 +638,111 @@ impl DemuxerFactory for Input {
             65
         }
     }
+    fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        if self.indexed {
+            super::demuxer::SymphoniaDemuxerFactory::open_report(source, policy)
+        } else {
+            self.open(source, policy)
+        }
+    }
     fn open(&self, s: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         if self.indexed {
             return Ok(Box::new(super::demuxer::SymphoniaDemuxer::open(s, policy)?));
         }
         Ok(Box::new(super::raw_audio::Reader::<FrameHeader>::open(s)?))
+    }
+}
+
+/// Symphonia locates the first audio byte after ID3/Xing/VBRI and supplies the
+/// gapless metadata. Read Layer III frames at that cursor to expose file positions.
+pub(crate) struct PacketReader {
+    source: BufByteSource,
+    start_offset: u64,
+    header: ContainerHeader,
+    health: StreamHealth,
+    samples: i64,
+    samples_to_keep: Option<i64>,
+    skip: u32,
+}
+
+struct ProbedStream(symphonia::core::io::MediaSourceStream);
+impl std::io::Read for ProbedStream {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        std::io::Read::read(&mut self.0, dst)
+    }
+}
+impl ByteSource for ProbedStream {}
+impl PacketReader {
+    pub(crate) fn new(
+        source: symphonia::core::io::MediaSourceStream,
+        mut header: ContainerHeader,
+    ) -> Result<Self> {
+        header.format_name = "mp3";
+        let track = &mut header.tracks[0];
+        let audio = track
+            .params
+            .audio()
+            .ok_or_else(|| bad("missing audio parameters"))?;
+        let skip = audio.initial_padding;
+        let samples_to_keep = (audio.trailing_padding > 0 && track.duration > 0)
+            .then_some(track.duration + i64::from(skip));
+        let tb = Rational::new(1, 14_112_000);
+        track.duration = rescale_q(track.duration, track.time_base, tb);
+        track.start_time = Timestamp::new(rescale_q(i64::from(skip), track.time_base, tb));
+        track.time_base = tb;
+        header.duration = (track.duration > 0).then(|| rescale_q(track.duration, tb, TIME_BASE_Q));
+        header.start_time = track.start_time.rescale(tb, TIME_BASE_Q, Rounding::NearInf);
+        let start_offset = symphonia::core::io::ReadBytes::pos(&source);
+        Ok(Self {
+            start_offset,
+            source: BufByteSource::new(Box::new(ProbedStream(source))),
+            header,
+            health: StreamHealth::new(),
+            samples: 0,
+            samples_to_keep,
+            skip,
+        })
+    }
+}
+
+impl Demuxer for PacketReader {
+    fn header(&self) -> &ContainerHeader {
+        &self.header
+    }
+    fn health(&self) -> &StreamHealth {
+        &self.health
+    }
+    fn seek(&mut self, _: SeekTarget) -> Result<()> {
+        Err(Error::not_seekable("mp3/probe", "sequential packet reader"))
+    }
+    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        let Some((frame, mut pkt)) =
+            super::raw_audio::read_frame::<FrameHeader>(&mut self.source, None)?
+        else {
+            return Ok(RecvStatus::Eof);
+        };
+        pkt.pos = pkt.pos.and_then(|p| p.checked_add(self.start_offset));
+        let spf = frame.version.samples_per_frame() as i64;
+        let sample_tb = Rational::new(1, frame.sample_rate as i32);
+        pkt.pts = Timestamp::new(rescale_q(self.samples, sample_tb, pkt.time_base));
+        pkt.dts = pkt.pts;
+        pkt.duration = rescale_q(spf, sample_tb, pkt.time_base);
+        pkt.flags = PacketFlags::KEY;
+        let skip_start = if self.samples == 0 { self.skip } else { 0 };
+        self.samples += spf;
+        let skip_end = self
+            .samples_to_keep
+            .map_or(0, |end| (self.samples - end).clamp(0, spf) as u32);
+        if skip_start != 0 || skip_end != 0 {
+            pkt.side_data.push(SideData::SampleTrim {
+                skip_start,
+                skip_end,
+            });
+        }
+        Ok(RecvStatus::Ready(pkt))
     }
 }

@@ -66,7 +66,7 @@ pub(crate) fn id3_body(tag: &[u8]) -> Option<usize> {
         },
     )
 }
-fn read_frame<H: FrameInfo>(
+pub(crate) fn read_frame<H: FrameInfo>(
     src: &mut BufByteSource,
     mut metadata: Option<&mut Metadata>,
 ) -> Result<Option<(H, Packet)>> {

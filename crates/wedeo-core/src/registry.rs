@@ -39,9 +39,16 @@ impl Registry {
     /// Probe `head` bytes (and optional file extension without leading dot) across all
     /// registered demuxers. Highest strictly-positive score wins; registration order breaks ties.
     pub fn probe_demuxer(&self, head: &[u8], ext: Option<&str>) -> Option<&dyn DemuxerFactory> {
+        self.choose_demuxer(|f| f.probe(head, ext))
+    }
+
+    pub fn choose_demuxer(
+        &self,
+        score: impl Fn(&dyn DemuxerFactory) -> u8,
+    ) -> Option<&dyn DemuxerFactory> {
         let mut best: Option<(&dyn DemuxerFactory, u8)> = None;
         for f in &self.demuxers {
-            let score = f.probe(head, ext);
+            let score = score(f.as_ref());
             if score > 0 && best.is_none_or(|(_, best_score)| score > best_score) {
                 best = Some((f.as_ref(), score));
             }

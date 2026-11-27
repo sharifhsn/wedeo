@@ -1,0 +1,280 @@
+use super::{JsonValue, seconds};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+use wedeo::core::*;
+use wedeo::formats::wav::raw_pcm::RawPcm;
+
+pub(super) struct ProbeClock {
+    pub(super) output: Rational,
+    pub(super) duration: Option<i64>,
+    shift: i64,
+    media_start: i64,
+    cursor: i64,
+    pub(super) raw: bool,
+    matroska: bool,
+    reordered_pts: Vec<Option<i64>>,
+    vorbis_comments: bool,
+    first: bool,
+}
+
+impl ProbeClock {
+    pub(super) fn new(
+        format: &str,
+        t: &TrackDescriptor,
+        raw_clock_rate: Option<u32>,
+        size: Option<u64>,
+    ) -> Self {
+        let raw = RawPcm::named(format).is_some();
+        let output = if raw && let Some(rate) = raw_clock_rate {
+            Rational::new(1, rate as i32)
+        } else if format == "aac" {
+            Rational::new(1, 28_224_000)
+        } else {
+            t.time_base
+        };
+        let edit = t.single_media_edit();
+        let media_start = edit.map_or(0, |(_, e)| e.media_time.raw());
+        let delay = edit.map_or(0, |(d, _)| d);
+        let duration = if raw {
+            size.filter(|&n| n > 0).and_then(|n| {
+                let a = t.params.audio()?;
+                Some(rescale(
+                    n.try_into().ok()?,
+                    i64::from(output.den),
+                    i64::from(a.block_align) * i64::from(a.sample_rate),
+                ))
+            })
+        } else if let Some((d, e)) = edit {
+            Some(t.duration.min(d.saturating_add(e.duration)))
+        } else if format == "matroska" || t.duration <= 0 {
+            None
+        } else {
+            Some(t.duration)
+        };
+        let reorder = if format == "matroska" && t.codec_id == CodecId::H264 {
+            t.params
+                .video()
+                .and_then(|v| wedeo::syntax::h264::parse_avcc(&v.extradata).ok())
+                .and_then(|v| {
+                    v.sps
+                        .first()
+                        .and_then(|s| wedeo::syntax::h264::Sps::parse_nal(s).ok())
+                })
+                .filter(|s| s.vui.bitstream_restriction_flag)
+                .map_or(0, |s| s.num_reorder_frames.clamp(0, 16) as usize)
+        } else {
+            0
+        };
+        Self {
+            output,
+            duration,
+            shift: delay.saturating_sub(media_start),
+            media_start,
+            cursor: 0,
+            raw,
+            first: true,
+            matroska: format == "matroska",
+            reordered_pts: vec![None; reorder],
+            vorbis_comments: format == "ogg" && t.codec_id == CodecId::Vorbis,
+        }
+    }
+
+    pub(super) fn packet(
+        &mut self,
+        pkt: &Packet,
+        t: &TrackDescriptor,
+        index: usize,
+        hash: Option<&str>,
+        data: bool,
+    ) -> JsonValue {
+        let mut pts = pkt
+            .pts
+            .get()
+            .map(|ts| rescale_q(ts, pkt.time_base, self.output).saturating_add(self.shift));
+        let mut dts = pkt
+            .dts
+            .get()
+            .map(|ts| rescale_q(ts, pkt.time_base, self.output).saturating_add(self.shift));
+        let mut duration = rescale_q_rnd(
+            pkt.duration,
+            pkt.time_base,
+            self.output,
+            Rounding::Down,
+            false,
+        );
+        let mut bytes = pkt.data.data();
+        let mut pos = pkt.pos;
+        let mut flags = pkt.flags;
+        let (mut skip, mut discard) = (0, 0);
+        for side in &pkt.side_data {
+            match side {
+                SideData::SampleTrim {
+                    skip_start,
+                    skip_end,
+                } => {
+                    skip = skip.max(*skip_start);
+                    discard = discard.max(*skip_end);
+                }
+                SideData::OriginalAdtsFrame(original) => {
+                    bytes = original.data();
+                    pos = pos
+                        .and_then(|p| p.checked_sub(bytes.len().saturating_sub(pkt.len()) as u64));
+                    pts = Some(self.cursor);
+                    dts = pts;
+                    self.cursor = self.cursor.saturating_add(duration);
+                }
+                _ => {}
+            }
+        }
+        if self.raw {
+            // pcm_read_packet clears CORRUPT even for an incomplete last block.
+            flags.remove(PacketFlags::CORRUPT);
+            pts = (pkt.duration > 0).then_some(self.cursor);
+            dts = pts;
+            if pkt.duration > 0 {
+                // demux.c uses av_add_stable starting at RELATIVE_TS_BASE.
+                let base = i64::MAX - (1_i64 << 48);
+                let step = Rational::new(pkt.duration as i32, pkt.time_base.den);
+                let current = base.saturating_add(self.cursor);
+                if i64::from(step.num) * i64::from(self.output.den) >= i64::from(step.den) {
+                    let old = rescale_q(current, self.output, step);
+                    self.cursor = rescale_q(old.saturating_add(1), step, self.output)
+                        .saturating_sub(rescale_q(old, step, self.output))
+                        .saturating_add(self.cursor);
+                }
+            }
+        }
+        if self.media_start > 0 {
+            // mov_fix_index accumulates skip_samples in edit-list track ticks.
+            if self.first && t.params.audio().is_some() {
+                skip = self.media_start.clamp(0, i64::from(u32::MAX)) as u32;
+            }
+        }
+        if self.matroska
+            && duration == 0
+            && t.codec_id == CodecId::Aac
+            && let Some(a) = t.params.audio()
+        {
+            duration = rescale_q_rnd(
+                i64::from(a.frame_size),
+                Rational::new(1, a.sample_rate as i32),
+                self.output,
+                Rounding::Down,
+                false,
+            );
+        }
+        if !self.reordered_pts.is_empty() {
+            self.reordered_pts.push(pts);
+            self.reordered_pts.sort_unstable();
+            dts = self.reordered_pts.remove(0);
+        }
+        let vorbis_tags = self.first && self.vorbis_comments && !t.metadata.is_empty();
+        self.first = false;
+        let mut fields = vec![
+            (
+                "codec_type",
+                JsonValue::Str(t.params.media_type().to_string()),
+            ),
+            ("stream_index", JsonValue::Int(index as i64)),
+        ];
+        for (k, kt, ts) in [
+            ("pts", "pts_time", pts),
+            ("dts", "dts_time", dts),
+            (
+                "duration",
+                "duration_time",
+                (duration != 0).then_some(duration),
+            ),
+        ] {
+            fields.push((k, ts.map_or(JsonValue::Null, JsonValue::Int)));
+            fields.push((kt, ts.map_or(JsonValue::Null, |n| seconds(n, self.output))));
+        }
+        fields.push(("size", JsonValue::Str(bytes.len().to_string())));
+        fields.push((
+            "pos",
+            pos.map_or(JsonValue::Null, |n| JsonValue::Str(n.to_string())),
+        ));
+        fields.push((
+            "flags",
+            JsonValue::Str(
+                [
+                    (PacketFlags::KEY, 'K'),
+                    (PacketFlags::DISCARD, 'D'),
+                    (PacketFlags::CORRUPT, 'C'),
+                ]
+                .into_iter()
+                .map(|(f, c)| if flags.contains(f) { c } else { '_' })
+                .collect(),
+            ),
+        ));
+        if data {
+            fields.push(("data", JsonValue::Str(hex_dump(bytes))));
+        }
+        if let Some(hash) = hash {
+            let digest = match hash {
+                "SHA224" => format!("{:x}", Sha224::digest(bytes)),
+                "SHA384" => format!("{:x}", Sha384::digest(bytes)),
+                "SHA512" => format!("{:x}", Sha512::digest(bytes)),
+                _ => format!("{:x}", Sha256::digest(bytes)),
+            };
+            fields.push(("data_hash", JsonValue::Str(format!("{hash}:{digest}"))));
+        }
+        let mut side_data = Vec::new();
+        if vorbis_tags {
+            fields.push((
+                "tags",
+                JsonValue::Obj(
+                    t.metadata
+                        .iter()
+                        .map(|(k, v)| (k.into(), JsonValue::Str(v.into())))
+                        .collect(),
+                ),
+            ));
+            side_data.push(JsonValue::obj(vec![(
+                "side_data_type",
+                JsonValue::Str("Strings Metadata".into()),
+            )]));
+        }
+        if skip != 0 || discard != 0 {
+            let side = JsonValue::obj(vec![
+                ("side_data_type", JsonValue::Str("Skip Samples".into())),
+                ("skip_samples", JsonValue::Int(skip.into())),
+                ("discard_padding", JsonValue::Int(discard.into())),
+                ("skip_reason", JsonValue::Int(0)),
+                ("discard_reason", JsonValue::Int(0)),
+            ]);
+            side_data.push(side);
+        }
+        if !side_data.is_empty() {
+            fields.push(("side_data_list", JsonValue::Arr(side_data)));
+        }
+        JsonValue::obj(fields)
+    }
+}
+
+fn hex_dump(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut output = String::from("\n");
+    for (n, row) in bytes.chunks(16).enumerate() {
+        write!(output, "{:08x}: ", n * 16).unwrap();
+        for i in 0..16 {
+            if let Some(v) = row.get(i) {
+                write!(output, "{v:02x}").unwrap();
+            } else {
+                output.push_str("  ");
+            }
+            if i % 2 == 1 {
+                output.push(' ');
+            }
+        }
+        output.push(' ');
+        output.extend(row.iter().map(|&v| {
+            if (32..127).contains(&v) {
+                v as char
+            } else {
+                '.'
+            }
+        }));
+        output.push('\n');
+    }
+    output
+}

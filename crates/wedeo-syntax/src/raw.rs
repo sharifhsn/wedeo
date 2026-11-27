@@ -86,6 +86,9 @@ pub trait ElementaryFramer: Send {
         Packet::new(Buffer::from_slice(&frame[range]), TrackId(0), time_base)
     }
 
+    /// Keep original transport bytes for file-level packet inspection.
+    fn preserve_transport(&mut self) {}
+
     /// Reset internal parser state (used when seeking back to the start of a seekable source).
     fn reset(&mut self);
 }

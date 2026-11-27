@@ -284,6 +284,7 @@ impl Mp4TrackState {
 
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
 pub struct Mp4Demuxer {
+    probe_order: bool,
     replay: VecDeque<Packet>,
     ec3_units: VecDeque<Packet>,
     io: BufByteSource,
@@ -299,6 +300,13 @@ pub struct Mp4Demuxer {
 impl Mp4Demuxer {
     /// Open an MP4/MOV/M4A stream from a `Box<dyn ByteSource>`.
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
+        Self::open_with_order(source, policy, false)
+    }
+    fn open_with_order(
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        probe_order: bool,
+    ) -> Result<Self> {
         let mut io = BufByteSource::new(source);
         let mut movie_timescale = 1000u32;
         let mut movie_duration = 0u64;
@@ -675,6 +683,7 @@ impl Mp4Demuxer {
         }
 
         let mut demuxer = Self {
+            probe_order,
             replay: VecDeque::new(),
             ec3_units: VecDeque::new(),
             io,
@@ -949,21 +958,40 @@ impl Mp4Demuxer {
         loop {
             let mut best_track: Option<usize> = None;
             let mut best_key: i64 = i64::MAX;
+            let mut best_pos = u64::MAX;
 
             for (i, track) in self.tracks.iter().enumerate() {
                 let Some(sample) = track.next_entry() else {
                     continue;
                 };
                 let key = if seekable {
+                    let shift = if self.probe_order {
+                        self.header.tracks[i]
+                            .single_media_edit()
+                            .map_or(0, |(delay, edit)| {
+                                delay.saturating_sub(edit.media_time.raw())
+                            })
+                    } else {
+                        0
+                    };
                     rescale_q(
-                        sample.dts,
+                        sample.dts.saturating_add(shift),
                         Rational::new(1, track.timescale.max(1) as i32),
                         wedeo_core::TIME_BASE_Q,
                     )
                 } else {
                     sample.offset as i64
                 };
-                if key < best_key {
+                // mov_find_next_sample compares file positions inside a one-second
+                // DTS window. Decode graphs use the existing timestamp scheduler.
+                let earlier = if self.probe_order && seekable && key.abs_diff(best_key) <= 1_000_000
+                {
+                    sample.offset < best_pos
+                } else {
+                    key < best_key
+                };
+                if best_track.is_none() || earlier {
+                    best_pos = sample.offset;
                     best_key = key;
                     best_track = Some(i);
                 }
@@ -1064,10 +1092,11 @@ impl Mp4Demuxer {
                     || edit_end.is_some_and(|end| pts_val.saturating_add(pkt.duration) >= end))
             {
                 let desc = &self.header.tracks[track_idx];
-                if matches!(
+                if (matches!(
                     desc.codec_id,
                     CodecId::Aac | CodecId::Ac3 | CodecId::Mp3 | CodecId::Mp2
-                ) && let Some(audio) = desc.params.audio()
+                ) || (self.probe_order && desc.codec_id == CodecId::AdpcmImaQt))
+                    && let Some(audio) = desc.params.audio()
                     && audio.frame_size > 0
                     && audio.sample_rate > 0
                     && pkt.duration > 0
@@ -1075,7 +1104,8 @@ impl Mp4Demuxer {
                     let mut keep_ticks = pkt.duration;
                     if let Some((delay, edit)) = desc.single_media_edit()
                         && (matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
-                            || delay > 0)
+                            || delay > 0
+                            || self.probe_order)
                     {
                         // mov.c bounds the final packet in presentation time.
                         // On a delayed track the packet can start beyond the
@@ -1165,6 +1195,32 @@ impl Mp4Demuxer {
                     }
                 }
             }
+            if self.probe_order {
+                let desc = &self.header.tracks[track_idx];
+                if let Some((_, edit)) = desc.single_media_edit() {
+                    let start = edit.media_time.raw();
+                    if pts_val < start
+                        && (desc.params.audio().is_none()
+                            || desc.codec_id == CodecId::Vorbis
+                            || pts_val.saturating_add(pkt.duration) <= start)
+                    {
+                        pkt.flags.insert(PacketFlags::DISCARD);
+                    }
+                }
+                // AC-3 goes through the complete syncframe parser in libavformat.
+                if desc.codec_id == CodecId::Ac3
+                    && let Some(audio) = desc.params.audio()
+                    && audio.sample_rate > 0
+                {
+                    pkt.duration = wedeo_core::rescale_q_rnd(
+                        1536,
+                        Rational::new(1, audio.sample_rate as i32),
+                        pkt.time_base,
+                        wedeo_core::Rounding::Down,
+                        false,
+                    );
+                }
+            }
             if sample.is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
@@ -1200,7 +1256,11 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        if let Some(p) = self.ec3_units.pop_front() {
+        if let Some(mut p) = self.ec3_units.pop_front() {
+            // FFmpeg assigns the source position to the first parsed syncframe only.
+            if self.probe_order {
+                p.pos = None;
+            }
             return Ok(RecvStatus::Ready(p));
         }
         let p = if let Some(p) = self.replay.pop_front() {
@@ -1938,6 +1998,14 @@ impl DemuxerFactory for Mp4DemuxerFactory {
 
     fn probe(&self, head: &[u8], ext: Option<&str>) -> u8 {
         probe_mp4(head, ext)
+    }
+
+    fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Mp4Demuxer::open_with_order(source, policy, true)?))
     }
 
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {

@@ -43,9 +43,29 @@ impl ByteSource for PrefixedSource {
 /// and open the winning demuxer.
 pub fn open_demuxer(
     reg: &Registry,
+    source: Box<dyn ByteSource>,
+    ext: Option<&str>,
+    policy: ErrorPolicy,
+) -> Result<Box<dyn Demuxer>> {
+    open_detected(reg, source, ext, policy, false)
+}
+
+/// Open a source for packet reporting, retaining file offsets and transport bytes.
+pub fn open_packet_demuxer(
+    reg: &Registry,
+    source: Box<dyn ByteSource>,
+    ext: Option<&str>,
+    policy: ErrorPolicy,
+) -> Result<Box<dyn Demuxer>> {
+    open_detected(reg, source, ext, policy, true)
+}
+
+fn open_detected(
+    reg: &Registry,
     mut source: Box<dyn ByteSource>,
     ext: Option<&str>,
     policy: ErrorPolicy,
+    packet_report: bool,
 ) -> Result<Box<dyn Demuxer>> {
     let mut head = Vec::with_capacity(PROBE_BYTES);
     let mut buf = [0u8; 4096];
@@ -59,7 +79,12 @@ pub fn open_demuxer(
         }
     }
 
-    let factory = reg.probe_demuxer(&head, ext).ok_or_else(|| {
+    let factory = if packet_report {
+        reg.choose_demuxer(|f| f.probe_for_report(&head, ext))
+    } else {
+        reg.probe_demuxer(&head, ext)
+    }
+    .ok_or_else(|| {
         Error::not_found(
             "wedeo::open_demuxer",
             "no registered demuxer matched the input stream",
@@ -79,7 +104,11 @@ pub fn open_demuxer(
         })
     };
 
-    factory.open(rewound, policy)
+    if packet_report {
+        factory.open_for_probe(rewound, policy)
+    } else {
+        factory.open(rewound, policy)
+    }
 }
 
 /// Shared single-track demux + decode state machine backing [`crate::audio::AudioReader`]

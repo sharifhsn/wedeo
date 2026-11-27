@@ -55,6 +55,17 @@ After `-i`, the same option selects the output layout. For example,
 `-ch_layout stereo -c:a pcm_s16le` downmixes to stereo.
 `wedeo ffmpeg -layouts` lists the names and interleaved order.
 
+### Inspect audio packets
+
+The source-built CLI can report each encoded packet from one soundtrack. This prints the first five timestamps, durations, byte sizes and SHA-256 payload hashes as JSON.
+
+```sh
+wedeo ffprobe -select_streams a:0 -read_intervals '%+#5' \
+  -show_entries packet=pts,dts,duration,size,data_hash -show_data_hash SHA256 -of json input.m4a
+```
+
+Use `-count_packets -show_entries stream=index,time_base,nb_read_packets` for a per-stream count. Packet hashes cover compressed or PCM payloads in the input container.
+
 ### Select AAC quality
 
 The source-built CLI varies the AAC bitrate with the audio. A higher

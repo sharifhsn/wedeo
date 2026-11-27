@@ -10,7 +10,7 @@
 
 pub mod audio;
 mod reader;
-pub use reader::open_demuxer;
+pub use reader::{open_demuxer, open_packet_demuxer};
 pub mod video;
 
 pub use wedeo_core as core;
@@ -129,6 +129,16 @@ mod raw_demuxers {
                 return 15;
             }
             0
+        }
+
+        fn open_for_probe(
+            &self,
+            source: Box<dyn ByteSource>,
+            policy: ErrorPolicy,
+        ) -> Result<Box<dyn Demuxer>> {
+            let mut framer = F::default();
+            framer.preserve_transport();
+            Ok(Box::new(RawStreamDemuxer::open(source, framer, policy)?))
         }
 
         fn open(
