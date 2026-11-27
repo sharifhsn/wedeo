@@ -89,7 +89,7 @@ impl EncoderFactory for Factory {
             id: t.id,
             block,
             buffer: Vec::with_capacity(block * ch as usize),
-            origin: None,
+            clock: Default::default(),
             sent: 0,
             number: 0,
             md5: Md5::new(),
@@ -115,7 +115,7 @@ struct FlacEncoder {
     id: TrackId,
     block: usize,
     buffer: Vec<i32>,
-    origin: Option<i64>,
+    clock: crate::encoder_clock::EncoderClock,
     sent: u64,
     number: u32,
     md5: Md5,
@@ -157,7 +157,7 @@ impl FlacEncoder {
         self.info.max_frame_size = self.info.max_frame_size.max(len);
         let tb = Rational::new(1, self.info.sample_rate as i32);
         let mut p = Packet::new(Buffer::from_slice(&data), self.id, tb);
-        p.pts = Timestamp::new(self.origin.unwrap_or(0).saturating_add(self.sent as i64));
+        p.pts = self.clock.pts(self.sent as i64);
         p.dts = p.pts;
         p.duration = count as i64;
         p.flags |= PacketFlags::KEY;
@@ -216,16 +216,7 @@ impl Encoder for FlacEncoder {
             .get(..size)
             .ok_or_else(|| super::bad("truncated PCM"))?;
         if !data.is_empty() {
-            self.origin.get_or_insert_with(|| {
-                a.pts
-                    .rescale(
-                        a.time_base,
-                        Rational::new(1, a.sample_rate as i32),
-                        Rounding::NearInf,
-                    )
-                    .get()
-                    .unwrap_or(0)
-            });
+            self.clock.submit(a)?;
         }
         while !data.is_empty() {
             let take = data
@@ -269,7 +260,7 @@ impl Encoder for FlacEncoder {
         self.queue.clear();
         self.last = None;
         self.eos = false;
-        self.origin = None;
+        self.clock = Default::default();
         self.sent = 0;
         self.number = 0;
         self.md5 = Md5::new();

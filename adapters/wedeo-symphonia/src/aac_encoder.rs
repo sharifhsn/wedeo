@@ -110,8 +110,7 @@ impl EncoderFactory for Factory {
             id: track.id,
             config,
             layout: a.channel_layout.clone(),
-            origin: None,
-            samples: 0,
+            clock: Default::default(),
             eos: false,
             drain: false,
         }))
@@ -253,8 +252,7 @@ struct Stream {
     id: TrackId,
     config: Config,
     layout: ChannelLayout,
-    origin: Option<i64>,
-    samples: i64,
+    clock: crate::encoder_clock::EncoderClock,
     eos: bool,
     drain: bool,
 }
@@ -290,22 +288,9 @@ impl Encoder for Stream {
                 .get(..n)
                 .ok_or_else(|| Error::invalid_data("aac", "truncated PCM"))?;
             if !bytes.is_empty() {
-                self.origin.get_or_insert_with(|| {
-                    a.pts
-                        .rescale(
-                            a.time_base,
-                            Rational::new(1, self.rate as i32),
-                            Rounding::NearInf,
-                        )
-                        .get()
-                        .unwrap_or(0)
-                });
                 self.backend
                     .push(bytes, self.channels, self.rate, &self.config)?;
-                self.samples = self
-                    .samples
-                    .checked_add(i64::from(a.nb_samples))
-                    .ok_or_else(|| Error::invalid_data("aac", "stream too long"))?;
+                self.clock.submit(a)?;
                 self.drain = true;
             }
         } else if !self.eos {
@@ -330,12 +315,12 @@ impl Encoder for Stream {
         let offset = coded.pts - i64::from(delay);
         let tb = Rational::new(1, self.rate as i32);
         let mut p = Packet::new(Buffer::from_slice(&coded.data), self.id, tb);
-        p.pts = Timestamp::new(self.origin.unwrap_or(0).saturating_add(offset));
+        p.pts = self.clock.pts(offset);
         p.dts = p.pts;
         p.flags |= PacketFlags::KEY;
         p.duration = i64::from(coded.duration);
         let end = if self.eos {
-            (offset + p.duration - self.samples).max(0) as u32
+            (offset + p.duration - self.clock.samples).max(0) as u32
         } else {
             0
         };
@@ -350,8 +335,7 @@ impl Encoder for Stream {
     }
     fn flush(&mut self) {
         self.backend = Elements::new(&self.config, self.pns);
-        self.origin = None;
-        self.samples = 0;
+        self.clock = Default::default();
         self.eos = false;
         self.drain = false;
     }

@@ -200,7 +200,7 @@ impl Compiler<'_> {
         );
         let mut builder = GraphBuilder::new();
         let source = open.add_tracks(&mut builder, &[port])?;
-        let mut node = builder.add_decoder(dec, pkt, PortContract::Audio(c.clone()));
+        let mut node = builder.add_sample_clocked_decoder(dec, pkt, c.clone());
         builder.connect(source, 0, node, 0)?;
         if let Some(range) = clip(spec)? {
             let trim = builder.add_audio_filter(

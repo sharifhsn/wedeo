@@ -28,6 +28,7 @@ pub mod codec_map;
 pub mod decoder;
 pub mod demuxer;
 mod eac3;
+mod encoder_clock;
 pub mod error;
 mod flac;
 mod ima;

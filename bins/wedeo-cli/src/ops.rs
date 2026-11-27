@@ -2597,10 +2597,12 @@ fn build_transcode_graph(
                         },
                     );
                 }
+                // The encoder emits on the output sample clock. Carrying a
+                // Matroska input's millisecond clock here rounds the MP4 edit.
                 let mut out_track = TrackDescriptor::new(
                     out_id,
                     out_codec_id,
-                    in_track.time_base,
+                    Rational::new(1, dst_sr as i32),
                     StreamParams::Audio(out_ap),
                 );
                 if req.preserve_all {
@@ -2661,10 +2663,10 @@ fn build_transcode_graph(
                     let mut ctx = CodecContext::new(Arc::clone(&pool));
                     ctx.error_policy = policy;
                     let decoder = dec_factory.open(in_track, ctx)?;
-                    let n_dec = builder.add_decoder(
+                    let n_dec = builder.add_sample_clocked_decoder(
                         decoder,
                         in_pkt_contract,
-                        PortContract::Audio(dec_contract.clone()),
+                        dec_contract.clone(),
                     );
                     builder.connect(n_demux, in_port, n_dec, 0)?;
                     n_dec

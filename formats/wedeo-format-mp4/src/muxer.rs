@@ -537,7 +537,7 @@ impl Mp4Muxer {
         if samples > 0
             && let (Some(ts), Some(last)) = (input_dts, track.last_audio_dts)
         {
-            dts = audio_sample_clock(
+            dts = wedeo_core::time::audio_sample_clock(
                 ts,
                 pkt.time_base,
                 track_tb,
@@ -966,37 +966,6 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF64be
             | CodecId::PcmF64le
     )
-}
-
-// av_rescale_delta in libavutil/mathematics.c retains the expected next audio
-// sample when it lies inside the quantization interval of a coarse timestamp.
-fn audio_sample_clock(
-    ts: i64,
-    input: Rational,
-    output: Rational,
-    rounded: i64,
-    expected: i64,
-) -> i64 {
-    if !input.is_valid() || i64::from(input.num) * i64::from(output.den) <= i64::from(input.den) {
-        return rounded;
-    }
-    let twice = ts.saturating_mul(2);
-    let lo = rescale_q_rnd(
-        twice.saturating_sub(1),
-        input,
-        output,
-        Rounding::Down,
-        false,
-    ) >> 1;
-    let hi = rescale_q_rnd(twice.saturating_add(1), input, output, Rounding::Up, false)
-        .saturating_add(1)
-        >> 1;
-    let width = hi.saturating_sub(lo);
-    if expected < lo.saturating_sub(width) || expected > hi.saturating_add(width) {
-        rounded
-    } else {
-        expected.clamp(lo, hi)
-    }
 }
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {

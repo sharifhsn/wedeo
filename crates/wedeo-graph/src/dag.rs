@@ -434,6 +434,7 @@ impl GraphNode for MuxerNode {
 pub struct DecoderNode {
     name: String,
     decoder: Box<dyn Decoder>,
+    audio_clock: Option<crate::filter::DecodedAudioClock>,
     inputs: [PortContract; 1],
     outputs: [PortContract; 1],
 }
@@ -444,13 +445,17 @@ impl DecoderNode {
         Self {
             name,
             decoder,
+            audio_clock: None,
             inputs: [PortContract::Packet(input)],
             outputs: [output],
         }
     }
 
     fn drain_ready(&mut self, out: &mut Vec<(usize, GraphItem)>) -> Result<()> {
-        while let RecvStatus::Ready(unit) = self.decoder.receive()? {
+        while let RecvStatus::Ready(mut unit) = self.decoder.receive()? {
+            if let (Some(clock), MediaUnit::Audio(block)) = (&mut self.audio_clock, &mut unit) {
+                clock.apply(block)?;
+            }
             out.push((0, GraphItem::Unit(unit)));
         }
         Ok(())
@@ -1620,6 +1625,19 @@ impl GraphBuilder {
         output: PortContract,
     ) -> NodeId {
         self.add_node(Box::new(DecoderNode::new(decoder, input, output)))
+    }
+
+    /// Decode audio for filtering or encoding, retaining sample-accurate time
+    /// across coarse container packet clocks and end-of-stream draining.
+    pub fn add_sample_clocked_decoder(
+        &mut self,
+        decoder: Box<dyn Decoder>,
+        input: PacketContract,
+        output: AudioContract,
+    ) -> NodeId {
+        let mut node = DecoderNode::new(decoder, input, PortContract::Audio(output));
+        node.audio_clock = Some(crate::filter::DecodedAudioClock::default());
+        self.add_node(Box::new(node))
     }
 
     pub fn add_encoder(

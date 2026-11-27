@@ -96,13 +96,51 @@ pub trait AudioFilter: Send {
     }
 }
 
-/// Run a timestamp-sensitive audio filter on its decoded sample clock. A
-/// coarse container timestamp identifies a range of possible sample offsets.
-/// Prefer the end of the previous decoded block when it rounds to that tick.
+/// Reconcile decoded frame timestamps with the number of samples actually emitted.
+#[derive(Default)]
+pub(crate) struct DecodedAudioClock {
+    next: Option<(u32, i64)>,
+}
+
+impl DecodedAudioClock {
+    pub(crate) fn apply(&mut self, block: &mut AudioBlock) -> Result<()> {
+        let rate = block.sample_rate;
+        if rate == 0 || rate > i32::MAX as u32 {
+            return Err(Error::invalid_data("audio_clock", "invalid decoded rate"));
+        }
+        let sample_tb = Rational::new(1, rate as i32);
+        let input_tb = if block.time_base.is_valid() {
+            block.time_base
+        } else {
+            sample_tb
+        };
+        let expected = self.next.filter(|(r, _)| *r == rate).map(|(_, n)| n);
+        let pts = match (block.pts.get(), expected) {
+            (Some(t), Some(n)) => {
+                let rounded = rescale_q(t, input_tb, sample_tb);
+                // ffmpeg_dec.c resets av_rescale_delta across a forward gap.
+                if t > rescale_q_rnd(n, sample_tb, input_tb, Rounding::Up, false) {
+                    rounded
+                } else {
+                    wedeo_core::time::audio_sample_clock(t, input_tb, sample_tb, rounded, n)
+                }
+            }
+            (Some(t), None) => rescale_q(t, input_tb, sample_tb),
+            (None, n) => n.unwrap_or(0),
+        };
+        self.next = Some((rate, pts.saturating_add(i64::from(block.nb_samples))));
+        block.time_base = sample_tb;
+        block.pts = Timestamp::new(pts);
+        block.duration = i64::from(block.nb_samples);
+        Ok(())
+    }
+}
+
+/// Run a timestamp-sensitive audio filter on its decoded sample clock.
 pub fn on_sample_clock<F: AudioFilter>(filter: F) -> impl AudioFilter {
     struct Clocked<F> {
         filter: F,
-        next: Option<(u32, i64)>,
+        clock: DecodedAudioClock,
     }
     impl<F: AudioFilter> AudioFilter for Clocked<F> {
         fn negotiate(&mut self, input: &AudioContract) -> Result<AudioContract> {
@@ -113,33 +151,17 @@ pub fn on_sample_clock<F: AudioFilter>(filter: F) -> impl AudioFilter {
             mut block: AudioBlock,
             pool: &BufferPool,
         ) -> Result<Option<AudioBlock>> {
-            let rate = block.sample_rate;
-            if rate == 0 || rate > i32::MAX as u32 {
-                return Err(Error::invalid_data("audio_clock", "invalid decoded rate"));
-            }
-            let sample_tb = Rational::new(1, rate as i32);
-            let input_tb = if block.time_base.is_valid() {
-                block.time_base
-            } else {
-                sample_tb
-            };
-            let expected = self.next.filter(|(r, _)| *r == rate).map(|(_, n)| n);
-            let pts = match (block.pts.get(), expected) {
-                (Some(t), Some(n)) if rescale_q(n, sample_tb, input_tb) == t => n,
-                (Some(t), _) => rescale_q(t, input_tb, sample_tb),
-                (None, n) => n.unwrap_or(0),
-            };
-            self.next = Some((rate, pts.saturating_add(i64::from(block.nb_samples))));
-            block.time_base = sample_tb;
-            block.pts = Timestamp::new(pts);
-            block.duration = i64::from(block.nb_samples);
+            self.clock.apply(&mut block)?;
             self.filter.process(block, pool)
         }
         fn flush(&mut self, pool: &BufferPool) -> Result<Option<AudioBlock>> {
             self.filter.flush(pool)
         }
     }
-    Clocked { filter, next: None }
+    Clocked {
+        filter,
+        clock: DecodedAudioClock::default(),
+    }
 }
 
 /// First-class custom GPU WGSL compute shader filter.

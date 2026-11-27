@@ -144,6 +144,34 @@ def main():
                     expected = len(read(reference, demux))
                     assert len(read(out, demux)) == len(read(extracted)) == expected, (layout,n,fmt,expected)
         print("54 EOS/priming controls passed")
+        # Identical PCM has a sample clock in WAV and a millisecond clock in
+        # Matroska. Both encoded movies must end on the exact last sample.
+        carrier = d/"pcm.mkv"
+        for n in (17449,17472,17477,17495):
+            source(n,48000,8,"7.1",3)
+            run(*ref,"-i",wav,"-c:a","copy",carrier)
+            for rate in (44100,48000):
+                opts = ["-i",carrier,"-ar",str(rate),"-c:a","aac","-f","mp4"]
+                run(native,"ffmpeg","-y",*opts,out)
+                run(*ref,*opts,reference)
+                assert clocks(out) == clocks(reference)
+                native_pcm = read(out)
+                assert len(native_pcm) == len(read(reference))
+                run(native,"ffmpeg","-y","-i",wav,*opts[2:],extracted)
+                assert read(extracted) == native_pcm
+        # The input packet clock has an intentional gap after two PCM blocks.
+        # The audio samples stay in order while the MP4 timestamps retain the gap.
+        source(17477,48000,8,"7.1",3)
+        for gap_ms in (25,333):
+            run(*ref,"-i",wav,"-af",f"asetpts=PTS+{gap_ms}/1000/TB*gte(N\\,8192)",
+                "-c:a","pcm_s16le",carrier)
+            for codec in ("aac","alac"):
+                opts = ["-i",carrier,"-c:a",codec,"-f","mp4"]
+                run(native,"ffmpeg","-y",*opts,out)
+                run(*ref,*opts,reference)
+                assert clocks(out) == clocks(reference), (gap_ms,codec)
+                assert len(read(out)) == len(read(reference))
+        print("Eight sample-clock and four explicit timestamp-gap comparisons passed")
         pcm = source(48037,48000,2,"stereo")
         for bitrate in (64000,128000,240000):
             run(native,"ffmpeg","-y","-i",wav,"-c:a","aac","-b:a",str(bitrate),"-f","adts",out)

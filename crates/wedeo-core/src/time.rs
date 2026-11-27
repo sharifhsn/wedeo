@@ -524,6 +524,37 @@ macro_rules! impl_wrapping_ext {
 
 impl_wrapping_ext!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
 
+/// av_rescale_delta in libavutil/mathematics.c retains the expected next audio
+/// sample when it lies inside the quantization interval of a coarse timestamp.
+pub fn audio_sample_clock(
+    ts: i64,
+    input: Rational,
+    output: Rational,
+    rounded: i64,
+    expected: i64,
+) -> i64 {
+    if !input.is_valid() || i64::from(input.num) * i64::from(output.den) <= i64::from(input.den) {
+        return rounded;
+    }
+    let twice = ts.saturating_mul(2);
+    let lo = rescale_q_rnd(
+        twice.saturating_sub(1),
+        input,
+        output,
+        Rounding::Down,
+        false,
+    ) >> 1;
+    let hi = rescale_q_rnd(twice.saturating_add(1), input, output, Rounding::Up, false)
+        .saturating_add(1)
+        >> 1;
+    let width = hi.saturating_sub(lo);
+    if expected < lo.saturating_sub(width) || expected > hi.saturating_add(width) {
+        rounded
+    } else {
+        expected.clamp(lo, hi)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
