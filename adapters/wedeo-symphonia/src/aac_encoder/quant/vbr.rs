@@ -1,5 +1,7 @@
 //! Quality-mode scalefactor trellis and shared element noise-target search.
 use super::*;
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+mod avx2;
 
 #[derive(Clone, Copy)]
 struct Choice {
@@ -52,6 +54,8 @@ struct Trellis {
     cost: Vec<f64>,
     next: Vec<f64>,
     near: Vec<usize>,
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    simd: Option<fearless_simd::x86::Avx2>,
 }
 impl Trellis {
     fn new(rows: Vec<Vec<Choice>>) -> Self {
@@ -63,6 +67,8 @@ impl Trellis {
             cost: vec![0.; width],
             next: vec![0.; width],
             near: Vec::with_capacity(width),
+            #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+            simd: fearless_simd::Level::new().as_avx2(),
         }
     }
     fn solve(&mut self, lambda: f64, gains: &mut [u8]) -> (f64, usize) {
@@ -74,6 +80,24 @@ impl Trellis {
                 }
             } else {
                 let prior = &self.cost[..previous.len()];
+                #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+                if let Some(simd) = self.simd
+                    && row.len() >= 4
+                    && row[1].gain - row[0].gain == 1
+                {
+                    avx2::step(
+                        simd,
+                        row,
+                        previous,
+                        prior,
+                        &mut self.next,
+                        &mut self.back[i],
+                        lambda,
+                    );
+                    std::mem::swap(&mut self.cost, &mut self.next);
+                    previous = row;
+                    continue;
+                }
                 let best = (0..prior.len())
                     .min_by(|&a, &b| prior[a].total_cmp(&prior[b]))
                     .unwrap();

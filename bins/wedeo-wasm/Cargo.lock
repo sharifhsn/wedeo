@@ -901,6 +901,7 @@ version = "0.3.1"
 dependencies = [
  "aifc",
  "audio-codec-algorithms",
+ "fearless_simd",
  "flacenc",
  "ogg",
  "opus1",

@@ -35,5 +35,8 @@ symphonia-metadata = "0.5.5"
 oxideav-mp2 = "=0.0.11"
 oxideav-core = "0.1"
 
+[target.'cfg(any(target_arch = "x86", target_arch = "x86_64"))'.dependencies]
+fearless_simd = "=1.2.0"
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = { version = "3.27.0", default-features = false }
