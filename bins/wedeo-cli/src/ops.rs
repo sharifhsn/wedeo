@@ -2592,7 +2592,8 @@ fn build_transcode_graph(
                             &req.codec_options,
                             out_id.0 as usize,
                             ordinal,
-                        )?;
+                        )?
+                        .with_adts(out_fmt == "adts");
                     aac_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &aac_config
                 } else if out_codec_id == CodecId::Mp3 {

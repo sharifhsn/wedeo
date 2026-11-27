@@ -12,7 +12,7 @@ use wedeo_core::{
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
 
 mod adts_muxer;
-pub use adts_muxer::AdtsMuxerFactory;
+pub use adts_muxer::{AdtsMuxerFactory, adts_payload_limit};
 
 /// Reframe the syntax of a program_config_element. Byte alignment before
 /// the comment is relative to the containing ASC or raw_data_block.

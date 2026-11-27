@@ -232,14 +232,26 @@ impl Program {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ElementBudget {
+    pub bitrate: u32,
+    pub max_bits: Option<usize>,
+}
+
 pub(super) struct Config {
     pub header: Vec<u8>,
     pub bitrate: u32,
-    pub added: Vec<(Added, u32)>,
+    pub bed: ElementBudget,
+    pub added: Vec<(Added, ElementBudget)>,
 }
 
 impl Config {
-    pub fn new(rate: u32, layout: &ChannelLayout, requested: i64, force_pce: bool) -> Result<Self> {
+    pub fn new(
+        rate: u32,
+        layout: &ChannelLayout,
+        requested: i64,
+        factory: Factory,
+    ) -> Result<Self> {
         let channels = layout.nb_channels;
         let indexed = (1..=6).contains(&channels)
             && layout.channels
@@ -251,16 +263,7 @@ impl Config {
         } else {
             requested
         };
-        let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, channels, requested)?;
-        let added = program
-            .additional
-            .iter()
-            .map(|&part| {
-                let share = u64::from(bitrate) * u64::from(part.weight()) / u64::from(budget);
-                (part, share as u32)
-            })
-            .collect();
-        let mut header = if indexed && !force_pce {
+        let mut header = if indexed && !factory.force_pce {
             rusty_aac::audio_specific_config_bytes(rate, channels as u16)
         } else {
             let header = program.config(rate)?;
@@ -276,10 +279,47 @@ impl Config {
         };
         // Explicit sbrPresentFlag=0, as in put_audio_specific_config in aacenc.c.
         header.extend_from_slice(&[0x56, 0xe5, 0x00]);
+        let mut bitrate = wedeo_syntax::aac::encoder_bitrate(rate, channels, requested)?;
+        // Most layouts fit even a full 6144-bit/channel AAC access unit in ADTS.
+        // For wider programs reserve the first-frame PCE and the final ID_END,
+        // then constrain both the average rate and every element's reservoir.
+        let payload = if factory.adts && channels > 10 {
+            let bits = (wedeo_syntax::aac::adts_payload_limit(&header)? * 8 - 3) as u32;
+            bitrate = bitrate.min((u64::from(bits) * u64::from(rate) / 1024) as u32);
+            Some(bits)
+        } else {
+            None
+        };
+        let limit = |weight| {
+            payload.map(|bits| (u64::from(bits) * u64::from(weight) / u64::from(budget)) as usize)
+        };
+        let mut bed_rate = bitrate;
+        let mut bed_weight = budget;
+        let added = program
+            .additional
+            .iter()
+            .map(|&part| {
+                let weight = part.weight();
+                let share = (u64::from(bitrate) * u64::from(weight) / u64::from(budget)) as u32;
+                bed_rate -= share;
+                bed_weight -= weight;
+                (
+                    part,
+                    ElementBudget {
+                        bitrate: share,
+                        max_bits: limit(weight),
+                    },
+                )
+            })
+            .collect();
         Ok(Self {
             header,
             bitrate,
             added,
+            bed: ElementBudget {
+                bitrate: bed_rate,
+                max_bits: limit(bed_weight),
+            },
         })
     }
 }

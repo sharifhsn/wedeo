@@ -14,7 +14,7 @@ pub(super) struct Lfe {
 }
 
 impl Lfe {
-    pub fn new(rate: u32, bitrate: u32) -> Self {
+    pub fn new(rate: u32, budget: ElementBudget) -> Self {
         let (bands, lines) = if rate >= 22050 {
             (3, 12)
         } else if rate >= 11025 {
@@ -27,7 +27,8 @@ impl Lfe {
             pending: VecDeque::new(),
             bands,
             lines,
-            budget: (u64::from(bitrate) * FRAME_LEN as u64 / u64::from(rate)) as usize,
+            budget: ((u64::from(budget.bitrate) * FRAME_LEN as u64 / u64::from(rate)) as usize)
+                .min(budget.max_bits.unwrap_or(usize::MAX)),
             finished: false,
         }
     }

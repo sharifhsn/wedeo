@@ -29,7 +29,12 @@ MP4 edits and Matroska CodecDelay/DiscardPadding express AAC priming and
 tail padding. Raw ADTS has neither field and retains the full coded windows.
 ADTS stream copy checks include reference-authored program configs through
 7.1, file-to-stdout and stdin-to-stdout. An encoder request for an unsupported
-speaker layout fails. ADTS with multiple raw data blocks or a midstream config
+speaker layout fails. The CLI budgets fresh wide-layout ADTS encodes for the 8,191-byte frame limit,
+including the transport header and first-frame PCE. Each element’s bit reservoir
+respects its share of the available space. When the requested average rate is
+unrepresentable, the encoder uses the transport ceiling. MP4 and Matroska keep
+their codec-level budgets. Copying an oversized existing AAC packet to ADTS
+returns an error. ADTS with multiple raw data blocks or a midstream config
 change also fails. Encoding is qualified for AAC-LC. Full-range mono and paired elements use separate budgets in surround streams.
 Below 96 kb/s per full-range element channel, the streaming backend applies a
 36 dB signal-to-mask target. At higher rates Wedeo brackets the quantizer gain

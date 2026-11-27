@@ -5,6 +5,14 @@ use wedeo_core::{
     TrackId,
 };
 
+const MAX_FRAME_BYTES: usize = (1 << 13) - 1;
+
+/// Space for a raw access unit after the transport header and in-band
+/// program configuration. Reserving the prefix also covers the first frame.
+pub fn adts_payload_limit(asc: &[u8]) -> Result<usize> {
+    Ok(MAX_FRAME_BYTES - ADTS_HEADER_SIZE - Config::parse(asc)?.pce.len())
+}
+
 pub struct AdtsMuxerFactory;
 impl MuxerFactory for AdtsMuxerFactory {
     fn descriptor(&self) -> &MuxerDescriptor {
@@ -172,7 +180,7 @@ impl Muxer for AdtsMuxer {
             let size = data
                 .len()
                 .checked_add(ADTS_HEADER_SIZE + prefix.len())
-                .filter(|n| *n <= 0x1fff)
+                .filter(|n| *n <= MAX_FRAME_BYTES)
                 .ok_or_else(|| {
                     Error::invalid_data("adts", "AAC frame exceeds 13-bit ADTS length")
                 })?;

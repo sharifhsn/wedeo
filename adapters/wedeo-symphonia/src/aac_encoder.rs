@@ -4,13 +4,14 @@ mod high_rate;
 mod lfe;
 mod program;
 mod quant;
-use program::{Added, Config};
+use program::{Added, Config, ElementBudget};
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
 #[derive(Clone, Copy)]
 pub struct Factory {
     cutoff: Option<u32>,
+    adts: bool,
     force_pce: bool,
     pns: bool,
 }
@@ -19,6 +20,7 @@ impl Default for Factory {
     fn default() -> Self {
         Self {
             cutoff: None,
+            adts: false,
             force_pce: false,
             pns: true,
         }
@@ -79,15 +81,21 @@ impl Factory {
             .filter(|&hz| hz != 0);
         Ok(Self {
             cutoff,
+            adts: false,
             force_pce: boolean("aac_pce", false)?,
             pns: boolean("aac_pns", true)? && !mpeg2,
         })
     }
 
+    /// Select ADTS packet-size limits before the encoder opens.
+    pub fn with_adts(mut self, adts: bool) -> Self {
+        self.adts = adts;
+        self
+    }
+
     pub fn configure(&self, a: &mut AudioStreamParams, requested: i64) -> Result<()> {
-        a.bit_rate = i64::from(
-            Config::new(a.sample_rate, &a.channel_layout, requested, self.force_pce)?.bitrate,
-        );
+        a.bit_rate =
+            i64::from(Config::new(a.sample_rate, &a.channel_layout, requested, *self)?.bitrate);
         a.frame_size = 1024;
         a.initial_padding = 1024;
         Ok(())
@@ -122,7 +130,7 @@ impl EncoderFactory for Factory {
         }
         let channels = a.channel_layout.nb_channels;
         let rate = a.sample_rate;
-        let config = Config::new(rate, &a.channel_layout, a.bit_rate, self.force_pce)?;
+        let config = Config::new(rate, &a.channel_layout, a.bit_rate, *self)?;
         Ok(Box::new(Stream {
             backend: Elements::new(&config, *self, channels as usize, rate),
             factory: *self,
@@ -207,7 +215,7 @@ impl Full {
     }
 }
 fn streaming_encoder(
-    bitrate_bps: u32,
+    budget: ElementBudget,
     factory: Factory,
     channels: usize,
     rate: u32,
@@ -215,12 +223,14 @@ fn streaming_encoder(
 ) -> Full {
     // rusty_aac switches to its fixed 18 dB mask at 96 kb/s per channel.
     // With that many bits, allocate quantizer steps against coded error directly.
-    if bitrate_bps / channels as u32 >= 96_000 {
+    let bitrate_bps = budget.bitrate.max(1);
+    if budget.max_bits.is_some() || bitrate_bps / channels as u32 >= 96_000 {
         return Full::High(Box::new(high_rate::Encoder::new(
             rate,
             channels,
             bitrate_bps,
             high_cutoff,
+            budget.max_bits,
         )));
     }
     // Preserve precision in loud tonal bands when the frame budget is tight.
@@ -260,7 +270,6 @@ struct Elements {
 }
 impl Elements {
     fn new(config: &Config, factory: Factory, channels: usize, rate: u32) -> Self {
-        let mut budget = config.bitrate;
         let high_cutoff = factory
             .cutoff
             .unwrap_or_else(|| high_bandwidth(config.bitrate, channels, rate));
@@ -268,11 +277,10 @@ impl Elements {
             .added
             .iter()
             .map(|&(part, share)| {
-                budget -= share;
                 let coder = match part {
                     Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share)),
                     _ => Coder::Full(streaming_encoder(
-                        share.max(1),
+                        share,
                         factory,
                         part.inputs().len(),
                         rate,
@@ -290,13 +298,7 @@ impl Elements {
             .filter(|c| !lanes.iter().any(|lane| lane.part.inputs().contains(c)))
             .collect();
         Self {
-            bed: streaming_encoder(
-                budget.max(1),
-                factory,
-                bed_channels.len(),
-                rate,
-                high_cutoff,
-            ),
+            bed: streaming_encoder(config.bed, factory, bed_channels.len(), rate, high_cutoff),
             bed_channels,
             bed_pcm: Vec::new(),
             lanes,

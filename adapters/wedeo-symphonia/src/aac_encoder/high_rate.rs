@@ -93,6 +93,7 @@ fn attack(pcm: &VecDeque<f32>, channels: usize) -> bool {
 }
 pub(super) struct Encoder {
     bitrate: u32,
+    max_bits: i32,
     last_gain: u8,
     long_cut: usize,
     short_cut: usize,
@@ -111,7 +112,13 @@ pub(super) struct Encoder {
 }
 
 impl Encoder {
-    pub fn new(rate: u32, channels: usize, bitrate: u32, cutoff: u32) -> Self {
+    pub fn new(
+        rate: u32,
+        channels: usize,
+        bitrate: u32,
+        cutoff: u32,
+        limit: Option<usize>,
+    ) -> Self {
         // aaccoder_nmr.h admits a whole scalefactor band when its first
         // line is below the cutoff. Short spectra are stored by grouped band.
         let cutoff_line = |edges: &[u16], length: u32| {
@@ -123,6 +130,7 @@ impl Encoder {
         };
         Self {
             bitrate,
+            max_bits: (6144 * channels - 16).min(limit.unwrap_or(usize::MAX)) as i32,
             last_gain: 140,
             long_cut: cutoff_line(bands::long(rate), 1024),
             short_cut: 8 * cutoff_line(bands::short(rate), 128),
@@ -233,7 +241,7 @@ impl Encoder {
             } else {
                 mean
             }))
-        .clamp(64, 6144 * channels as i32 - 16) as usize;
+        .clamp(64, self.max_bits) as usize;
         let output =
             super::quant::encode(&spectra, bands, &ms, budget, self.seq, &mut self.last_gain);
         let used = output.bit_len();

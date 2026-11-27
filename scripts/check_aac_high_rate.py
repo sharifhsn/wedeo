@@ -5,12 +5,24 @@ import json
 import math
 from pathlib import Path
 import random
+import subprocess
 import sys
 import tempfile
 import wave
 
 from check_aac_encode import signal, snr, swapped
 from check_ac3 import run, sample_array
+
+
+def adts_frames(wire):
+    offset = 0
+    while offset < len(wire):
+        h = wire[offset:offset+7]
+        assert len(h) == 7 and h[:2] == b"\xff\xf1"
+        size = ((h[3] & 3) << 11) | h[4] << 3 | h[5] >> 5
+        assert 7 < size <= 8191 and offset + size <= len(wire)
+        yield wire[offset:offset+size]
+        offset += size
 
 
 def main():
@@ -84,14 +96,9 @@ def main():
         wire = run(*wd, "-i", wav, *opts)
         assert wire == run(*wd, "-i", "pipe:0", *opts, data=wav.read_bytes())
         sequences = []
-        i = 0
-        while i < len(wire):
-            h = wire[i:i+7]
-            size = ((h[3] & 3) << 11) | h[4] << 3 | h[5] >> 5
-            assert h[:2] == b"\xff\xf1" and 9 <= size <= 2*768+7 and i+size <= len(wire)
-            assert wire[i+7] == 0x21  # stereo CPE, tag zero, common window
-            sequences.append((wire[i+8] >> 5) & 3)
-            i += size
+        for packet in adts_frames(wire):
+            assert len(packet) <= 2*768+7 and packet[7] == 0x21
+            sequences.append((packet[8] >> 5) & 3)
         legal = {0: (0, 1), 1: (2,), 2: (2, 3), 3: (0, 1)}
         assert len(sequences) == math.ceil(n/1024)+1 and set(sequences) == set(legal)
         assert all(b in legal[a] for a,b in zip(sequences, sequences[1:]))
@@ -112,7 +119,30 @@ def main():
                 high_energy = sum(v*v for v in full[2048:-2048])
                 low_energy = sum(v*v for v in low[2048:-2048])
                 assert high_energy > 10000*max(1, low_energy), kb
-    print("7.1 rate ladder, decoder agreement, attack leakage, window transitions, pipe EOS and stream-scoped cutoff passed.")
+        # A legal MP4 AAC access unit can exceed the ADTS 13-bit frame size.
+        # Re-encoding may budget differently. Stream copy must retain the payload.
+        rate, ch, n = 16000, 16, 16397
+        pcm = signal(n, rate, ch, {3: 31})
+        run(*ff, "-f", "s16le", "-ar", str(rate), "-ch_layout", "9.1.6", "-i", "pipe:0",
+            "-c:a", "pcm_s16le", wav, data=pcm.tobytes() if sys.byteorder == "little" else swapped(pcm))
+        opts = ["-ch_layout", "9.1.6", "-i", wav, "-c:a", "aac", "-aac_pce", "1", "-b:a", "1536000"]
+        wide = d / "wide.aac"
+        run(*wd, *opts, wide)
+        frames = list(adts_frames(wide.read_bytes()))
+        assert len(frames) == math.ceil(n/1024) + 1 and frames[0][7] >> 5 == 5
+        ref = sample_array("h", run(*ff, "-xerror", "-f", "aac", "-i", wide, "-f", "s16le", "-"))
+        run(*wd, "-i", wide, "-c:a", "pcm_s16le", readback)
+        native = decode(readback)
+        assert len(native) == len(ref) == len(frames)*1024*ch and snr(ref, native) > 80
+        aligned = ref[1024*ch:(1024+n)*ch]
+        assert all(snr(pcm[c::ch], aligned[c::ch]) > 16 for c in range(ch))
+        master = d / "large-packets.mp4"
+        run(*ff, *opts, master)
+        assert max(int(p["size"]) for p in packets(master)["packets"]) > 8191
+        refused = subprocess.run([*wd, "-i", master, "-c", "copy", "-f", "adts", "pipe:1"],
+                                 capture_output=True, timeout=30)
+        assert refused.returncode and b"13-bit" in refused.stderr
+    print("7.1 rate ladder, decoder agreement, attack leakage, window transitions, pipe EOS, stream-scoped cutoff and 16-channel ADTS budgets passed.")
 
 
 if __name__ == "__main__":
