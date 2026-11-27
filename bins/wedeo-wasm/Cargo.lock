@@ -287,6 +287,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ogg"
+version = "0.9.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fdab8dcd8d4052eaacaf8fb07a3ccd9a6e26efadb42878a413c68fc4af1dee2b"
+dependencies = [
+ "byteorder",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -421,6 +430,12 @@ name = "rusty_aac"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4acb2ed3ca485ac7d9e141756f5d9a010ab351635a99ab49980f9e411c5686ed"
+
+[[package]]
+name = "rusty_vorbis"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60f246b6710d5814a5bded49919e4e10a201b54f4fbc1029cd125dfa83c41d1b"
 
 [[package]]
 name = "scopeguard"
@@ -762,6 +777,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "vorbis-enc"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1540da736810ed17651b1dbbd7a79d09c5adf714e7c331cc13f47d847ce17f2"
+
+[[package]]
 name = "wedeo"
 version = "0.3.1"
 dependencies = [
@@ -866,6 +887,7 @@ dependencies = [
  "aifc",
  "audio-codec-algorithms",
  "flacenc",
+ "ogg",
  "opus1",
  "oxideav-ac3",
  "oxideav-core",
@@ -873,8 +895,10 @@ dependencies = [
  "oxideav-wavpack",
  "rustdct",
  "rusty_aac",
+ "rusty_vorbis",
  "symphonia",
  "tempfile",
+ "vorbis-enc",
  "wedeo-core",
  "wedeo-syntax",
 ]

@@ -431,6 +431,9 @@ impl Mp4Demuxer {
                 if codec_id == CodecId::Ac3 && !stsd.extradata.is_empty() {
                     ap = wedeo_syntax::ac3::Config::from_dac3(&stsd.extradata)?.params();
                 }
+                if codec_id == CodecId::Opus && stsd.extradata.get(18) == Some(&1) {
+                    ap.channel_layout = wedeo_syntax::vorbis::layout(u32::from(ch));
+                }
                 if codec_id == CodecId::Alac {
                     wedeo_syntax::alac::apply_cookie(&mut ap, &stsd.extradata)?;
                 }
@@ -1009,6 +1012,30 @@ impl Mp4Demuxer {
                             skip_start: 0,
                             skip_end: discard as u32,
                         });
+                    }
+                }
+            }
+            if !self.is_fragmented && track.current_sample == track.samples.len() {
+                let desc = &self.header.tracks[track_idx];
+                if desc.codec_id == CodecId::Opus
+                    && let Some((delay, edit)) = desc.single_media_edit()
+                {
+                    let pts = pts_val
+                        .saturating_sub(edit.media_time.raw())
+                        .saturating_add(delay);
+                    let total = desc.duration.min(delay.saturating_add(edit.duration));
+                    if pts < total && pts.saturating_add(pkt.duration) > total {
+                        let end = rescale_q(
+                            pts.saturating_add(pkt.duration) - total,
+                            pkt.time_base,
+                            Rational::new(1, 48000),
+                        );
+                        if end > 0 {
+                            pkt.side_data.push(SideData::SampleTrim {
+                                skip_start: 0,
+                                skip_end: end as u32,
+                            });
+                        }
                     }
                 }
             }

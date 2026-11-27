@@ -1088,9 +1088,7 @@ fn parse_audio_sub_boxes(
                         entry.channel_count = out_channels;
                     }
                     // Opus always decodes at 48 kHz in ISO/IEC 14496-12 Opus encapsulation
-                    if entry.sample_rate == 0 {
-                        entry.sample_rate = if input_sr > 0 { input_sr } else { 48_000 };
-                    }
+                    entry.sample_rate = 48000;
                     entry.initial_padding = u32::from(pre_skip);
 
                     // Convert dOps to standard 19+ byte Ogg OpusHead extradata (matches FFmpeg mov_read_dops)

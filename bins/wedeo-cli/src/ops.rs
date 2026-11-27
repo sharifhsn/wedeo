@@ -2259,7 +2259,12 @@ fn build_transcode_graph(
                 }
 
                 let dst_sr = req.sample_rate.unwrap_or_else(|| {
-                    if out_codec_id == CodecId::Ac3 {
+                    if out_codec_id == CodecId::Opus {
+                        *wedeo::codecs::symphonia::opus_encoder::RATES
+                            .iter()
+                            .min_by_key(|r| r.abs_diff(ap.sample_rate))
+                            .unwrap()
+                    } else if out_codec_id == CodecId::Ac3 {
                         wedeo::syntax::ac3::Config::nearest_rate(ap.sample_rate)
                     } else if out_codec_id == CodecId::Aac {
                         *wedeo::syntax::aac::MPEG4_AUDIO_SAMPLE_RATES[..13]
@@ -2304,6 +2309,30 @@ fn build_transcode_graph(
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = req.audio_bitrate.unwrap_or(ap.bit_rate);
+                let opus_config;
+                let vorbis_config;
+                let enc_factory: &dyn wedeo::core::EncoderFactory = if out_codec_id == CodecId::Opus
+                {
+                    opus_config = wedeo::codecs::symphonia::opus_encoder::Config::from_options(
+                        &req.codec_options,
+                    )?;
+                    opus_config.configure(&mut out_ap, req.audio_bitrate.unwrap_or(0))?;
+                    &opus_config
+                } else if out_codec_id == CodecId::Vorbis {
+                    let quality = req
+                        .codec_options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| matches!(k.as_str(), "q:a" | "qscale:a"))
+                        .map(|(_, s)| s.parse::<f32>())
+                        .transpose()
+                        .map_err(|_| Error::invalid_argument("vorbis", "invalid quality"))?;
+                    vorbis_config = wedeo::codecs::symphonia::vorbis_encoder::Config { quality };
+                    out_ap.bit_rate = req.audio_bitrate.unwrap_or(0);
+                    &vorbis_config
+                } else {
+                    enc_factory
+                };
                 if wav_adpcm {
                     let opt = |key: &str| {
                         req.codec_options
@@ -2432,6 +2461,11 @@ fn build_transcode_graph(
                 }
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Audio(ref mut ap_mut) = out_track.params {
+                    if out_codec_id == CodecId::Vorbis {
+                        let headers = wedeo::syntax::vorbis::Headers::parse(&extradata)?;
+                        ap_mut.initial_padding = (1u32 << (headers.ident[28] & 15)) / 2;
+                        ap_mut.frame_size = 64;
+                    }
                     ap_mut.extradata = extradata.clone();
                 }
                 let enc_pkt_contract = encoded_packet_contract(&out_fmt, out_codec_id, extradata);
@@ -3386,9 +3420,8 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc" | "caf" => {
-            mt == MediaType::Audio
-        }
+        "ogg" | "opus" | "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc"
+        | "caf" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3427,6 +3460,15 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
+    if codec == CodecId::Vorbis {
+        return SampleFormat::F32;
+    }
+    if codec == CodecId::Opus {
+        return match src.packed() {
+            SampleFormat::U8 | SampleFormat::S16 => SampleFormat::S16,
+            _ => SampleFormat::F32,
+        };
+    }
     if matches!(codec, CodecId::Flac | CodecId::Alac) {
         return match src.packed() {
             SampleFormat::U8 | SampleFormat::S16 => SampleFormat::S16,

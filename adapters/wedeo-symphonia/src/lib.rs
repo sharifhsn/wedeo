@@ -32,9 +32,14 @@ mod flac;
 mod ima;
 pub(crate) mod io_bridge;
 pub mod metadata;
+mod ogg;
 mod ogg_end;
+mod ogg_vorbis;
 pub mod opus;
+pub mod opus_encoder;
 pub mod sample_format;
+mod vorbis_decoder;
+pub mod vorbis_encoder;
 mod wavpack;
 
 use wedeo_core::Registry;
@@ -47,6 +52,11 @@ use wedeo_core::Registry;
 pub fn register_symphonia(reg: &mut Registry) {
     reg.register_encoder(std::sync::Arc::new(aac_encoder::Factory));
     reg.register_encoder(std::sync::Arc::new(alac_encoder::Factory));
+    reg.register_muxer(std::sync::Arc::new(ogg::Factory(false)));
+    reg.register_muxer(std::sync::Arc::new(ogg::Factory(true)));
+    reg.register_encoder(std::sync::Arc::new(opus_encoder::Config::default()));
+    reg.register_encoder(std::sync::Arc::new(vorbis_encoder::Config::default()));
+    reg.register_demuxer(std::sync::Arc::new(ogg_vorbis::Factory));
     ac3::register(reg);
     flac::register(reg);
     aifc::register(reg);

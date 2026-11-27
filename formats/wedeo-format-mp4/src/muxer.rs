@@ -546,7 +546,8 @@ impl Muxer for Mp4Muxer {
         // movenc represents AAC and AC-3 tail padding in elst while stts and
         // mdhd measure whole coded syncframes. Keep incoming raw clock
         // rounding when the packet carries no end-discard information.
-        let duration = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) && !self.fragmented
+        let duration = if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Opus)
+            && !self.fragmented
         {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
             track.trailing_media_ticks = pkt
@@ -561,7 +562,9 @@ impl Muxer for Mp4Muxer {
                 .max()
                 .unwrap_or(0);
             if track.trailing_media_ticks > 0 {
-                let coded_ticks = if track.codec_id == CodecId::Ac3 {
+                let coded_ticks = if track.codec_id == CodecId::Opus {
+                    i64::from(duration) + track.trailing_media_ticks
+                } else if track.codec_id == CodecId::Ac3 {
                     rescale_q(1536, sample_tb, track_tb)
                 } else {
                     samples
@@ -575,7 +578,8 @@ impl Muxer for Mp4Muxer {
         };
         if matches!(
             track.codec_id,
-            CodecId::Alac
+            CodecId::Opus
+                | CodecId::Alac
                 | CodecId::Aac
                 | CodecId::Ac3
                 | CodecId::Flac
@@ -879,6 +883,9 @@ fn audio_sample_clock(
 }
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
+    if desc.codec_id == CodecId::Opus {
+        return 48000;
+    }
     if matches!(
         desc.codec_id,
         CodecId::Alac

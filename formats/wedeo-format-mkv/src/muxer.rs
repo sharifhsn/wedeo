@@ -446,6 +446,7 @@ impl Muxer for MkvMuxer {
                     }
                     let fixed_samples = match track.codec_id {
                         CodecId::Ac3 => 1536,
+                        CodecId::Opus | CodecId::Vorbis => a.frame_size,
                         CodecId::Alac
                         | CodecId::Aac
                         | CodecId::Flac
@@ -471,6 +472,9 @@ impl Muxer for MkvMuxer {
                             CODEC_PRIVATE,
                             &wedeo_syntax::adpcm::wave_format(track.codec_id, a)?,
                         );
+                    } else if track.codec_id == CodecId::Vorbis {
+                        let headers = wedeo_syntax::vorbis::Headers::parse(&a.extradata)?;
+                        write_bytes_element(&mut entry, CODEC_PRIVATE, &headers.xiph_config());
                     } else if track.codec_id == CodecId::Alac {
                         write_bytes_element(
                             &mut entry,
@@ -483,7 +487,12 @@ impl Muxer for MkvMuxer {
                     if padding > 0 {
                         let rounding = if matches!(
                             track.codec_id,
-                            CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                            CodecId::Opus
+                                | CodecId::Vorbis
+                                | CodecId::Aac
+                                | CodecId::Ac3
+                                | CodecId::AdpcmMs
+                                | CodecId::AdpcmImaWav
                         ) {
                             u64::from(a.sample_rate / 2)
                         } else {
@@ -493,15 +502,20 @@ impl Muxer for MkvMuxer {
                             / u64::from(a.sample_rate);
                         write_uint_element(&mut entry, CODEC_DELAY, delay_ns);
                     }
+                    if track.codec_id == CodecId::Opus {
+                        write_uint_element(&mut entry, crate::ebml::SEEK_PRE_ROLL, 80_000_000);
+                    }
                     let mut audio_el = Vec::new();
                     let core_rate = if track.codec_id == CodecId::Aac {
                         wedeo_syntax::aac::parse_audio_specific_config(&a.extradata)
                             .map_or(a.sample_rate, |asc| asc.sample_rate)
+                    } else if track.codec_id == CodecId::Opus {
+                        48000
                     } else {
                         a.sample_rate
                     };
                     write_float64_element(&mut audio_el, SAMPLING_FREQUENCY, f64::from(core_rate));
-                    if core_rate != a.sample_rate {
+                    if core_rate != a.sample_rate && track.codec_id != CodecId::Opus {
                         write_float64_element(
                             &mut audio_el,
                             crate::ebml::OUTPUT_SAMPLING_FREQUENCY,
@@ -553,7 +567,9 @@ impl Muxer for MkvMuxer {
                 next_audio_sample: 0,
                 fixed_audio_samples: match track.codec_id {
                     CodecId::Ac3 => 1536,
-                    CodecId::Alac
+                    CodecId::Opus
+                    | CodecId::Vorbis
+                    | CodecId::Alac
                     | CodecId::Aac
                     | CodecId::Flac
                     | CodecId::AdpcmMs
@@ -815,7 +831,12 @@ impl Muxer for MkvMuxer {
                 SideData::SampleTrim { skip_end, .. } if skip_end > 0 => {
                     let rounding = if matches!(
                         codec_id,
-                        CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                        CodecId::Opus
+                            | CodecId::Vorbis
+                            | CodecId::Aac
+                            | CodecId::Ac3
+                            | CodecId::AdpcmMs
+                            | CodecId::AdpcmImaWav
                     ) {
                         u128::from(sample_rate / 2)
                     } else {

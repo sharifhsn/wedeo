@@ -311,3 +311,5 @@ mod tests {
         assert_eq!(info.units[1].type_name, "idr_w_radl");
     }
 }
+
+pub mod vorbis;

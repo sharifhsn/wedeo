@@ -35,7 +35,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - run: sudo apt-get update && sudo apt-get install -y nasm libasound2-dev ffmpeg
+      - run: sudo apt-get update && sudo apt-get install -y nasm libasound2-dev libopus-dev libvorbis-dev ffmpeg
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: taiki-e/install-action@nextest
@@ -60,6 +60,7 @@ jobs:
           python3 scripts/check_aac_profiles.py --wedeo target/debug/wedeo
           python3 scripts/check_alac.py --wedeo target/debug/wedeo
           python3 scripts/check_flac.py --wedeo target/debug/wedeo
+          python3 scripts/check_ogg_audio.py --wedeo target/debug/wedeo
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

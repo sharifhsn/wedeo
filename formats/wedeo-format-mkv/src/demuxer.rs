@@ -756,6 +756,18 @@ impl MkvDemuxer {
                     }
                 }
 
+                if codec_id == CodecId::Opus {
+                    final_rate = 48000;
+                    if codec_private.starts_with(b"OpusHead") && codec_private.len() >= 19 {
+                        let count = u32::from(codec_private[9]);
+                        channel_layout = match codec_private[18] {
+                            0 | 1 => wedeo_syntax::vorbis::layout(count),
+                            _ => ChannelLayout::unspec(count),
+                        };
+                    }
+                } else if codec_id == CodecId::Vorbis {
+                    channel_layout = wedeo_syntax::vorbis::layout(channels);
+                }
                 let sample_fmt = infer_audio_sample_format(codec_id, bit_depth);
                 let mut a = AudioStreamParams::new(final_rate, sample_fmt, channel_layout);
                 a.frame_size = frame_size;
@@ -1514,7 +1526,12 @@ impl MkvDemuxer {
             {
                 let rounding = if matches!(
                     desc.codec_id,
-                    CodecId::Aac | CodecId::Ac3 | CodecId::AdpcmMs | CodecId::AdpcmImaWav
+                    CodecId::Vorbis
+                        | CodecId::Opus
+                        | CodecId::Aac
+                        | CodecId::Ac3
+                        | CodecId::AdpcmMs
+                        | CodecId::AdpcmImaWav
                 ) {
                     500_000_000
                 } else {

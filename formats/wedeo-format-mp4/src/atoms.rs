@@ -846,6 +846,7 @@ fn write_alac_entry(track: &TrackState) -> Vec<u8> {
 
 fn write_opus_entry(track: &TrackState) -> Vec<u8> {
     let mut c = write_audio_header(track, 16);
+    c[24..28].copy_from_slice(&(48000u32 << 16).to_be_bytes());
     if track.extradata.len() >= 19 && &track.extradata[0..8] == b"OpusHead" {
         let mut dops = Vec::with_capacity(11);
         dops.push(0); // Version

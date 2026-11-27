@@ -44,12 +44,10 @@ Wedeo preserves the source presentation, while FFmpeg's Matroska copy emits
 
 ### Opus channel configuration
 
-**FFmpeg**: The Ogg/MKV demuxer reads the Opus ID header (RFC 7845) and
-sets channel count at demux time.
-
-**Wedeo**: Symphonia's demuxer may not expose channel count for Opus tracks
-in MKV containers. We extract it from the Opus ID header in extradata
-(byte 9) or default to stereo.
+The native Matroska reader uses OpusHead for channel count, speaker layout
+and the 48 kHz presentation clock. Mapping family 1 uses the standardized
+speaker order. Family 255 carries discrete channels without named speaker
+positions. The Ogg and MP4 paths preserve this distinction on readback.
 
 ### Mono representation
 
@@ -596,3 +594,37 @@ full-width integer PCM SHA-256, and the number of successful FLAC footer
 checks. It drains through EOF. The packet listing limit affects report
 formatting. See `scripts/check_flac.py` for independent waveform, checksum,
 packet-copy, metadata, speaker-layout and stream/EOF checks.
+
+## Ogg, Opus and Vorbis output
+
+The CLI encodes native Opus with `opus1` and Vorbis with `vorbis-enc`.
+The Ogg muxer uses the Rust `ogg` crate for packet lacing and page checksums.
+The decoder uses Symphonia for mono/stereo Vorbis and `rusty_vorbis` for
+coupled multichannel Vorbis. Examples with explicit and inferred codecs:
+
+```sh
+wedeo ffmpeg -i source.wav -c:a libopus -b:a 96k voice.opus
+wedeo ffmpeg -i source.wav -c:a libvorbis -q:a 4 music.ogg
+wedeo ffmpeg -i tracks.mka -c copy -f ogg pipe:1 > tracks.ogg
+```
+
+Opus presentation clocks run at 48 kHz even for an 8 kHz encoder input.
+Ogg granules, MP4 edits and Matroska CodecDelay/DiscardPadding describe
+the trimmed presentation. Vorbis timing depends on the overlap between
+successive packet block sizes. Wedeo gives newly encoded Vorbis a separate
+preroll page and preserves original Ogg page endpoints during a copy.
+The reference implementations are FFmpeg n9.1's `libopusenc.c`,
+`vorbis_parser.c`, `oggparsevorbis.c` and `oggenc.c`.
+
+The runtime gate checks full PCM readback through both decoders, multitrack
+payloads, language, pipes, clocks and tail samples. It compares samples
+decoded from the same lossy packets. Source-to-encoded quality and speed
+depend on the encoder and material. Mapping families 0, 1 and discrete 255
+are implemented for Opus. Ambisonic mappings and chained Ogg streams with
+new logical headers remain outside this coverage.
+
+A 299-sample, single-packet Opus Matroska file carries both 312 samples of
+encoder delay and 349 samples of tail discard. Wedeo recovers all 299 samples.
+FFmpeg n9.1 exposes 648 samples on that fixture from either writer. Both
+readers recover 299 from the corresponding Ogg presentation. A headers-only
+Opus Ogg input yields zero native samples and EOF during FFmpeg probing.

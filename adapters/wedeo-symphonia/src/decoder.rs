@@ -85,6 +85,7 @@ pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock)
             SideData::SampleTrim { .. }
                 | SideData::NewExtradata(_)
                 | SideData::OriginalAdtsFrame(_)
+                | SideData::OggPage { .. }
         ) {
             block.side_data.push(sd.clone());
         }
@@ -139,6 +140,7 @@ pub struct SymphoniaDecoderWrapper {
     drained: bool,
     pending_skip: usize,
     alac_reorder: bool,
+    vorbis: bool,
     sample_rate: u32,
     channel_layout: ChannelLayout,
     track_id: TrackId,
@@ -150,6 +152,7 @@ pub struct SymphoniaDecoderWrapper {
 }
 
 enum Backend {
+    Vorbis(Box<crate::vorbis_decoder::Multi>),
     Aac(Box<crate::aac_decoder::AacDecoder>),
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
     Ima(crate::ima::ImaWav),
@@ -186,7 +189,10 @@ impl SymphoniaDecoderWrapper {
             }
         }
 
-        if !audio.extradata.is_empty() {
+        if track.codec_id == CodecId::Vorbis {
+            let cfg = wedeo_syntax::vorbis::Headers::parse(&audio.extradata)?;
+            sp.with_extra_data(cfg.symphonia_config().into_boxed_slice());
+        } else if !audio.extradata.is_empty() {
             let config = if track.codec_id == CodecId::Flac {
                 wedeo_syntax::flac::streaminfo(&audio.extradata)?
             } else if track.codec_id == CodecId::Alac {
@@ -219,7 +225,17 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = if track.codec_id == CodecId::Aac
+        let inner = if track.codec_id == CodecId::Vorbis
+            && (3..=8).contains(&audio.channel_layout.nb_channels)
+        {
+            let channels = sp
+                .channels
+                .ok_or_else(|| Error::invalid_data("vorbis", "missing speakers"))?;
+            Backend::Vorbis(Box::new(crate::vorbis_decoder::Multi::new(
+                &audio.extradata,
+                symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
+            )?))
+        } else if track.codec_id == CodecId::Aac
             && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&audio.extradata)
             && crate::aac_decoder::AacDecoder::handles(&asc)
         {
@@ -272,6 +288,7 @@ impl SymphoniaDecoderWrapper {
             flac_checks: (track.codec_id == CodecId::Flac).then_some(0),
             drained: false,
             pending_skip: 0,
+            vorbis: track.codec_id == CodecId::Vorbis,
             alac_reorder: track.codec_id == CodecId::Alac && audio.channel_layout.nb_channels >= 7,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
@@ -394,6 +411,7 @@ impl Decoder for SymphoniaDecoderWrapper {
 
             let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
+                Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Aac(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
@@ -494,7 +512,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             }
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
-            if matches!(self.inner, Backend::ImaQt(_)) && trim_start != 0 {
+            if (self.vorbis || matches!(self.inner, Backend::ImaQt(_))) && trim_start != 0 {
                 let ticks = rescale_q(
                     trim_start.min(block.nb_samples as usize) as i64,
                     Rational::new(1, effective_sr as i32),
@@ -502,6 +520,13 @@ impl Decoder for SymphoniaDecoderWrapper {
                 );
                 block.pts = block.pts.checked_add(ticks).unwrap_or(Timestamp::NONE);
             }
+            // decode.c ignores an EOS discard larger than the decoder's final
+            // window (possible when the first Vorbis audio page is also EOS).
+            let trim_end = if trim_end > block.nb_samples as usize && self.vorbis {
+                0
+            } else {
+                trim_end
+            };
             let trim_end = trim_end.saturating_add(pad_frames);
             // Decode preroll to establish the AAC overlap state. Empty edits
             // shift presentation time without inserting silent PCM into this track.
@@ -553,6 +578,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        if let Backend::Vorbis(decoder) = &mut self.inner {
+            decoder.reset();
+        }
         if let Backend::Aac(decoder) = &mut self.inner {
             decoder.reset();
         }

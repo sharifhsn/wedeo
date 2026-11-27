@@ -57,7 +57,7 @@ enum OpusStreams {
 
 // Indices into the Opus family-1 (Vorbis order) map for each native PCM
 // channel, in FFmpeg's ff_vorbis_channel_layout_offsets order.
-const VORBIS_ORDER: [&[usize]; 8] = [
+pub(crate) const VORBIS_ORDER: [&[usize]; 8] = [
     &[0],
     &[0, 1],
     &[0, 2, 1],
@@ -113,24 +113,27 @@ impl OpusDecoderWrapper {
                     ChannelLayout::default_for_count(channels as u32),
                 )
             }
-            (1, Some(header)) if channels <= 8 => {
-                let mut table = ChannelMappingTable::parse(1, channels as u8, &header[11..])
+            (1 | 255, Some(header)) if family == 255 || channels <= 8 => {
+                let mut table = ChannelMappingTable::parse(family, channels as u8, &header[11..])
                     .ok_or_else(|| {
-                        Error::invalid_data(COMPONENT, "truncated Opus channel mapping table")
-                    })?;
-                table.mapping = VORBIS_ORDER[channels - 1]
-                    .iter()
-                    .map(|&i| table.mapping[i])
-                    .collect();
+                    Error::invalid_data(COMPONENT, "truncated Opus channel mapping table")
+                })?;
+                if family == 1 {
+                    table.mapping = VORBIS_ORDER[channels - 1]
+                        .iter()
+                        .map(|&i| table.mapping[i])
+                        .collect();
+                }
                 let mut dec = MultistreamDecoder::from_mapping_table(opus_rate, &table)
                     .map_err(init_error)?;
                 dec.set_gain(gain);
                 // RFC 7845 family 1 has a fixed speaker assignment for each count.
-                let mask = [0x4, 0x3, 0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f][channels - 1];
-                (
-                    OpusStreams::Mapped(Box::new(dec)),
-                    ChannelLayout::from_wav_channel_mask(mask),
-                )
+                let layout = if family == 255 {
+                    ChannelLayout::unspec(channels as u32)
+                } else {
+                    wedeo_syntax::vorbis::layout(channels as u32)
+                };
+                (OpusStreams::Mapped(Box::new(dec)), layout)
             }
             _ => {
                 return Err(Error::unsupported(

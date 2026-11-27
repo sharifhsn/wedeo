@@ -232,9 +232,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             | "-muxdelay"
             | "-probesize"
             | "-analyzeduration"
-            | "-q:a"
             | "-q:v"
-            | "-qscale:a"
             | "-qscale:v"
             | "-r" => {
                 let _ = next_arg(args, &mut i, arg)?;

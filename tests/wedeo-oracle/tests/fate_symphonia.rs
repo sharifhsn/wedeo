@@ -828,3 +828,52 @@ fn native_flac_seek_preserves_every_sample_through_eos() {
         assert_eq!(offset, expected.len());
     }
 }
+
+#[test]
+fn vorbis_seek_primes_overlap_and_returns_the_exact_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("seek.ogg");
+    let status = Command::new(system_ffmpeg_bin())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=733:sample_rate=48000:duration=6.73",
+            "-ac",
+            "2",
+            "-c:a",
+            "libvorbis",
+        ])
+        .arg(&path)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let (_, _, _, all) = decode_wedeo_samples_raw(&path);
+    let mut r = wedeo::audio::AudioReader::open(&default_registry(), &path).unwrap();
+    for tick in [0, 497, 199117, 775, 281003] {
+        r.seek(SeekTarget {
+            track: None,
+            time_base: Rational::new(1, 48000),
+            timestamp: Timestamp::new(tick),
+            backward: true,
+        })
+        .unwrap();
+        let mut bytes = Vec::new();
+        while let Some(block) = r.next_block().unwrap() {
+            if block.nb_samples == 0 {
+                continue;
+            }
+            if bytes.is_empty() {
+                assert_eq!(block.pts.get(), Some(tick));
+            }
+            bytes.extend_from_slice(block.planes[0].data());
+        }
+        assert_eq!(bytes.len(), all.len() - tick as usize * 8);
+        assert!(
+            bytes == all[tick as usize * 8..],
+            "Vorbis overlap changed after seek to {tick}"
+        );
+    }
+}
