@@ -1132,7 +1132,9 @@ impl Demuxer for Mp4Demuxer {
         if desc.codec_id != CodecId::Eac3 {
             return Ok(RecvStatus::Ready(p));
         }
-        self.ec3_units = crate::ec3::split(desc, p)?;
+        let track = &self.tracks[p.track_id.0 as usize];
+        let final_sample = !self.is_fragmented && track.current_sample == track.samples.len();
+        self.ec3_units = crate::ec3::split(desc, p, final_sample)?;
         Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }
 

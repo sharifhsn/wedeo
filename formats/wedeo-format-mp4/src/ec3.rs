@@ -83,6 +83,7 @@ impl Group {
 pub(crate) fn split(
     desc: &TrackDescriptor,
     p: Packet,
+    final_sample: bool,
 ) -> Result<std::collections::VecDeque<Packet>> {
     let mut units = std::collections::VecDeque::new();
     let mut at = 0;
@@ -110,7 +111,13 @@ pub(crate) fn split(
             .ok_or_else(|| Error::invalid_data("mp4/ec3", "invalid syncframe range"))?;
         unit.pos = p.pos.map(|v| v + at as u64);
         unit.duration = rescale_q(h.blocks as i64 * 256, tb, p.time_base);
-        let mut keep = (p.duration - offset).clamp(0, unit.duration);
+        // An interior stts interval can be a rounded Matroska or 90 kHz tick.
+        // Only the last sample duration or a real presentation edit can trim PCM.
+        let mut keep = if final_sample && p.duration > 0 {
+            (p.duration - offset).clamp(0, unit.duration)
+        } else {
+            unit.duration
+        };
         if let Some((_, edit)) = desc.single_media_edit() {
             let edit_end = rescale_q(
                 edit.media_time.raw().saturating_add(edit.duration),

@@ -78,6 +78,13 @@ def main():
                     boxed = d / "copy.mka"
                     run(*wd, "-i", out, "-c", "copy", boxed)
                     assert run(*wd, "-i", boxed, "-c", "copy", "-f", "eac3", "pipe:1") == coded
+                    if sr==44100:
+                        movie=d/"untrimmed.mp4"
+                        run(*wd, "-i", out, "-c", "copy", movie)
+                        run(*wd, "-i", movie, "-c:a", "pcm_f32le", decoded)
+                        from_movie=pcm(decoded)
+                        run(*wd, "-i", out, "-c:a", "pcm_f32le", decoded)
+                        assert pcm(decoded)==from_movie and pcm(movie)==pcm(out,True)
         # These one-frame elementary files also resemble AV1 when only a
         # few bytes are considered. Probe stdin with no extension hint.
         for count, bps, frames in [(1, 192000, 1536), (255, 2500000, 512), (256, 2500000, 512)]:
