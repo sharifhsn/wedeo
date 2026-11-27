@@ -8,6 +8,7 @@ mod audio_filters;
 mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;
+mod frame_rgb24;
 mod json;
 mod mcp;
 mod ops;
@@ -71,6 +72,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         }
         "studio" => cmd_studio(rest),
         "inspect" => cmd_inspect(&reg, rest),
+        "frame-rgb24" => frame_rgb24::run(&reg, rest),
         "explain" => cmd_explain(&reg, rest),
         "transcode" => cmd_transcode(&reg, rest),
         "cut" => cmd_cut(&reg, rest),
@@ -107,6 +109,7 @@ Usage:
 Commands:
   studio        Open the browser studio (use --url to print the link)
   inspect       Inspect container AST, tracks, colorimetry, packets/GOP/NALs, and StreamHealth
+  frame-rgb24   Write packed RGB pixels from a PNG, JPEG, or first decoded video picture
   explain       Compile pipeline via wedeo-graph without running (nodes, bridges, GPU notes)
   transcode     Transcode or remux media preserving tracks, metadata, chapters, and rotation
   cut           Cut time ranges (--mode keyframe|smart|reencode via wedeo_graph::timeline)

@@ -16,7 +16,7 @@ use wedeo_core::{
     MediaType, MediaUnit, Packet, PictureType, PixelLayout, Rational, RecvStatus, Registry, Result,
     SendStatus, StreamHealth, Timestamp, TrackDescriptor, TrackId, VideoFrame,
 };
-use wedeo_syntax::h264::{nal_to_rbsp, parse_avcc};
+use wedeo_syntax::h264::{nal_to_rbsp, parse_avcc, rbsp_bit_length};
 
 use crate::bitstream::{BitRead, BitReadBE, get_ue_golomb};
 use crate::deblock::{self, PictureBuffer};
@@ -1363,7 +1363,6 @@ impl H264Decoder {
         let mb_width = sps.mb_width;
         let mb_height = sps.mb_height;
         let total_mbs = mb_width * mb_height;
-        let rbsp_bits = rbsp.len() * 8;
 
         // Create a bitstream reader starting at the macroblock data.
         let mut padded = Vec::with_capacity(rbsp.len() + 8);
@@ -1381,7 +1380,7 @@ impl H264Decoder {
         if is_mbaff {
             return Self::decode_slice_cavlc_mbaff(
                 &mut br,
-                rbsp_bits,
+                rbsp.len() * 8,
                 hdr,
                 sps,
                 pps,
@@ -1395,7 +1394,9 @@ impl H264Decoder {
         let deblock_enabled = true;
         let mut mb_addr = first_mb;
 
-        while mb_addr < total_mbs {
+        // A final coded macroblock can fit in fewer than eight bits.
+        let data_bits = rbsp_bit_length(rbsp);
+        while mb_addr < total_mbs && br.consumed() < data_bits {
             let mb_x = mb_addr % mb_width;
             let mb_y = mb_addr / mb_width;
 
@@ -1414,20 +1415,7 @@ impl H264Decoder {
             }
 
             if is_inter_slice {
-                // For inter slices, mb_skip_run MUST be parsed before any
-                // early-exit check.  The skip run can signal that the very last
-                // MB in the frame is a P_SKIP; if we broke out before parsing
-                // it (because only the run + RBSP trailing bits remain), that
-                // MB would stay at the zero-initialised value.
-                //
-                // However, if parsing fails because we've consumed almost all
-                // RBSP data (only trailing bits remain), that's a normal end
-                // of slice, not an error.
-                let mb_skip_run = match get_ue_golomb(&mut br) {
-                    Ok(v) => v,
-                    Err(_) if br.consumed() + 8 >= rbsp_bits => break,
-                    Err(e) => return Err(e),
-                };
+                let mb_skip_run = get_ue_golomb(&mut br)?;
 
                 // Process skipped MBs
                 for _ in 0..mb_skip_run {
@@ -1455,15 +1443,7 @@ impl H264Decoder {
                     }
                 }
 
-                if mb_addr >= total_mbs {
-                    break; // Skip run consumed remaining MBs
-                }
-
-                // Check if we've consumed all RBSP data after skip run.
-                // Use a tight margin: the stop bit is 1 bit + ≤7 alignment
-                // zeros, but after a skip run we may still have a coded MB.
-                // A coded MB needs at least a mb_type UE code (1 bit min).
-                if br.consumed() + 1 >= rbsp_bits {
+                if mb_addr >= total_mbs || br.consumed() >= data_bits {
                     break;
                 }
 
@@ -1474,11 +1454,6 @@ impl H264Decoder {
                     fdc.neighbor_ctx.new_row();
                     fdc.neighbor_ctx.top_available = mb_y > 0
                         && fdc.slice_table[(mb_addr - mb_width) as usize] == fdc.current_slice;
-                }
-            } else {
-                // Intra slice: no skip run, but guard against reading past end.
-                if br.consumed() + 8 >= rbsp_bits {
-                    break;
                 }
             }
 

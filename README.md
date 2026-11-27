@@ -42,6 +42,16 @@ target/debug/wedeo ffmpeg -i voice.wav -c:a pcm_mulaw -f au pipe:1 > voice.au
 
 Use `uvx wedeo --help` to explore the native commands or `uvx wedeo studio` to open the browser studio. The FFmpeg interface supports a subset of FFmpeg options. The prebuilt wheel runs on x86-64 Linux with glibc 2.39 or later. Source installs require Rust and NASM.
 
+### Read a texture from a file
+
+The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.
+
+```sh
+wedeo frame-rgb24 texture.png > texture.rgb 2> texture.json
+```
+
+On success, stdout contains exactly `width × height × 3` bytes. Start at the top left and read unsigned 8-bit red, green, blue triples across each row. The JSON object on stderr gives `width`, `height`, `stride` in bytes, and `pixel_format` (`rgb24`). Stills honor EXIF orientation and discard alpha without compositing. The output limit is 33,554,432 pixels. Check the exit status before consuming either stream.
+
 ### What happens to the second audio track?
 
 In a two-second test clip with one H.264 video track and two distinct AAC audio tracks, FFmpeg 7.1.5 selected one video and one audio track for `-c copy`. Wedeo 0.3.1 copied all three to Matroska. FFmpeg also copied all three with `-map 0 -c copy`. We compared the SHA-256 of every encoded packet in stream order: 48 video packets and 95 packets per audio track. This example checks track selection and payloads; timestamps and container metadata have separate semantics.

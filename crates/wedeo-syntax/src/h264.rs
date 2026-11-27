@@ -11,9 +11,10 @@ use wedeo_core::{
 };
 
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
+pub use crate::startcode::rbsp_bit_length;
 use crate::startcode::{
     AnnexBIter, RawAnnexBNal, annexb_to_length_prefixed, ebsp_to_rbsp, ebsp_to_rbsp_into,
-    find_start_code, length_prefixed_to_annexb, rbsp_bit_length, rbsp_to_ebsp,
+    find_start_code, length_prefixed_to_annexb, rbsp_to_ebsp,
 };
 
 pub const MAX_SPS_COUNT: usize = 32;

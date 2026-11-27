@@ -617,3 +617,64 @@ fn decoded_proof_accounts_for_unrendered_subtitle_track() {
         );
     }
 }
+
+#[test]
+fn frame_rgb24_file_fed_textures() {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/textures");
+    let decode = |name: &str, width, height| {
+        let out = Command::new(wedeo_bin())
+            .arg("frame-rgb24")
+            .arg(fixtures.join(name))
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let info: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(info["pixel_format"], "rgb24");
+        assert_eq!(info["width"], width);
+        assert_eq!(info["height"], height);
+        assert_eq!(info["stride"], width * 3);
+        assert_eq!(out.stdout.len(), width * height * 3);
+        out.stdout
+    };
+    let png = decode("corners.png", 3usize, 2usize);
+    // Third pixel is fully transparent blue in the source.
+    assert_eq!(
+        png,
+        [
+            255, 0, 0, 0, 255, 0, 0, 0, 255, 16, 32, 48, 64, 80, 96, 112, 128, 144
+        ]
+    );
+
+    // Stored as 17x9 red-left/blue-right, oriented clockwise by EXIF.
+    let jpeg = decode("oriented.jpg", 9, 17);
+    for (i, pixel) in jpeg.chunks_exact(3).enumerate() {
+        let expected = if i / 9 < 8 { [248, 8, 7] } else { [8, 7, 248] };
+        assert_eq!(pixel, expected, "pixel {i}");
+    }
+
+    // Two H.264 pictures invert the stripes. Only the first picture should be emitted.
+    let mp4 = decode("stripes.mp4", 18, 10);
+    for (i, value) in mp4.into_iter().enumerate() {
+        let expected = if i < 18 * 5 * 3 { 0 } else { 255 };
+        assert_eq!(value, expected, "byte {i}");
+    }
+
+    let truncated = temp_path("incomplete.png");
+    std::fs::write(
+        &truncated,
+        &std::fs::read(fixtures.join("corners.png")).unwrap()[..25],
+    )
+    .unwrap();
+    let out = Command::new(wedeo_bin())
+        .arg("frame-rgb24")
+        .arg(&truncated)
+        .output()
+        .unwrap();
+    std::fs::remove_file(truncated).unwrap();
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+}
