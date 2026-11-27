@@ -96,6 +96,52 @@ pub trait AudioFilter: Send {
     }
 }
 
+/// Run a timestamp-sensitive audio filter on its decoded sample clock. A
+/// coarse container timestamp identifies a range of possible sample offsets.
+/// Prefer the end of the previous decoded block when it rounds to that tick.
+pub fn on_sample_clock<F: AudioFilter>(filter: F) -> impl AudioFilter {
+    struct Clocked<F> {
+        filter: F,
+        next: Option<(u32, i64)>,
+    }
+    impl<F: AudioFilter> AudioFilter for Clocked<F> {
+        fn negotiate(&mut self, input: &AudioContract) -> Result<AudioContract> {
+            self.filter.negotiate(input)
+        }
+        fn process(
+            &mut self,
+            mut block: AudioBlock,
+            pool: &BufferPool,
+        ) -> Result<Option<AudioBlock>> {
+            let rate = block.sample_rate;
+            if rate == 0 || rate > i32::MAX as u32 {
+                return Err(Error::invalid_data("audio_clock", "invalid decoded rate"));
+            }
+            let sample_tb = Rational::new(1, rate as i32);
+            let input_tb = if block.time_base.is_valid() {
+                block.time_base
+            } else {
+                sample_tb
+            };
+            let expected = self.next.filter(|(r, _)| *r == rate).map(|(_, n)| n);
+            let pts = match (block.pts.get(), expected) {
+                (Some(t), Some(n)) if rescale_q(n, sample_tb, input_tb) == t => n,
+                (Some(t), _) => rescale_q(t, input_tb, sample_tb),
+                (None, n) => n.unwrap_or(0),
+            };
+            self.next = Some((rate, pts.saturating_add(i64::from(block.nb_samples))));
+            block.time_base = sample_tb;
+            block.pts = Timestamp::new(pts);
+            block.duration = i64::from(block.nb_samples);
+            self.filter.process(block, pool)
+        }
+        fn flush(&mut self, pool: &BufferPool) -> Result<Option<AudioBlock>> {
+            self.filter.flush(pool)
+        }
+    }
+    Clocked { filter, next: None }
+}
+
 /// First-class custom GPU WGSL compute shader filter.
 pub trait WgslFilter: Send {
     /// WGSL compute shader source text.
@@ -829,27 +875,69 @@ impl VideoFilter for TrimFilter {
 
 impl AudioFilter for TrimFilter {
     fn process(&mut self, mut block: AudioBlock, _pool: &BufferPool) -> Result<Option<AudioBlock>> {
-        if !block.pts.is_known() {
+        let Some(pts) = block.pts.get() else {
             return Ok(None);
+        };
+        if block.sample_rate == 0 || block.sample_rate > i32::MAX as u32 {
+            return Err(Error::invalid_data("atrim", "invalid decoded sample rate"));
         }
-        let tb = if block.time_base.is_valid() {
+        let sample_tb = Rational::new(1, block.sample_rate as i32);
+        let input_tb = if block.time_base.is_valid() {
             block.time_base
         } else {
             self.range.time_base
         };
-        if !self.range.contains(block.pts, tb) {
+        let position = rescale_q(pts, input_tb, sample_tb);
+        let interval = self.range.rescale(sample_tb);
+        let Some(start) = interval.start.get() else {
+            return Ok(None);
+        };
+        let Some(end) = interval.end.get() else {
+            return Ok(None);
+        };
+        let count = i64::from(block.nb_samples);
+        let first = start.saturating_sub(position).clamp(0, count);
+        let last = end.saturating_sub(position).clamp(0, count);
+        if last <= first {
             return Ok(None);
         }
-        if self.zero_based
-            && let Some(start_raw) = self.range.start.get()
-        {
-            let start_in_tb = if self.range.time_base.is_valid() && tb.is_valid() {
-                rescale_q(start_raw, self.range.time_base, tb)
+        if first != 0 || last != count {
+            let channels = if block.format.is_planar() {
+                1
             } else {
-                start_raw
+                block.channel_layout.nb_channels as usize
             };
-            block.pts = block.pts.checked_sub(start_in_tb).unwrap_or(block.pts);
+            let stride = block
+                .format
+                .bytes_per_sample()
+                .checked_mul(channels)
+                .filter(|s| *s > 0)
+                .ok_or_else(|| Error::invalid_data("atrim", "invalid sample stride"))?;
+            let from = (first as usize)
+                .checked_mul(stride)
+                .ok_or_else(|| Error::invalid_data("atrim", "sample offset overflow"))?;
+            let to = (last as usize)
+                .checked_mul(stride)
+                .ok_or_else(|| Error::invalid_data("atrim", "sample length overflow"))?;
+            if block.planes.len() != block.expected_plane_count() {
+                return Err(Error::invalid_data("atrim", "invalid plane count"));
+            }
+            for plane in &mut block.planes {
+                *plane = plane
+                    .subslice(from..to)
+                    .ok_or_else(|| Error::invalid_data("atrim", "short audio plane"))?;
+            }
+            block.nb_samples = (last - first) as u32;
         }
+        // Keep cut points in sample ticks even for coarse container clocks.
+        let first_pts = position.saturating_add(first);
+        block.pts = Timestamp::new(if self.zero_based {
+            first_pts.saturating_sub(start)
+        } else {
+            first_pts
+        });
+        block.duration = last - first;
+        block.time_base = sample_tb;
         Ok(Some(block))
     }
 }

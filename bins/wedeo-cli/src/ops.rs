@@ -2525,7 +2525,7 @@ fn build_transcode_graph(
                     let n_trim = builder.add_audio_filter(
                         "trim_audio",
                         dec_contract.clone(),
-                        TrimFilter::new(clip, true),
+                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
                     )?;
                     builder.connect(cur_node, 0, n_trim, 0)?;
                     cur_node = n_trim;
