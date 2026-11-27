@@ -347,6 +347,7 @@ impl GraphNode for DemuxerNode {
 
 /// Sink node wrapping a [`Muxer`].
 pub struct MuxerNode {
+    interleave: Option<crate::interleave::Interleaver>,
     name: String,
     muxer: Option<Box<dyn Muxer>>,
     header: ContainerHeader,
@@ -360,6 +361,7 @@ impl MuxerNode {
         let name = format!("muxer({})", header.format_name);
         Self {
             name,
+            interleave: crate::interleave::Interleaver::for_header(&header),
             muxer: Some(muxer),
             header,
             header_written: false,
@@ -401,8 +403,12 @@ impl GraphNode for MuxerNode {
             muxer.write_header(&self.header)?;
             self.header_written = true;
         }
-        muxer.write_packet(&pkt)?;
-        self.packets_written += 1;
+        self.packets_written += if let Some(queue) = &mut self.interleave {
+            queue.push(pkt, muxer.as_mut())?
+        } else {
+            muxer.write_packet(&pkt)?;
+            1
+        };
         Ok(Vec::new())
     }
 
@@ -415,6 +421,9 @@ impl GraphNode for MuxerNode {
             if !self.header_written {
                 muxer.write_header(&self.header)?;
                 self.header_written = true;
+            }
+            if let Some(queue) = &mut self.interleave {
+                self.packets_written += queue.drain(muxer.as_mut(), true)?;
             }
             muxer.finalize()?;
         }

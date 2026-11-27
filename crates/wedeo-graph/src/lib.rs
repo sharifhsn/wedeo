@@ -8,6 +8,7 @@ pub mod contract;
 pub mod dag;
 pub mod envelope;
 pub mod filter;
+mod interleave;
 pub mod timeline;
 
 pub use contract::{

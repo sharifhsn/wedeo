@@ -42,17 +42,21 @@ def main():
             inputs += ["-i", wav]
         left, right = "[0:a]asetpts=PTS+0.112/TB[l]", "[1:a]asetpts=PTS+0.037/TB[r]"
         generated = {}
-        for fmt, codec in [("matroska", "pcm_s16le"), ("matroska", "aac"), ("mp4", "flac")]:
+        for fmt, codec in [("matroska", "pcm_s16le"), ("matroska", "aac"), ("mp4", "flac"),
+                           ("matroska", "libopus"), ("mp4", "libopus")]:
             src = root / f"{codec}.{fmt}"
             run(*ff, *inputs, "-filter_complex", left + ";" + right, "-map", "[l]", "-map", "[r]",
                 "-c:a", codec, *(["-movflags", "+faststart"] if fmt == "mp4" else []), "-f", fmt, src)
             generated[codec] = src
             assert geometry([args.wedeo, "ffprobe"], src) == geometry([probe], src), src
-            for flags, output, stdin in [
+            cases = [
                 ([], "copy", False), (["-copyts"], "copy", True),
                 (["-copyts", "-start_at_zero"], "copy", False), (["-itsoffset", "23ms"], "copy", False),
                 (["-itsoffset", "-13ms"], "copy", True), ([], "pcm_s16le", True),
-            ]:
+            ]
+            if codec == "libopus":
+                cases = [(flags, "pcm_s16le", pipe) for flags in ([], ["-copyts"]) for pipe in (False, True)]
+            for flags, output, stdin in cases:
                 opts = [*flags, "-i", "pipe:0" if stdin else src, "-map", "0:a", "-c:a", output]
                 results = []
                 for exe, name in [(ff, "ref"), (wd, "wedeo")]:
@@ -64,7 +68,7 @@ def main():
                 for i, ((rs, rp, rb), (ws, wp, wb)) in enumerate(zip(ref, actual)):
                     case = fmt, codec, flags, output, i
                     assert rs == ws and len(rb) == len(wb) and any(rb), case
-                    if codec != "aac" or output == "copy":
+                    if codec not in ("aac", "libopus") or output == "copy":
                         assert rb == wb and rp == wp, case
                     else:
                         assert [(p["pts"], p["dts"], p["duration"]) for p in rp] == [
