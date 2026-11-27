@@ -9,7 +9,21 @@ pub struct Headers<'a> {
 impl<'a> Headers<'a> {
     pub fn parse(extra: &'a [u8]) -> Result<Self> {
         let invalid = || Error::invalid_data("vorbis", "invalid Vorbis configuration headers");
-        let (ident, comment, setup) = if extra.first() == Some(&2) {
+        let (ident, comment, setup) = if extra.starts_with(&30u16.to_be_bytes()) {
+            // avpriv_split_xiph_headers also accepts three 16-bit
+            // big-endian lengths, each immediately preceding its header.
+            fn field<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+                let (size, rest) = data.split_first_chunk::<2>()?;
+                let (header, tail) =
+                    rest.split_at_checked(usize::from(u16::from_be_bytes(*size)))?;
+                *data = tail;
+                Some(header)
+            }
+            let mut data = extra;
+            let ident = field(&mut data).ok_or_else(invalid)?;
+            let comment = field(&mut data).ok_or_else(invalid)?;
+            (ident, Some(comment), field(&mut data).ok_or_else(invalid)?)
+        } else if extra.first() == Some(&2) {
             let mut tail = &extra[1..];
             let mut sizes = [0usize; 2];
             for size in &mut sizes {
@@ -68,6 +82,7 @@ impl<'a> Headers<'a> {
 /// The packet-duration parser in libavcodec/vorbis_parser.c reads the mode
 /// records immediately before the setup framing bit, then only needs each
 /// audio packet's first byte.
+#[derive(Clone)]
 pub struct PacketClock {
     blocks: [i64; 2],
     long_modes: Vec<bool>,

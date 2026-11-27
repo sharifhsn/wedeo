@@ -13,6 +13,7 @@ pub(super) struct ProbeClock {
     matroska: bool,
     reordered_pts: Vec<Option<i64>>,
     vorbis_comments: bool,
+    matroska_vorbis: Option<wedeo::syntax::vorbis::PacketClock>,
     first: bool,
 }
 
@@ -74,6 +75,14 @@ impl ProbeClock {
             first: true,
             matroska: format == "matroska",
             reordered_pts: vec![None; reorder],
+            matroska_vorbis: if format == "matroska" && t.codec_id == CodecId::Vorbis {
+                t.params
+                    .audio()
+                    .and_then(|a| wedeo::syntax::vorbis::Headers::parse(&a.extradata).ok())
+                    .and_then(|h| wedeo::syntax::vorbis::PacketClock::new(&h).ok())
+            } else {
+                None
+            },
             vorbis_comments: format == "ogg" && t.codec_id == CodecId::Vorbis,
         }
     }
@@ -145,7 +154,7 @@ impl ProbeClock {
         }
         if self.media_start > 0 {
             // mov_fix_index accumulates skip_samples in edit-list track ticks.
-            if self.first && t.params.audio().is_some() {
+            if self.first && t.params.audio().is_some() && t.codec_id != CodecId::Vorbis {
                 skip = self
                     .media_start
                     .saturating_sub(pkt.pts.get().unwrap_or(0))
@@ -170,7 +179,29 @@ impl ProbeClock {
             self.reordered_pts.sort_unstable();
             dts = self.reordered_pts.remove(0);
         }
-        let vorbis_tags = self.first && self.vorbis_comments && !t.metadata.is_empty();
+        // Vorbis block duration depends on the preceding packet, even when
+        // an integral container duration happened to be supplied for that packet.
+        if let Some(clock) = &mut self.matroska_vorbis
+            && let Ok(n) = clock.duration(pkt.data.data())
+            && duration == 0
+            && let Some(a) = t.params.audio()
+        {
+            duration = rescale_q_rnd(
+                n,
+                Rational::new(1, a.sample_rate as i32),
+                self.output,
+                Rounding::Down,
+                false,
+            );
+        }
+        if self.first
+            && self.matroska
+            && t.codec_id == CodecId::Vorbis
+            && let Some(audio) = t.params.audio()
+        {
+            skip = skip.max(audio.initial_padding);
+        }
+        let vorbis_tags = self.first && self.vorbis_comments;
         self.first = false;
         let mut fields = vec![
             (

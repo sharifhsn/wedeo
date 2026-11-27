@@ -665,6 +665,8 @@ preroll page and preserves original Ogg page endpoints during a copy.
 The reference implementations are FFmpeg n9.1's `libopusenc.c`,
 `vorbis_parser.c`, `oggparsevorbis.c` and `oggenc.c`.
 
+Classic MP4 also carries Vorbis in an `mp4a` entry with ES descriptor object type `0xDD`, as registered by FFmpeg. Wedeo reads the Vorbis identification and setup headers, writes a matching sample entry, and uses the overlap between coded blocks to retain end padding and priming on remux. Xiph-laced and legacy 16-bit-length header packings are accepted. The runtime gate checks an independently authored 16 kHz recording and Wedeo-authored mono, stereo and surround files. Fragmented stdout output can retain extra terminal samples. On the measured 16,037-sample source, both FFmpeg and Wedeo fragment outputs decoded to 16,256 sample frames. Classic file output retained all 16,037 exactly in length.
+
 The runtime gate checks full PCM readback through both decoders, multitrack
 payloads, language, pipes, clocks and tail samples. It compares samples
 decoded from the same lossy packets. Source-to-encoded quality and speed

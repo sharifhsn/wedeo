@@ -31,7 +31,10 @@ impl AudioSequence {
         samples: &[SampleEntry],
         grouped: bool,
     ) -> Result<Option<Self>> {
-        if track.edit_list.is_empty() || track.single_media_edit().is_some() {
+        if track.edit_list.is_empty()
+            || (track.codec_id != wedeo_core::CodecId::Vorbis
+                && track.single_media_edit().is_some())
+        {
             return Ok(None);
         }
         let mut seen_media = false;
@@ -77,13 +80,14 @@ impl AudioSequence {
             }
             // Only the first edit can begin part-way through an audio packet
             // (mov_fix_index). Later edits discard whole leading packets.
-            let audible = if is_first {
+            let trim_first = is_first && track.codec_id != wedeo_core::CodecId::Vorbis;
+            let audible = if trim_first {
                 samples[..stop]
                     .partition_point(|s| s.dts.saturating_add(i64::from(s.duration)) <= start)
             } else {
                 samples[..stop].partition_point(|s| s.dts < start)
             };
-            let origin = if is_first {
+            let origin = if trim_first {
                 start
             } else {
                 samples.get(audible).map_or(end, |s| s.dts)
@@ -253,7 +257,9 @@ impl AudioSequence {
         if self.discarded(flags_index) {
             pkt.flags.insert(PacketFlags::DISCARD);
         }
-        let skip = if report && i == 0 {
+        let skip = if track.codec_id == wedeo_core::CodecId::Vorbis {
+            0
+        } else if report && i == 0 {
             r.start.saturating_sub(physical.dts)
         } else if !report && r.output_first == 0 {
             r.start

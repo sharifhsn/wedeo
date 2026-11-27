@@ -81,6 +81,30 @@ def main():
         run(*ff, "-i", wav, "-c:a", "libvorbis", "-f", "ogg", ref)
         run(*wd, "-i", ref, "-c", "copy", "-f", "ogg", out)
         assert pcm(out) == pcm(ref) and packets(out) == packets(ref)
+        # Object type 0xDD uses the mp4a entry and Vorbis headers. Exercise
+        # both external readback and our own decoder, including a short EOS.
+        for mask, rate, n in [(4, 48000, 37), (4, 16000, 16037), (3, 44100, 44137), (0x3f, 48000, 48037)]:
+            source(wav, 16, mask, n, rate)
+            run(*wd, "-i", wav, "-c:a", "libvorbis", "-f", "mp4", out)
+            probe_args = ["-show_packets", "-show_data_hash", "sha256", "-show_entries",
+                          "stream=codec_name,sample_rate,channels,time_base,duration_ts", "-of", "json"]
+            independent = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", *probe_args, out))
+            assert independent["streams"][0]["codec_name"] == "vorbis"
+            assert independent == json.loads(run(args.wedeo, "ffprobe", *probe_args, out))
+            expected = run(*ff, "-i", out, "-f", "s16le", "-")
+            got = run(*wd, "-i", "pipe:0", "-f", "s16le", "pipe:1", data=out.read_bytes())
+            assert len(got) == len(expected) == n * mask.bit_count() * 2
+            assert max(abs(a-b) for a,b in zip(sample_array("h", got),sample_array("h", expected))) <= 1
+            for fmt in ("ogg", "matroska", "mp4"):
+                run(*wd, "-i", wav, "-c:a", "libvorbis", "-f", fmt, ref)
+                run(*wd, "-i", ref, "-c:a", "copy", "-f", "mp4", copied)
+                assert [p["data_hash"] for p in packets(ref)] == [p["data_hash"] for p in packets(copied)]
+                assert pcm(ref) == pcm(copied), (fmt, rate, mask, n)
+        # Generate a stock reference file as an independent input to Wedeo.
+        source(wav, 16, 4, 16037, 16000)
+        run(*ff, "-i", wav, "-c:a", "libvorbis", "-f", "mp4", ref)
+        run(*wd, "-i", ref, "-c:a", "copy", "-f", "mp4", copied)
+        assert packets(ref) == packets(copied) and pcm(ref) == pcm(copied)
         bad = subprocess.run([*wd, "-i", wav, "-c:a", "opus", "-frame_duration", "13",
                               "-f", "ogg", out], capture_output=True)
         assert bad.returncode and b"frame_duration" in bad.stderr

@@ -609,7 +609,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
             };
             mp4_box(tag, &write_audio_header(track, 16))
         }
-        CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 => write_mp4a_entry(track),
+        CodecId::Aac | CodecId::Vorbis | CodecId::Mp3 | CodecId::Mp2 => write_mp4a_entry(track),
         CodecId::Alac => write_alac_entry(track),
         CodecId::AdpcmImaQt | CodecId::AdpcmMs | CodecId::AdpcmImaWav => write_adpcm_entry(track),
         CodecId::Opus => write_opus_entry(track),
@@ -1075,6 +1075,8 @@ fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
         } else {
             0x69
         }
+    } else if track.codec_id == CodecId::Vorbis {
+        0xdd
     } else {
         0x40
     });

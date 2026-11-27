@@ -303,6 +303,7 @@ impl TrackParseState {
 
 #[derive(Clone)]
 struct Mp4TrackState {
+    vorbis: Option<wedeo_syntax::vorbis::PacketClock>,
     sequence: Option<std::sync::Arc<AudioSequence>>,
     present_sequence: bool,
     probe_audio: bool,
@@ -348,6 +349,9 @@ impl Mp4TrackState {
 
     fn set_position(&mut self, index: usize, timestamp: i64) {
         self.current_sample = index;
+        if let Some(clock) = &mut self.vorbis {
+            clock.reset();
+        }
         self.last_dts = None;
         self.seek_skip = self
             .entry_at(index)
@@ -587,6 +591,19 @@ impl Mp4Demuxer {
                 if codec_id == CodecId::Opus && stsd.extradata.get(18) == Some(&1) {
                     ap.channel_layout = wedeo_syntax::vorbis::layout(u32::from(ch));
                 }
+                if codec_id == CodecId::Vorbis {
+                    let h = wedeo_syntax::vorbis::Headers::parse(&stsd.extradata)?;
+                    let channels = u32::from(h.ident[11]);
+                    let rate = u32::from_le_bytes(h.ident[12..16].try_into().unwrap());
+                    if channels == 0 || rate == 0 || rate > i32::MAX as u32 {
+                        return Err(Error::invalid_data(
+                            "mp4/vorbis",
+                            "invalid identification header geometry",
+                        ));
+                    }
+                    ap.sample_rate = rate;
+                    ap.channel_layout = wedeo_syntax::vorbis::layout(channels);
+                }
                 if codec_id == CodecId::Alac {
                     wedeo_syntax::alac::apply_cookie(&mut ap, &stsd.extradata)?;
                 }
@@ -715,8 +732,16 @@ impl Mp4Demuxer {
             if present_sequence && let Some(s) = &sequence {
                 s.describe(&mut desc);
             }
+            let vorbis = if desc.codec_id == CodecId::Vorbis {
+                Some(wedeo_syntax::vorbis::PacketClock::new(
+                    &wedeo_syntax::vorbis::Headers::parse(&stsd.extradata)?,
+                )?)
+            } else {
+                None
+            };
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
+                vorbis,
                 sequence: sequence.map(std::sync::Arc::new),
                 present_sequence,
                 probe_audio,
@@ -1300,6 +1325,42 @@ impl Mp4Demuxer {
                     track.linear_pcm_width.is_some() || track.pcm_indexed,
                 );
             }
+            if let Some(clock) = &mut track.vorbis {
+                let duration = clock.duration(pkt.data.data())?;
+                let desc = &self.header.tracks[track_idx];
+                let audio = desc.params.audio().unwrap();
+                let sample_tb = Rational::new(1, audio.sample_rate as i32);
+                if pkt.duration <= 0 {
+                    pkt.duration = rescale_q(duration, sample_tb, pkt.time_base);
+                }
+                let last = if track.present_sequence {
+                    track
+                        .sequence
+                        .as_ref()
+                        .is_some_and(|s| track.current_sample == s.len())
+                } else {
+                    last_presented
+                };
+                if !self.is_fragmented && last && pkt.pts.raw() < desc.duration {
+                    let keep = rescale_q(
+                        pkt.duration.min(desc.duration - pkt.pts.raw()),
+                        pkt.time_base,
+                        sample_tb,
+                    );
+                    let tail = duration.saturating_sub(keep);
+                    if tail > 0
+                        && !pkt
+                            .side_data
+                            .iter()
+                            .any(|sd| matches!(sd,SideData::SampleTrim{skip_end,..} if *skip_end>0))
+                    {
+                        pkt.side_data.push(SideData::SampleTrim {
+                            skip_start: 0,
+                            skip_end: tail as u32,
+                        });
+                    }
+                }
+            }
             if sample.is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
@@ -1604,6 +1665,7 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
         b".mp2" => Some((CodecId::Mp2, SampleFormat::F32)),
         b".mp3" => Some((CodecId::Mp3, SampleFormat::F32)),
         b"mp4a" => match stsd.esds_object_type {
+            Some(0xdd) => Some((CodecId::Vorbis, SampleFormat::F32Planar)),
             Some(0x69 | 0x6B) => Some((CodecId::Mp3, SampleFormat::F32Planar)),
             Some(0xA6) => Some((CodecId::Eac3, SampleFormat::F32Planar)),
             Some(0xA5) => Some((CodecId::Ac3, SampleFormat::F32Planar)),

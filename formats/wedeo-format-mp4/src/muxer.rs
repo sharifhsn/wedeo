@@ -37,6 +37,7 @@ pub struct TrackState {
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     audio_frame_samples: u32,
+    vorbis: Option<wedeo_syntax::vorbis::PacketClock>,
     ec3_group: Option<crate::ec3::Group>,
     ec3_rate: u16,
     initial_audio_padding: u32,
@@ -262,7 +263,10 @@ impl Mp4Muxer {
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3) {
+            let den = if matches!(
+                track.codec_id,
+                CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
+            ) {
                 u64::from(compute_timescale(track))
             } else if track.time_base.is_valid() {
                 track.time_base.den as u64
@@ -380,6 +384,8 @@ impl Mp4Muxer {
                         ap.bit_rate,
                         if wav_adpcm.is_some() {
                             wedeo_syntax::adpcm::wave_format(desc.codec_id, ap)?
+                        } else if desc.codec_id == CodecId::Vorbis {
+                            wedeo_syntax::vorbis::Headers::parse(&ap.extradata)?.xiph_config()
                         } else if desc.codec_id == CodecId::Flac {
                             if ap.extradata.starts_with(b"fLaC") {
                                 wedeo_syntax::flac::blocks(wedeo_syntax::flac::streaminfo(
@@ -405,7 +411,15 @@ impl Mp4Muxer {
 
             validate_extradata(desc.codec_id, &extradata)?;
 
+            let vorbis = if desc.codec_id == CodecId::Vorbis {
+                Some(wedeo_syntax::vorbis::PacketClock::new(
+                    &wedeo_syntax::vorbis::Headers::parse(&extradata)?,
+                )?)
+            } else {
+                None
+            };
             self.tracks.push(TrackState {
+                vorbis,
                 quicktime: self.quicktime,
                 track_id: desc.id,
                 codec_id: desc.codec_id,
@@ -530,6 +544,23 @@ impl Mp4Muxer {
         let track = &mut self.tracks[track_idx];
         let samples = i64::from(track.audio_frame_samples);
         let input_dts = pkt.dts.get().or(pkt.pts.get());
+        let vorbis_frames = track
+            .vorbis
+            .as_mut()
+            .map(|clock| clock.duration(pkt.data.data()))
+            .transpose()?;
+        if let Some(n) = vorbis_frames
+            && track.last_audio_dts.is_none()
+            && track.edit_list.is_empty()
+            && let Some(ts) = input_dts
+            && rescale_q(
+                -n,
+                Rational::new(1, track.sample_rate as i32),
+                pkt.time_base,
+            ) == ts
+        {
+            dts = rescale_q(-n, Rational::new(1, track.sample_rate as i32), track_tb);
+        }
         if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3)
             && track.last_audio_dts.is_none()
             && track.edit_list.is_empty()
@@ -598,6 +629,8 @@ impl Mp4Muxer {
             } else {
                 frames
             }
+        } else if let Some(n) = vorbis_frames {
+            rescale_q(n, Rational::new(1, track.sample_rate as i32), track_tb).max(1) as u32
         } else if track.codec_id == CodecId::Alac {
             let config = wedeo_syntax::alac::magic_cookie(&track.extradata)?;
             let block = u32::from_be_bytes(config[..4].try_into().unwrap());
@@ -674,12 +707,14 @@ impl Mp4Muxer {
         let duration = if matches!(
             track.codec_id,
             CodecId::Aac
+                | CodecId::Vorbis
                 | CodecId::Ac3
                 | CodecId::Opus
                 | CodecId::Mp3
                 | CodecId::Mp2
                 | CodecId::Eac3
         ) && !self.fragmented
+            && (track.codec_id != CodecId::Vorbis || track.edit_list.is_empty())
         {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
             let end_trim = pkt
@@ -693,6 +728,14 @@ impl Mp4Muxer {
                 })
                 .max()
                 .unwrap_or(0);
+            // libavcodec drops an impossible discard count on a very short
+            // Ogg page when it exceeds the entire decoded Vorbis window.
+            let end_trim =
+                if vorbis_frames.is_some_and(|n| end_trim > rescale_q(n, sample_tb, track_tb)) {
+                    0
+                } else {
+                    end_trim
+                };
             if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3) && samples > 0
             {
                 track.trailing_media_ticks = if end_trim == samples {
@@ -704,7 +747,9 @@ impl Mp4Muxer {
                 track.trailing_media_ticks = end_trim;
             }
             if track.trailing_media_ticks > 0 {
-                let coded_ticks = if track.codec_id == CodecId::Eac3 {
+                let coded_ticks = if let Some(n) = vorbis_frames {
+                    rescale_q(n, sample_tb, track_tb)
+                } else if track.codec_id == CodecId::Eac3 {
                     i64::from(duration)
                 } else if track.codec_id == CodecId::Opus {
                     i64::from(duration) + track.trailing_media_ticks
@@ -726,6 +771,7 @@ impl Mp4Muxer {
                 CodecId::Opus
                     | CodecId::Alac
                     | CodecId::Aac
+                    | CodecId::Vorbis
                     | CodecId::Mp3
                     | CodecId::Mp2
                     | CodecId::Ac3
@@ -752,6 +798,11 @@ impl Mp4Muxer {
             }
             track.first_audio_dts.get_or_insert(dts);
             track.last_audio_dts = Some(dts);
+        }
+        if let Some(n) = vorbis_frames
+            && track.sample_rate == track.timescale
+        {
+            track.audio_frame_samples = n as u32;
         }
         if let Some(frames) = pcm_frames {
             track.audio_frame_samples = frames;
@@ -996,6 +1047,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::Hevc
             | CodecId::Av1
             | CodecId::Vp9
+            | CodecId::Vorbis
             | CodecId::Aac
             | CodecId::Mp3
             | CodecId::Mp2
@@ -1039,7 +1091,8 @@ fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
     }
     if matches!(
         desc.codec_id,
-        CodecId::Alac
+        CodecId::Vorbis
+            | CodecId::Alac
             | CodecId::Aac
             | CodecId::Mp3
             | CodecId::Mp2

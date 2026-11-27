@@ -829,7 +829,8 @@ impl MkvDemuxer {
                 if codec_delay_ns > 0 {
                     let round = if matches!(
                         codec_id,
-                        CodecId::Aac
+                        CodecId::Vorbis
+                            | CodecId::Aac
                             | CodecId::Ac3
                             | CodecId::Eac3
                             | CodecId::Mp3
