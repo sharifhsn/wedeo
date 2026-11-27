@@ -9,9 +9,9 @@ use std::{collections::VecDeque, io};
 
 use wedeo_core::{
     AudioStreamParams, BufByteSource, Buffer, ByteSource, ChannelLayout, Chapter, CodecId,
-    ColorDesc, ContainerHeader, Demuxer, DemuxerDescriptor, DemuxerFactory, Error, ErrorPolicy,
-    HealthEvent, HealthIssue, Metadata, Packet, PacketFlags, PixelLayout, Rational, RecvStatus,
-    Result, SampleFormat, SeekTarget, SideData, StreamHealth, StreamParams, Timestamp,
+    ColorDesc, ContainerHeader, DemuxPurpose, Demuxer, DemuxerDescriptor, DemuxerFactory, Error,
+    ErrorPolicy, HealthEvent, HealthIssue, Metadata, Packet, PacketFlags, PixelLayout, Rational,
+    RecvStatus, Result, SampleFormat, SeekTarget, SideData, StreamHealth, StreamParams, Timestamp,
     TrackDescriptor, TrackDisposition, TrackId, VideoStreamParams, reduce, rescale_q,
 };
 
@@ -131,6 +131,68 @@ fn build_sample_index(
     samples
 }
 
+/// Select the audio sample index for a normal-rate MOV edit. Verification keeps
+/// every coded sample, with the end of the presented range recorded separately.
+fn apply_audio_edit(
+    samples: &mut Vec<SampleEntry>,
+    track: &TrackDescriptor,
+    purpose: DemuxPurpose,
+    grouped_pcm: bool,
+) -> Option<usize> {
+    let edit = track.single_media_edit();
+    let mut verify_end = None;
+    if let Some((_, media)) = edit.filter(|(_, m)| m.duration > 0) {
+        // mov_fix_index includes the entire packet crossing the out-point.
+        let start = media.media_time.raw();
+        let end = start.saturating_add(media.duration);
+        let stop = samples.partition_point(|s| s.dts < end);
+        if purpose == DemuxPurpose::Verify {
+            verify_end = Some(stop);
+        } else {
+            samples.truncate(stop);
+            // Decode from the sync entry at or before the one-second preroll.
+            let from = start.saturating_sub(i64::from(track.time_base.den));
+            let preceding = samples.partition_point(|s| s.dts <= from);
+            if preceding > 1 {
+                let mut first = samples[..preceding]
+                    .iter()
+                    .rposition(|s| s.is_keyframe)
+                    .unwrap_or(preceding - 1);
+                // Prefer the first sync entry when several share a decode timestamp.
+                let timestamp = samples[first].dts;
+                let same = samples[..first].partition_point(|s| s.dts < timestamp);
+                if let Some(n) = samples[same..first].iter().position(|s| s.is_keyframe) {
+                    first = same + n;
+                }
+                if purpose == DemuxPurpose::PacketReport && !grouped_pcm && first > 0 {
+                    // Without CTTS, FFprobe reports TTS durations starting with
+                    // the first STTS run even when the physical index starts later.
+                    for i in (first..samples.len()).rev() {
+                        samples[i].duration = samples[i - first].duration;
+                    }
+                }
+                samples.drain(..first);
+            }
+        }
+    }
+    // A grouped PCM packet can have a short reported duration while carrying
+    // every byte in its final block. Retain those bytes for packet copy and decode.
+    let stop = verify_end.unwrap_or(samples.len());
+    if grouped_pcm && let Some(last) = samples[..stop].last_mut() {
+        let (shift, duration) = edit.map_or((0, track.duration), |(delay, media)| {
+            (
+                delay.saturating_sub(media.media_time.raw()),
+                track.duration.min(delay.saturating_add(media.duration)),
+            )
+        });
+        let remaining = duration.saturating_sub(last.dts.saturating_add(shift));
+        if remaining > 0 {
+            last.duration = last.duration.min(remaining.min(i64::from(u32::MAX)) as u32);
+        }
+    }
+    verify_end
+}
+
 // ---------------------------------------------------------------------------
 // Temporary track parsing state during `open()`
 // ---------------------------------------------------------------------------
@@ -238,6 +300,7 @@ impl TrackParseState {
 struct Mp4TrackState {
     probe_audio: bool,
     audio_edit_end: Option<i64>,
+    verify_edit_end: Option<usize>,
     pcm_indexed: bool,
     linear_pcm_width: Option<u32>,
     seek_skip: u32,
@@ -300,13 +363,14 @@ pub struct Mp4Demuxer {
 impl Mp4Demuxer {
     /// Open an MP4/MOV/M4A stream from a `Box<dyn ByteSource>`.
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
-        Self::open_with_order(source, policy, false)
+        Self::open_with_purpose(source, policy, DemuxPurpose::Playback)
     }
-    fn open_with_order(
+    fn open_with_purpose(
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
-        probe_order: bool,
+        purpose: DemuxPurpose,
     ) -> Result<Self> {
+        let probe_order = purpose == DemuxPurpose::PacketReport;
         let mut io = BufByteSource::new(source);
         let mut movie_timescale = 1000u32;
         let mut movie_duration = 0u64;
@@ -588,17 +652,16 @@ impl Mp4Demuxer {
                 .map(|e| e.to_edit_segment(timescale, movie_timescale, tps.duration))
                 .collect();
 
-            if pcm_indexed
-                && let Some((0, edit)) = desc.single_media_edit()
-                && let Some(last) = samples.last_mut()
-            {
-                // mov.c derives the last indexed packet's duration from the
-                // edited timeline when the sample table is in PCM ticks.
-                let end = edit.media_time.raw().saturating_add(edit.duration);
-                last.duration = last
-                    .duration
-                    .min(end.saturating_sub(last.dts).clamp(0, i64::from(u32::MAX)) as u32);
-            }
+            let verify_edit_end = if !is_fragmented && tps.is_audio() && tps.ctts.is_empty() {
+                apply_audio_edit(
+                    &mut samples,
+                    &desc,
+                    purpose,
+                    linear_pcm_width.is_some() || pcm_indexed,
+                )
+            } else {
+                None
+            };
             let probe_audio = matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
                 || desc.codec_id == CodecId::Aac
                     && desc
@@ -627,6 +690,7 @@ impl Mp4Demuxer {
             tracks.push(Mp4TrackState {
                 probe_audio,
                 audio_edit_end,
+                verify_edit_end,
                 pcm_indexed,
                 linear_pcm_width,
                 seek_skip: 0,
@@ -1014,16 +1078,7 @@ impl Mp4Demuxer {
             let last_dts = self.tracks[track_idx].last_dts;
             let pts_val = sample.dts.saturating_add(i64::from(sample.cts_offset));
 
-            // A presentation can end inside the penultimate coded access unit.
-            // mov.c omits subsequent AAC packets from its edited audio index.
             let edit_end = self.tracks[track_idx].audio_edit_end;
-            if self.header.tracks[track_idx].codec_id == CodecId::Aac
-                && edit_end.is_some_and(|end| pts_val >= end)
-            {
-                self.tracks[track_idx].current_sample += 1;
-                continue;
-            }
-
             if let Some(prev) = last_dts
                 && sample.dts < prev
             {
@@ -1085,18 +1140,19 @@ impl Mp4Demuxer {
             pkt.pts = Timestamp::new(pts_val);
             pkt.duration = i64::from(sample.duration);
             pkt.pos = Some(sample.offset);
+            let last_presented =
+                track.current_sample == track.verify_edit_end.unwrap_or(track.samples.len());
             // MOV's final sample duration can be shorter than one access unit.
             // Interior timestamp rounding is not an instruction to discard PCM.
             if !self.is_fragmented
-                && (track.current_sample == track.samples.len()
+                && (last_presented
                     || edit_end.is_some_and(|end| pts_val.saturating_add(pkt.duration) >= end))
             {
                 let desc = &self.header.tracks[track_idx];
                 if (matches!(
                     desc.codec_id,
                     CodecId::Aac | CodecId::Ac3 | CodecId::Mp3 | CodecId::Mp2
-                ) || (self.probe_order && desc.codec_id == CodecId::AdpcmImaQt))
-                    && let Some(audio) = desc.params.audio()
+                )) && let Some(audio) = desc.params.audio()
                     && audio.frame_size > 0
                     && audio.sample_rate > 0
                     && pkt.duration > 0
@@ -1142,9 +1198,13 @@ impl Mp4Demuxer {
                     }
                 }
             }
-            if !self.is_fragmented && track.current_sample == track.samples.len() {
+            if !self.is_fragmented && last_presented {
                 let desc = &self.header.tracks[track_idx];
-                if matches!(desc.codec_id, CodecId::Opus | CodecId::Flac)
+                if (matches!(
+                    desc.codec_id,
+                    CodecId::Opus | CodecId::Flac | CodecId::Alac | CodecId::AdpcmImaQt
+                ) || (!track.pcm_indexed
+                    && matches!(desc.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)))
                     && let Some(audio) = desc.params.audio()
                     && let Some((delay, edit)) = desc.single_media_edit()
                 {
@@ -1162,34 +1222,6 @@ impl Mp4Demuxer {
                             pkt.side_data.push(SideData::SampleTrim {
                                 skip_start: 0,
                                 skip_end: end as u32,
-                            });
-                        }
-                    }
-                }
-            }
-            if !self.is_fragmented
-                && !track.pcm_indexed
-                && track.current_sample == track.samples.len()
-            {
-                let desc = &self.header.tracks[track_idx];
-                if matches!(desc.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
-                    && let Some((delay, edit)) = desc.single_media_edit()
-                    && let Some(a) = desc.params.audio()
-                {
-                    let pts = pts_val
-                        .saturating_sub(edit.media_time.raw())
-                        .saturating_add(delay);
-                    let total = desc.duration.min(delay.saturating_add(edit.duration));
-                    if pts < total && pts.saturating_add(pkt.duration) > total {
-                        let skip = rescale_q(
-                            pts.saturating_add(pkt.duration) - total,
-                            pkt.time_base,
-                            Rational::new(1, a.sample_rate as i32),
-                        );
-                        if skip > 0 {
-                            pkt.side_data.push(SideData::SampleTrim {
-                                skip_start: 0,
-                                skip_end: skip as u32,
                             });
                         }
                     }
@@ -2005,7 +2037,23 @@ impl DemuxerFactory for Mp4DemuxerFactory {
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Mp4Demuxer::open_with_order(source, policy, true)?))
+        Ok(Box::new(Mp4Demuxer::open_with_purpose(
+            source,
+            policy,
+            DemuxPurpose::PacketReport,
+        )?))
+    }
+
+    fn open_for_verify(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Mp4Demuxer::open_with_purpose(
+            source,
+            policy,
+            DemuxPurpose::Verify,
+        )?))
     }
 
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {

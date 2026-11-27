@@ -147,7 +147,6 @@ pub struct SymphoniaDecoderWrapper {
     track_id: TrackId,
     track_time_base: Rational,
     media_edit: Option<(i64, EditSegment)>,
-    ima4_media_range: Option<(i64, i64)>,
     ctx: CodecContext,
     health: StreamHealth,
 }
@@ -310,25 +309,15 @@ impl SymphoniaDecoderWrapper {
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
             track_time_base,
-            ima4_media_range: match track.edit_list.as_slice() {
-                [edit]
-                    if track.codec_id == CodecId::AdpcmImaQt
-                        && edit.rate == Rational::new(1, 1) =>
-                {
-                    edit.media_time.get().map(|t| {
-                        (
-                            rescale_q(t, edit.time_base, track_time_base),
-                            rescale_q(
-                                t.saturating_add(edit.duration),
-                                edit.time_base,
-                                track_time_base,
-                            ),
-                        )
-                    })
-                }
-                _ => None,
-            },
-            media_edit: if matches!(track.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2) {
+            media_edit: if matches!(
+                track.codec_id,
+                CodecId::Aac
+                    | CodecId::Mp3
+                    | CodecId::Mp2
+                    | CodecId::Flac
+                    | CodecId::Alac
+                    | CodecId::AdpcmImaQt
+            ) {
                 track.single_media_edit()
             } else {
                 None
@@ -530,21 +519,7 @@ impl Decoder for SymphoniaDecoderWrapper {
                     f[16..].rotate_left(4 * (channels - 6));
                 }
             }
-            let (mut trim_start, mut trim_end) = extract_sample_trim(&pkt);
-            if let (Some((start, end)), Some(pts)) = (self.ima4_media_range, pkt.pts.get()) {
-                let sample_tb = Rational::new(1, effective_sr as i32);
-                let start = rescale_q(start, self.track_time_base, effective_tb);
-                let end = rescale_q(end, self.track_time_base, effective_tb);
-                let before = rescale_q(start.saturating_sub(pts), effective_tb, sample_tb);
-                let keep = rescale_q(end.saturating_sub(pts), effective_tb, sample_tb);
-                trim_start = trim_start.max(before.clamp(0, i64::from(block.nb_samples)) as usize);
-                trim_end = trim_end.max(
-                    i64::from(block.nb_samples)
-                        .saturating_sub(keep)
-                        .clamp(0, i64::from(block.nb_samples)) as usize,
-                );
-                block.pts = Timestamp::new(pts.saturating_sub(start));
-            }
+            let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
             if (self.vorbis
@@ -570,21 +545,13 @@ impl Decoder for SymphoniaDecoderWrapper {
             // Decode preroll to establish the AAC overlap state. Empty edits
             // shift presentation time without inserting silent PCM into this track.
             if let (Some((delay, edit)), Some(pts)) = (self.media_edit, pkt.pts.get()) {
-                let start = rescale_q(edit.media_time.raw(), edit.time_base, effective_tb);
-                let offset = pts.saturating_sub(start);
-                let samples = Rational::new(1, effective_sr as i32);
-                trim_start = trim_start.max(
-                    rescale_q(offset.saturating_neg().max(0), effective_tb, samples)
-                        .clamp(0, i64::from(block.nb_samples)) as usize,
-                );
-                if offset >= rescale_q(edit.duration, edit.time_base, effective_tb) {
+                let Some((skip, presented)) =
+                    edit.audio_preroll(delay, pts, effective_tb, effective_sr)
+                else {
                     continue;
-                }
-                block.pts = Timestamp::new(offset.max(0).saturating_add(rescale_q(
-                    delay,
-                    edit.time_base,
-                    effective_tb,
-                )));
+                };
+                trim_start = trim_start.max(skip.min(i64::from(block.nb_samples)) as usize);
+                block.pts = presented;
             }
             if trim_start > 0 || trim_end > 0 {
                 trim_audio_block(&mut block, trim_start, trim_end);

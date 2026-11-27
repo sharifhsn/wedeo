@@ -11,6 +11,12 @@ The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `li
 
 The FFprobe-compatible CLI streams packet records and hashes. On raw PCM, `-sample_rate` sets the stream clock while codec-side `-ar` sets the sample rate used to interpret the bytes. `scripts/check_ffprobe_packets.py` exercises files, nonseekable pipes, partial frames, selected streams, and the two clocks. Packet grouping and gapless side data still differ on some edited, multichannel and very short container tracks. Packet counts and decoded frame counts are separate measurements. Native `inspect --decoded-proof` provides decoded track receipts.
 
+## MP4 and MOV audio edits
+
+For a single normal-rate audio edit, the reader retains the packet that crosses the out-point and the entry needed for decoder preroll before the in-point. Grouped PCM can therefore decode beyond its declared final packet duration. `inspect --verify` includes stored packets outside the edit. For FLAC, `--decoded-proof` reports the number of checked frame CRCs alongside the sample count and hash of the presented audio.
+
+The regression in `scripts/check_audio_origins.py` also checks long FLAC and ALAC edits against the known source samples and a single FFmpeg decoder thread. With the local FFmpeg 9.1 reference, the same 8,193-sample lossless excerpt produced different lengths with one, two, four and eight decoder threads. Wedeo preserves the source excerpt in this case. Multiple media edits, playback-rate changes and fragmented tracks require separate qualification.
+
 ## Channel Detection
 
 ### AAC channel configuration

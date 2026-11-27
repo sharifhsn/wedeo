@@ -16,8 +16,8 @@ use std::sync::Arc;
 
 use wedeo::audio_ops::AudioContract;
 use wedeo::core::{
-    BufByteSource, Rounding, StreamHealth as CoreStreamHealth, TrackDisposition, rescale_q,
-    rescale_q_rnd,
+    BufByteSource, DemuxPurpose, Rounding, StreamHealth as CoreStreamHealth, TrackDisposition,
+    rescale_q, rescale_q_rnd,
 };
 use wedeo::formats::mkv::{EbmlElement, parse_ebml_tree};
 use wedeo::formats::mp4::boxes::{Mp4BoxNode, inspect_boxes, matrix_rotation_degrees};
@@ -1172,6 +1172,17 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             crate::input_clock::stdin_source(&req.input),
             policy,
         )?
+    } else if req.verify || req.decoded_proof {
+        let ext = Path::new(&req.input).extension().and_then(|e| e.to_str());
+        if let Some(sub) = try_open_text_subtitle_demuxer(&req.input, ext)? {
+            sub
+        } else {
+            let input = match crate::input_clock::stdin_source(&req.input) {
+                Some(src) => src,
+                None => Box::new(FileSource::open(&req.input)?),
+            };
+            wedeo::open_demuxer_with_purpose(reg, input, ext, policy, DemuxPurpose::Verify)?
+        }
     } else {
         open_demuxer_path(reg, &req.input, policy)?
     };

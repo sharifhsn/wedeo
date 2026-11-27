@@ -4,6 +4,7 @@ use oxideav_flac::metadata::StreamInfo;
 use wedeo_core::*;
 
 pub(crate) struct FullWidth {
+    media_edit: Option<(i64, EditSegment)>,
     info: StreamInfo,
     layout: ChannelLayout,
     ctx: CodecContext,
@@ -28,6 +29,7 @@ impl FullWidth {
             return Err(bad("FLAC track parameters conflict with STREAMINFO"));
         }
         Ok(Self {
+            media_edit: track.single_media_edit(),
             info,
             ctx,
             layout,
@@ -73,7 +75,17 @@ impl FullWidth {
         );
         a.pts = p.pts;
         a.time_base = p.time_base;
-        let (start, end) = crate::decoder::extract_sample_trim(p);
+        let (mut start, end) = crate::decoder::extract_sample_trim(p);
+        if let (Some((delay, edit)), Some(pts)) = (self.media_edit, p.pts.get()) {
+            if let Some((skip, presented)) =
+                edit.audio_preroll(delay, pts, p.time_base, self.info.sample_rate)
+            {
+                start = start.max(skip.min(i64::from(a.nb_samples)) as usize);
+                a.pts = presented;
+            } else {
+                start = a.nb_samples as usize;
+            }
+        }
         if start != 0 || end != 0 {
             crate::decoder::trim_audio_block(&mut a, start, end);
         }

@@ -57,9 +57,9 @@ pub use time::{
     gcd, reduce, rescale, rescale_q, rescale_q_rnd, rescale_rnd,
 };
 pub use traits::{
-    CodecContext, Decoder, DecoderDescriptor, DecoderFactory, Demuxer, DemuxerDescriptor,
-    DemuxerFactory, EncodeHint, Encoder, EncoderDescriptor, EncoderFactory, Muxer, MuxerDescriptor,
-    MuxerFactory, OptionKind, OptionSchema, PassMode,
+    CodecContext, Decoder, DecoderDescriptor, DecoderFactory, DemuxPurpose, Demuxer,
+    DemuxerDescriptor, DemuxerFactory, EncodeHint, Encoder, EncoderDescriptor, EncoderFactory,
+    Muxer, MuxerDescriptor, MuxerFactory, OptionKind, OptionSchema, PassMode,
 };
 pub use video::{
     AlphaMode, ChromaLocation, ColorDesc, ColorModel, ColorPrimaries, ColorRange, CompOrder,

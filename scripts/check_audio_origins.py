@@ -3,10 +3,79 @@ import argparse
 import json
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 import wave
 
 from check_ac3 import run
+
+
+def media_edit_offset(data, start, end):
+    """Locate the final version-zero edit in the single-track test movie."""
+    while start + 8 <= end:
+        size, kind = struct.unpack_from(">I4s", data, start)
+        assert 8 <= size <= end - start
+        if kind == b"elst":
+            version, entries = struct.unpack_from(">II", data, start + 8)
+            assert version == 0 and entries > 0
+            return start + 16 + (entries - 1) * 12
+        if kind in (b"moov", b"trak", b"edts"):
+            found = media_edit_offset(data, start + 8, start + size)
+            if found is not None:
+                return found
+        start += size
+    return None
+
+
+def check_edit_packets(root, ff, wd, probe):
+    wav = root / "edit-source.wav"
+    rate = 48000
+    samples = b"".join(struct.pack("<h", (i * 73) % 32117 - 16000) for i in range(144053))
+    with wave.open(str(wav), "wb") as out:
+        out.setparams((1, 2, rate, 0, "NONE", ""))
+        out.writeframes(samples)
+
+    for codec, fmt in (("pcm_s16le", "mp4"), ("flac", "mp4"), ("alac", "mp4"), ("adpcm_ima_qt", "mov")):
+        movie = root / ("edit." + fmt)
+        run(*ff, "-itsoffset", "0.075", "-i", wav, "-c:a", codec, "-strict", "experimental",
+            "-movie_timescale", str(rate), "-use_editlist", "1", "-movflags", "+faststart", movie)
+        master = movie.read_bytes()
+        edit = media_edit_offset(master, 0, len(master))
+        assert edit is not None
+        if codec == "flac":
+            physical = json.loads(run(probe, "-v", "error", "-show_packets", "-of", "json", movie))["packets"]
+        for start, end in ((0, 7168), (0, 7169), (257, 4097), (96359, 104552)):
+            data = bytearray(master)
+            struct.pack_into(">Ii", data, edit, end - start, start)
+            movie.write_bytes(data)
+            args = ["-show_packets", "-show_data_hash", "sha256", "-of", "json", movie]
+            ref = json.loads(run(probe, "-v", "error", *args))["packets"]
+            got = json.loads(run(wd[0], "ffprobe", *args))["packets"]
+            case = codec, start, end
+            assert got == ref, (case, "packets")
+            # Use a single reference decoder to make long-preroll FLAC/ALAC
+            # comparisons deterministic. Also check the known source below.
+            opts = ["-i", movie, "-f", "s16le", "pipe:1"]
+            expected = run(*ff, "-threads:a", "1", *opts)
+            assert run(*wd, *opts) == expected and expected, (case, "decoded")
+            if codec in ("alac", "flac"):
+                assert expected == samples[2*start:2*end], (case, "source samples")
+            if end == 7169:
+                assert run(*wd, "-i", "pipe:0", "-f", "s16le", "pipe:1", data=data) == expected
+            if codec == "flac" and start == 96359:
+                verified = json.loads(run(wd[0], "inspect", "--decoded-proof", "--json", movie))["decoded_tracks"][0]
+                assert verified["audio_sample_frames"] == end - start
+                assert verified["verified_flac_frame_crcs"] == len(physical) > len(got)
+                # This coded frame is beyond the edit and still covered by verification.
+                packet = physical[-1]
+                data[int(packet["pos"]) + int(packet["size"]) - 1] ^= 1
+                movie.write_bytes(data)
+                fail = subprocess.run([wd[0], "inspect", "--verify", "--json", movie],
+                                      capture_output=True, timeout=20)
+                assert fail.returncode and b"crc" in fail.stderr.lower(), fail.stderr
+            if codec == "pcm_s16le":
+                opts = ["-i", movie, "-c:a", "copy", "-f", "s16le", "pipe:1"]
+                assert run(*wd, *opts) == run(*ff, *opts), (case, "copy")
 
 
 def main():
@@ -33,6 +102,7 @@ def main():
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
+        check_edit_packets(root, ff, wd, probe)
         inputs = []
         for i, frames in enumerate((8631, 7211)):
             wav = root / f"{i}.wav"

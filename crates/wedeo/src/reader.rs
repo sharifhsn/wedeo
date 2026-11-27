@@ -1,4 +1,5 @@
 use std::io::{self, Read, SeekFrom};
+use wedeo_core::DemuxPurpose;
 
 use wedeo_core::{
     BufferPool, ByteSource, CodecContext, ContainerHeader, Decoder, Demuxer, Error, ErrorPolicy,
@@ -47,7 +48,7 @@ pub fn open_demuxer(
     ext: Option<&str>,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
-    open_detected(reg, source, ext, policy, false)
+    open_demuxer_with_purpose(reg, source, ext, policy, DemuxPurpose::Playback)
 }
 
 /// Open a source for packet reporting, retaining file offsets and transport bytes.
@@ -57,15 +58,16 @@ pub fn open_packet_demuxer(
     ext: Option<&str>,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
-    open_detected(reg, source, ext, policy, true)
+    open_demuxer_with_purpose(reg, source, ext, policy, DemuxPurpose::PacketReport)
 }
 
-fn open_detected(
+/// Open a demuxer for playback, packet reporting or verification of stored media.
+pub fn open_demuxer_with_purpose(
     reg: &Registry,
     mut source: Box<dyn ByteSource>,
     ext: Option<&str>,
     policy: ErrorPolicy,
-    packet_report: bool,
+    purpose: DemuxPurpose,
 ) -> Result<Box<dyn Demuxer>> {
     let mut head = Vec::with_capacity(PROBE_BYTES);
     let mut buf = [0u8; 4096];
@@ -79,7 +81,7 @@ fn open_detected(
         }
     }
 
-    let factory = if packet_report {
+    let factory = if purpose == DemuxPurpose::PacketReport {
         reg.choose_demuxer(|f| f.probe_for_report(&head, ext))
     } else {
         reg.probe_demuxer(&head, ext)
@@ -104,10 +106,10 @@ fn open_detected(
         })
     };
 
-    if packet_report {
-        factory.open_for_probe(rewound, policy)
-    } else {
-        factory.open(rewound, policy)
+    match purpose {
+        DemuxPurpose::Playback => factory.open(rewound, policy),
+        DemuxPurpose::PacketReport => factory.open_for_probe(rewound, policy),
+        DemuxPurpose::Verify => factory.open_for_verify(rewound, policy),
     }
 }
 

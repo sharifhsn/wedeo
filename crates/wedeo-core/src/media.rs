@@ -673,6 +673,43 @@ pub struct EditSegment {
     pub rate: Rational,
 }
 
+impl EditSegment {
+    /// For a normal-rate media edit, return the leading decoded samples before
+    /// its in-point and the timestamp of the first presented sample in this block.
+    /// A block starting beyond the edit has no presentation timestamp.
+    /// Both the preceding empty-edit delay and media_time use this edit's clock.
+    pub fn audio_preroll(
+        &self,
+        delay: i64,
+        pts: i64,
+        tb: Rational,
+        sample_rate: u32,
+    ) -> Option<(i64, Timestamp)> {
+        use crate::time::rescale_q;
+        let offset = pts.saturating_sub(rescale_q(self.media_time.raw(), self.time_base, tb));
+        if self.duration > 0 && offset >= rescale_q(self.duration, self.time_base, tb) {
+            return None;
+        }
+        let skip = rescale_q(
+            offset.saturating_neg().max(0),
+            tb,
+            Rational::new(1, sample_rate as i32),
+        );
+        // A positive preroll outside the rescaler's signed range covers this entire block.
+        if skip < 0 {
+            return None;
+        }
+        Some((
+            skip,
+            Timestamp::new(
+                offset
+                    .max(0)
+                    .saturating_add(rescale_q(delay, self.time_base, tb)),
+            ),
+        ))
+    }
+}
+
 /// Container chapter entry.
 #[derive(Debug, Clone)]
 pub struct Chapter {

@@ -43,6 +43,14 @@ pub trait Demuxer: Send {
     fn health(&self) -> &StreamHealth;
 }
 
+/// Select a presentation timeline, an FFprobe packet view, or complete coded-media verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DemuxPurpose {
+    Playback,
+    PacketReport,
+    Verify,
+}
+
 /// Factory for probing and opening a container demuxer.
 pub trait DemuxerFactory: Send + Sync {
     fn descriptor(&self) -> &DemuxerDescriptor;
@@ -55,6 +63,14 @@ pub trait DemuxerFactory: Send + Sync {
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>>;
     /// Open for packet inspection, retaining transport framing and file interleaving.
     fn open_for_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open(source, policy)
+    }
+    /// Include stored samples outside presentation edits for integrity checks.
+    fn open_for_verify(
         &self,
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,

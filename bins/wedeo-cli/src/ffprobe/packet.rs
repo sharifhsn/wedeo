@@ -146,7 +146,10 @@ impl ProbeClock {
         if self.media_start > 0 {
             // mov_fix_index accumulates skip_samples in edit-list track ticks.
             if self.first && t.params.audio().is_some() {
-                skip = self.media_start.clamp(0, i64::from(u32::MAX)) as u32;
+                skip = self
+                    .media_start
+                    .saturating_sub(pkt.pts.get().unwrap_or(0))
+                    .clamp(0, i64::from(u32::MAX)) as u32;
             }
         }
         if self.matroska

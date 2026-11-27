@@ -307,6 +307,7 @@ fn encode_samples_into(codec_id: CodecId, src: &[u8], dst: &mut [u8]) {
 
 /// Native FFmpeg `n9.1` PCM decoder.
 pub struct PcmDecoder {
+    media_edit: Option<(i64, wedeo_core::EditSegment)>,
     codec_id: CodecId,
     sample_format: SampleFormat,
     coded_bps: usize,
@@ -366,6 +367,7 @@ impl PcmDecoder {
         };
 
         Ok(Self {
+            media_edit: track.single_media_edit(),
             codec_id: expected_codec,
             sample_format,
             coded_bps,
@@ -379,7 +381,7 @@ impl PcmDecoder {
         })
     }
 
-    fn decode_packet(&mut self, pkt: &Packet) -> Result<AudioBlock> {
+    fn decode_packet(&mut self, pkt: &Packet) -> Result<Option<AudioBlock>> {
         let channels = self.channel_layout.nb_channels as usize;
         let block_bytes = channels * self.coded_bps;
         let raw = pkt.data.data();
@@ -422,25 +424,34 @@ impl PcmDecoder {
             return Err(Error::invalid_data("pcm_dec", "empty PCM packet"));
         }
 
-        let total_samples = buf_size / self.coded_bps;
-        let nb_samples = (total_samples / channels) as u32;
-        let decoded_bps = self.sample_format.bytes_per_sample();
-        let out_bytes = total_samples * decoded_bps;
-
-        let mut out_buf = self.ctx.pool.acquire_reused(out_bytes);
-        let dst = out_buf
-            .try_data_mut()
-            .ok_or_else(|| Error::internal("pcm_dec", "pooled buffer not uniquely writable"))?;
-
-        decode_samples_into(self.codec_id, &raw[..buf_size], dst);
-
         let time_base = if pkt.time_base.is_valid() {
             pkt.time_base
         } else {
             self.time_base
         };
-        let pts = if pkt.pts.is_known() { pkt.pts } else { pkt.dts };
-        let duration = if pkt.duration > 0 {
+        let mut pts = if pkt.pts.is_known() { pkt.pts } else { pkt.dts };
+        let mut start = 0;
+        if let (Some((delay, edit)), Some(coded_pts)) = (self.media_edit, pts.get()) {
+            let Some((skip, presented)) =
+                edit.audio_preroll(delay, coded_pts, time_base, self.sample_rate)
+            else {
+                return Ok(None);
+            };
+            start = skip.min((buf_size / block_bytes) as i64) as usize * block_bytes;
+            if start == buf_size {
+                return Ok(None);
+            }
+            pts = presented;
+        }
+        let total_samples = (buf_size - start) / self.coded_bps;
+        let nb_samples = (total_samples / channels) as u32;
+        let out_bytes = total_samples * self.sample_format.bytes_per_sample();
+        let mut out_buf = self.ctx.pool.acquire_reused(out_bytes);
+        let dst = out_buf
+            .try_data_mut()
+            .ok_or_else(|| Error::internal("pcm_dec", "pooled buffer not uniquely writable"))?;
+        decode_samples_into(self.codec_id, &raw[start..buf_size], dst);
+        let duration = if pkt.duration > 0 && start == 0 {
             pkt.duration
         } else {
             rescale_q(
@@ -462,7 +473,7 @@ impl PcmDecoder {
         block.time_base = time_base;
         block.side_data.clone_from(&pkt.side_data);
 
-        Ok(block)
+        Ok(Some(block))
     }
 }
 
@@ -476,8 +487,9 @@ impl Decoder for PcmDecoder {
                         "decoder is draining; call flush() before sending new packets",
                     ));
                 }
-                let block = self.decode_packet(p)?;
-                self.pending.push_back(MediaUnit::Audio(block));
+                if let Some(block) = self.decode_packet(p)? {
+                    self.pending.push_back(MediaUnit::Audio(block));
+                }
                 Ok(SendStatus::Accepted)
             }
             None => {
