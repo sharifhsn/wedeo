@@ -471,8 +471,8 @@ fn arch_dag_and_dependency_invariants() {
             "wedeo-syntax" | "wedeo-video-ops" | "wedeo-audio-ops" | "wedeo-graph"
             | "wedeo-gpu-wgpu" => 1,
             "wedeo-codec-pcm" | "wedeo-codec-h264" | "wedeo-codec-vp9" | "wedeo-format-wav"
-            | "wedeo-format-mp4" | "wedeo-format-mkv" | "wedeo-format-ivf" | "wedeo-rav1d"
-            | "wedeo-rav1e" | "wedeo-symphonia" => 2,
+            | "wedeo-format-mp4" | "wedeo-format-mkv" | "wedeo-format-ivf" | "wedeo-format-ts"
+            | "wedeo-rav1d" | "wedeo-rav1e" | "wedeo-symphonia" => 2,
             "wedeo" | "wedeo-cli" | "wedeo-wasm" => 3,
             "wedeo-oracle" => 4,
             other => panic!("unclassified workspace crate `{other}` in DAG lint"),
@@ -609,6 +609,7 @@ fn arch_forbid_unsafe_code_enforced_across_safe_crates() {
         "formats/wedeo-format-mp4",
         "formats/wedeo-format-mkv",
         "formats/wedeo-format-ivf",
+        "formats/wedeo-format-ts",
         "adapters/wedeo-symphonia",
         "adapters/wedeo-rav1e",
         "crates/wedeo",
