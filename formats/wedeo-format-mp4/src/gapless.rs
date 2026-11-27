@@ -232,7 +232,10 @@ pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Optio
     };
     let media_rate = u32::try_from(track.time_base.den).ok()?;
     if !matches!(track.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
-        || delay != 0
+        // A delayed AAC track can still start decoding at or before movie
+        // time zero. The writer can then align its unsigned gapless clock
+        // with a common, nonnegative shift across all tracks.
+        || (delay != 0 && (track.codec_id != CodecId::Aac || delay > priming))
         || span <= 0
         || track.time_base.num != 1
         || media_rate == 0

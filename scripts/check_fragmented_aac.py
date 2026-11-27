@@ -114,6 +114,21 @@ def main():
         # associated with the soundtrack and must not shift A/V sync on recopy.
         video = Path(__file__).resolve().parents[1]/"web/samples/h264_aac_320x240.mp4"
         master = root/"movie.mp4"
+        # Ten milliseconds consumes part of AAC priming. FFmpeg needs both
+        # the real tail discard and a matching media origin in an empty moov.
+        run(*wd, "-i", video, "-itsoffset", "0.010", "-i", src,
+            "-map", "0:v", "-map", "1:a", "-c", "copy", master)
+        original = probe(fp, master)
+        data = run(*wd, "-i", master, "-map", "0", "-c", "copy",
+                   "-movflags", "+empty_moov", "-f", "mp4", "-")
+        assert pcm(ff, "pipe:0", data) == pcm(ff, master)
+        assert pcm(wd, "pipe:0", data) == pcm(wd, master)
+        frag.write_bytes(data)
+        copied = probe(fp, frag)
+        first_audio = next(p for p in original["packets"] if p["stream_index"] == 1)
+        shift = -first_audio["dts"] * Fraction(original["streams"][1]["time_base"])
+        assert shift > 0
+        compare_clocks(original, copied, shift)
         for order in (("0:v", "1:a"), ("1:a", "0:v")):
             run(*ff, "-i", video, "-i", src, "-map", order[0], "-map", order[1], "-c", "copy", master)
             original = probe(fp, master)
