@@ -594,14 +594,23 @@ impl super::raw_audio::FrameInfo for FrameHeader {
             && self.channel_mode.channels() == other.channel_mode.channels()
     }
 }
-impl DemuxerFactory for Format {
+pub(crate) struct Input {
+    pub indexed: bool,
+}
+impl DemuxerFactory for Input {
     fn descriptor(&self) -> &DemuxerDescriptor {
-        &DemuxerDescriptor {
+        const RAW: DemuxerDescriptor = DemuxerDescriptor {
             name: "mp3_raw",
-            long_name: "MPEG Audio Layer III without a stream index",
+            long_name: "Raw MPEG Audio Layer III",
             extensions: &["mp3"],
             mime_types: &["audio/mpeg"],
-        }
+        };
+        const INDEXED: DemuxerDescriptor = DemuxerDescriptor {
+            name: "mp3_indexed",
+            long_name: "Indexed MPEG Audio Layer III",
+            ..RAW
+        };
+        if self.indexed { &INDEXED } else { &RAW }
     }
     fn probe(&self, mut b: &[u8], _: Option<&str>) -> u8 {
         if let Some(n) = super::raw_audio::id3_body(b) {
@@ -614,22 +623,25 @@ impl DemuxerFactory for Format {
             return 0;
         };
         let offset = 4 + h.side_info_len();
-        if [offset, offset + 2, 36]
+        let indexed = [offset, offset + 2, 36]
             .iter()
-            .any(|&n| matches!(first.get(n..n + 4), Some(b"Xing" | b"Info" | b"VBRI")))
-        {
+            .any(|&n| matches!(first.get(n..n + 4), Some(b"Xing" | b"Info" | b"VBRI")));
+        if indexed != self.indexed {
             return 0;
         }
         if b.len() == first.len()
             || b.get(first.len()..)
                 .is_some_and(|n| parse(n).is_ok() || n.starts_with(b"TAG"))
         {
-            95
+            100
         } else {
             65
         }
     }
-    fn open(&self, s: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+    fn open(&self, s: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+        if self.indexed {
+            return Ok(Box::new(super::demuxer::SymphoniaDemuxer::open(s, policy)?));
+        }
         Ok(Box::new(super::raw_audio::Reader::<FrameHeader>::open(s)?))
     }
 }

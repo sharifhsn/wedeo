@@ -3,10 +3,11 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 from check_ac3 import run, sample_array
-from check_aac_encode import snr
+from check_aac_encode import signal, snr, swapped
 from check_alac import source
 
 
@@ -48,6 +49,16 @@ def main():
                 for k in range(ch):
                     assert snr(x[k::ch], y[k::ch]) > 16, (fmt, rate, k)
                     assert snr(y[k::ch], native[k::ch]) > 88, (fmt, rate, k)
+        # Indexed MP3 data can contain a high-scoring HEVC start-code pattern.
+        # A complete MPEG header and its following frame establish the format.
+        audio = signal(44137, 44100, 2)
+        run(*ff, "-f", "s16le", "-ar", "44100", "-ac", "2", "-i", "pipe:0", "-c:a", "pcm_s16le", wav,
+            data=audio.tobytes() if sys.byteorder == "little" else swapped(audio))
+        run(*wd, "-i", wav, "-c:a", "libmp3lame", "-b:a", "64k", "-reservoir", "0", "-f", "mp3", encoded)
+        proof = json.loads(run(args.wedeo, "inspect", "--verify", "--json", encoded))
+        assert proof["tracks"][0]["codec"] == "mp3" and proof["health"]["is_clean"]
+        run(*wd, "-i", encoded, "-c:a", "pcm_f32le", decoded)
+        assert len(read(decoded)) == 44137 * 2 * 4
         # Test a fractional-byte CBR rate across multiple padding cycles.
         source(wav, 16, 3, 112037, 44100)
         for exe, path in [(wd, encoded), (ff, ref)]:
