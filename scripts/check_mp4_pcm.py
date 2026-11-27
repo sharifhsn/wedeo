@@ -1,4 +1,4 @@
-"""Verify ISO PCM sample descriptions, including full-precision cross-decoder readback."""
+"""Verify MP4 and QuickTime PCM sample descriptions, including full-precision cross-decoder readback."""
 import argparse
 import hashlib
 import json
@@ -23,37 +23,49 @@ def main():
     samples = 2051
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        ref, copy, native = [root / filename for filename in ("ref.mp4", "copy.mp4", "native.wav")]
+        native = root / "native.wav"
         for rate, layout, channels in [(44100, "mono", 1), (96000, "stereo", 2), (192000, "5.1", 6)]:
             signal = b"".join(struct.pack("<d", 0.71 * math.sin((i + 1) * (c + 1) * 0.1337))
                               for i in range(samples) for c in range(channels))
-            wav_fmt = struct.pack("<HHIIHH", 3, channels, rate, rate * channels * 8, channels * 8, 64)
+            mask = {"mono": 4, "stereo": 3, "5.1": 0x3f}[layout]
+            wav_fmt = struct.pack("<HHIIHHHHI", 0xfffe, channels, rate, rate * channels * 8,
+                                  channels * 8, 64, 22, 64, mask)
+            wav_fmt += bytes.fromhex("0300000000001000800000aa00389b71")  # IEEE float subformat
             wave = b"WAVEfmt " + struct.pack("<I", len(wav_fmt)) + wav_fmt + b"data" + struct.pack("<I", len(signal)) + signal
             source = root / "input.wav"
             source.write_bytes(b"RIFF" + struct.pack("<I", len(wave)) + wave)
-            for fmt in ("s16", "s24", "s32", "f32", "f64"):
-                for endian in ("le", "be"):
-                    codec = f"pcm_{fmt}{endian}"
+            for container in ("mp4", "mov"):
+                ref, copy = root / f"ref.{container}", root / f"copy.{container}"
+                encoded = root / f"encoded.{container}"
+                formats = [fmt + order for fmt in ("s16", "s24", "s32", "f32", "f64") for order in ("le", "be")]
+                if container == "mov":
+                    formats.extend(["s8", "u8"])
+                for fmt in formats:
+                    codec = f"pcm_{fmt}"
                     run(*ff, "-ch_layout", layout, "-i", source, "-c:a", codec, ref)
                     run(*wd, "-i", ref, "-c:a", "copy", copy)
-                    for path in (ref, copy):
+                    run(*wd, "-i", source, "-c:a", codec, encoded)
+                    for path in (ref, copy, encoded):
                         info = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
-                                              "stream=codec_name,codec_tag_string,sample_rate,channels,channel_layout",
+                                              "stream=codec_name,codec_tag_string,sample_rate,channels,channel_layout,time_base,duration_ts",
                                               "-of", "json", path))["streams"][0]
                         assert info["codec_name"] == codec and int(info["sample_rate"]) == rate, (codec, rate, info)
-                        assert info["codec_tag_string"] == ("fpcm" if fmt.startswith("f") else "ipcm"), info
-                        assert info["channels"] == channels, info
+                        if container == "mp4":
+                            assert info["codec_tag_string"] == ("fpcm" if fmt.startswith("f") else "ipcm"), info
+                        assert info["channels"] == channels and info["time_base"] == f"1/{rate}", info
+                        assert info["duration_ts"] == samples, info
                         if channels > 1:
                             assert info["channel_layout"] == layout, info
                     oracle = read(ref)
                     assert len(oracle) == samples * channels * 8
-                    if fmt == "f64":
+                    if fmt.startswith("f64"):
                         assert oracle == signal
-                    assert read(copy) == oracle, (codec, rate, "MP4 write")
+                    assert read(copy) == oracle, (container, codec, rate, "remux")
+                    assert read(encoded) == oracle, (container, codec, rate, "encode")
                     for path in (ref, copy):
                         run(*wd, "-i", path, "-c:a", "pcm_f64le", native)
-                        assert read(native) == oracle, (codec, rate, "MP4 read", path.name)
-                    print(codec, rate, channels, samples, hashlib.sha256(oracle).hexdigest())
+                        assert read(native) == oracle, (container, codec, rate, "decode", path.name)
+                    print(container, codec, rate, channels, samples, hashlib.sha256(oracle).hexdigest())
 
 
 if __name__ == "__main__":

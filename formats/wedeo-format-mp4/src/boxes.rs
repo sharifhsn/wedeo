@@ -761,6 +761,7 @@ pub struct StsdEntry {
     pub initial_padding: u32,
     pub esds_object_type: Option<u8>,
     pub pcm_little_endian: Option<bool>,
+    pub lpcm_flags: Option<u32>,
     pub color: Option<ColorDesc>,
     pub sar: Option<Rational>,
     pub side_data: Vec<SideData>,
@@ -783,6 +784,7 @@ impl StsdEntry {
             initial_padding: 0,
             esds_object_type: None,
             pcm_little_endian: None,
+            lpcm_flags: None,
             color: None,
             sar: None,
             side_data: Vec::new(),
@@ -985,6 +987,7 @@ fn parse_audio_sample_entry(
     let mut sample_rate = sample_rate_fp >> 16;
 
     let mut block_align = 0;
+    let mut lpcm_flags = None;
     // QuickTime Sound Sample Description v1 adds 16 bytes; v2 adds 36 bytes
     if sound_version == 1 && !matches!(&fourcc, b"ipcm" | b"fpcm") && io.tell() + 16 <= end_pos {
         let _samples_per_pkt = io.read_u32be();
@@ -1018,7 +1021,9 @@ fn parse_audio_sample_entry(
         if bits_v2 > 0 && bits_v2 <= 64 {
             sample_size = bits_v2 as u16;
         }
-        let _ = format_flags;
+        if &fourcc == b"lpcm" {
+            lpcm_flags = Some(format_flags);
+        }
     }
 
     let mut entry = StsdEntry::empty(fourcc);
@@ -1026,6 +1031,7 @@ fn parse_audio_sample_entry(
     entry.sample_size = sample_size;
     entry.sample_rate = sample_rate;
     entry.block_align = block_align;
+    entry.lpcm_flags = lpcm_flags;
 
     parse_audio_sub_boxes(io, end_pos, &mut entry)?;
 

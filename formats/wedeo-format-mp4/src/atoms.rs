@@ -781,6 +781,31 @@ fn write_pasp(sar: Rational) -> Vec<u8> {
     mp4_box(b"pasp", &c)
 }
 
+fn extend_sound_v2(
+    entry: &mut Vec<u8>,
+    track: &TrackState,
+    bits: u32,
+    flags: u32,
+    align: u32,
+    frames: u32,
+) {
+    entry[8..10].copy_from_slice(&2u16.to_be_bytes());
+    entry[16..18].copy_from_slice(&3u16.to_be_bytes());
+    entry[24..28].copy_from_slice(&0x10000u32.to_be_bytes());
+    entry.extend_from_slice(&72u32.to_be_bytes());
+    entry.extend_from_slice(&f64::from(track.sample_rate).to_be_bytes());
+    for field in [
+        u32::from(track.channels),
+        0x7f000000,
+        bits,
+        flags,
+        align,
+        frames,
+    ] {
+        entry.extend_from_slice(&field.to_be_bytes());
+    }
+}
+
 // QuickTime stores rates above 65535 Hz in a version-two sound description.
 fn write_adpcm_entry(track: &TrackState) -> Vec<u8> {
     let mut entry = write_audio_header(track, 16);
@@ -797,14 +822,7 @@ fn write_adpcm_entry(track: &TrackState) -> Vec<u8> {
             entry.extend_from_slice(&field.to_be_bytes());
         }
     } else {
-        entry[8..10].copy_from_slice(&2u16.to_be_bytes());
-        entry[16..18].copy_from_slice(&3u16.to_be_bytes());
-        entry[24..28].copy_from_slice(&0x10000u32.to_be_bytes());
-        entry.extend_from_slice(&72u32.to_be_bytes());
-        entry.extend_from_slice(&f64::from(track.sample_rate).to_be_bytes());
-        for field in [u32::from(track.channels), 0x7f000000, 4, 0, align, frames] {
-            entry.extend_from_slice(&field.to_be_bytes());
-        }
+        extend_sound_v2(&mut entry, track, 4, 0, align, frames);
     }
     if track.wav_adpcm.is_some() {
         let tag = if track.codec_id == CodecId::AdpcmMs {
@@ -881,6 +899,13 @@ fn write_opus_entry(track: &TrackState) -> Vec<u8> {
     mp4_box(b"Opus", &c)
 }
 
+fn write_channel_bitmap(mask: u32) -> Vec<u8> {
+    let mut chan = 0x10000u32.to_be_bytes().to_vec();
+    chan.extend(mask.to_be_bytes());
+    chan.extend([0; 4]);
+    full_box(b"chan", 0, 0, &chan)
+}
+
 fn write_flac_entry(track: &TrackState) -> Vec<u8> {
     let mut c = write_audio_header(track, track.bits_per_sample.max(16));
     if !track.extradata.is_empty() {
@@ -890,11 +915,7 @@ fn write_flac_entry(track: &TrackState) -> Vec<u8> {
         && Some(mask)
             != wedeo_syntax::flac::native_layout(u32::from(track.channels)).wav_channel_mask()
     {
-        let mut chan = Vec::new();
-        chan.extend_from_slice(&0x10000u32.to_be_bytes());
-        chan.extend_from_slice(&mask.to_be_bytes());
-        chan.extend_from_slice(&0u32.to_be_bytes());
-        c.extend_from_slice(&full_box(b"chan", 0, 0, &chan));
+        c.extend(write_channel_bitmap(mask));
     }
     mp4_box(b"fLaC", &c)
 }
@@ -965,16 +986,50 @@ fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
         c.extend_from_slice(&full_box(b"pcmC", 0, 0, &[endian, bits]));
         return mp4_box(tag, &c);
     }
-    let tag = match track.codec_id {
-        CodecId::PcmS16be | CodecId::PcmS24be | CodecId::PcmS32be => b"twos",
-        CodecId::PcmS16le | CodecId::PcmS24le | CodecId::PcmS32le => b"sowt",
-        CodecId::PcmF32le | CodecId::PcmF32be => b"fl32",
-        CodecId::PcmF64le | CodecId::PcmF64be => b"fl64",
-        CodecId::PcmU8 | CodecId::PcmS8 => b"raw ",
-        _ => b"twos",
+    let (kind, bits, endian) = iso_pcm(track.codec_id).unwrap_or((b"ipcm", 8, 1));
+    let floating = kind == b"fpcm";
+    let mut entry = write_audio_header(track, if bits == 8 { 8 } else { 16 });
+    let align = u32::from(bits / 8) * u32::from(track.channels);
+    let tag = if track.quicktime && (track.sample_rate > u32::from(u16::MAX) || track.channels > 2)
+    {
+        let flags = match track.codec_id {
+            CodecId::PcmU8 => 10,
+            _ if floating => 9 + 2 * u32::from(endian == 0),
+            _ => 12 + 2 * u32::from(endian == 0),
+        };
+        entry[18..20].copy_from_slice(&16u16.to_be_bytes());
+        entry[20..22].copy_from_slice(&(-2i16).to_be_bytes());
+        extend_sound_v2(&mut entry, track, u32::from(bits), flags, align, 1);
+        b"lpcm"
+    } else if bits > 16 {
+        let tag = match (bits, floating) {
+            (24, _) => b"in24",
+            (32, false) => b"in32",
+            (32, true) => b"fl32",
+            _ => b"fl64",
+        };
+        entry[8..10].copy_from_slice(&1u16.to_be_bytes());
+        for field in [1, u32::from(bits / 8), align, 2] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+        let mut wave = mp4_box(b"frma", tag);
+        wave.extend(mp4_box(b"enda", &u16::from(endian).to_be_bytes()));
+        wave.extend(mp4_box(&[0; 4], &[]));
+        entry.extend(mp4_box(b"wave", &wave));
+        tag
+    } else {
+        match track.codec_id {
+            CodecId::PcmU8 => b"raw ",
+            CodecId::PcmS16be => b"twos",
+            _ => b"sowt",
+        }
     };
-    let c = write_audio_header(track, track.bits_per_sample.max(16));
-    mp4_box(tag, &c)
+    if track.quicktime
+        && let Some(mask) = track.channel_mask
+    {
+        entry.extend(write_channel_bitmap(mask));
+    }
+    mp4_box(tag, &entry)
 }
 
 // ---------------------------------------------------------------------------

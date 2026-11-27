@@ -422,10 +422,9 @@ impl Mp4Demuxer {
                     continue;
                 };
                 let ch = stsd.channel_count.max(1);
-                let layout = if matches!(&stsd.fourcc, b"ipcm" | b"fpcm")
-                    && let Some(mask) = stsd
-                        .channel_mask
-                        .filter(|m| m.count_ones() == u32::from(ch))
+                let layout = if let Some(mask) = stsd
+                    .channel_mask
+                    .filter(|m| m.count_ones() == u32::from(ch) && m & !0x3ffff == 0)
                 {
                     ChannelLayout::from_wav_channel_mask(mask)
                 } else {
@@ -436,7 +435,12 @@ impl Mp4Demuxer {
                     }
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
-                ap.bits_per_coded_sample = u32::from(stsd.sample_size);
+                ap.bits_per_coded_sample = match &stsd.fourcc {
+                    b"in24" => 24,
+                    b"in32" | b"fl32" => 32,
+                    b"fl64" => 64,
+                    _ => u32::from(stsd.sample_size),
+                };
                 if codec_id == CodecId::Eac3 && !stsd.extradata.is_empty() {
                     ap = wedeo_syntax::ac3::EnhancedHeader::params_from_dec3(
                         &stsd.extradata,
@@ -1362,8 +1366,24 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
                 Some((CodecId::PcmF64be, SampleFormat::F64))
             }
         }
+        b"lpcm" if stsd.lpcm_flags.is_some_and(|flags| flags & 1 != 0) => {
+            match (stsd.sample_size, stsd.lpcm_flags? & 2 != 0) {
+                (32, false) => Some((CodecId::PcmF32le, SampleFormat::F32)),
+                (32, true) => Some((CodecId::PcmF32be, SampleFormat::F32)),
+                (64, false) => Some((CodecId::PcmF64le, SampleFormat::F64)),
+                (64, true) => Some((CodecId::PcmF64be, SampleFormat::F64)),
+                _ => None,
+            }
+        }
+        b"lpcm" if stsd.sample_size == 8 && stsd.lpcm_flags.is_some_and(|flags| flags & 4 == 0) => {
+            Some((CodecId::PcmU8, SampleFormat::U8))
+        }
         b"lpcm" | b"ipcm" => {
-            let le = stsd.pcm_little_endian.unwrap_or(true);
+            let le = stsd
+                .lpcm_flags
+                .map(|flags| flags & 2 == 0)
+                .or(stsd.pcm_little_endian)
+                .unwrap_or(true);
             match (stsd.sample_size, le) {
                 (8, _) => Some((CodecId::PcmS8, SampleFormat::U8)),
                 (24, true) => Some((CodecId::PcmS24le, SampleFormat::S32)),
