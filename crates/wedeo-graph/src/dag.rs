@@ -87,6 +87,11 @@ pub trait GraphNode: Send {
 
     /// Flush internal state at end-of-stream, returning any remaining `(output_port, GraphItem)` pairs.
     fn flush(&mut self, pool: &BufferPool) -> Result<Vec<(usize, GraphItem)>>;
+    /// One bounded drain batch. Most nodes have a fixed-size tail; streaming
+    /// generators can request another pass after downstream consumes this one.
+    fn flush_batch(&mut self, pool: &BufferPool) -> Result<(Vec<(usize, GraphItem)>, bool)> {
+        Ok((self.flush(pool)?, false))
+    }
 
     /// Optional stream health ledger maintained by this node.
     fn health(&self) -> Option<&StreamHealth> {
@@ -1131,6 +1136,12 @@ impl<F: AudioFilter + 'static> GraphNode for AudioFilterNode<F> {
         Ok(out)
     }
 
+    fn flush_batch(&mut self, pool: &BufferPool) -> Result<(Vec<(usize, GraphItem)>, bool)> {
+        match self.filter.flush(pool)? {
+            Some(b) => Ok((vec![(0, GraphItem::Unit(MediaUnit::Audio(b)))], true)),
+            None => Ok((Vec::new(), false)),
+        }
+    }
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -2317,17 +2328,22 @@ impl CompiledGraph {
         // Phase 2: Flush all nodes in topological order and propagate flushed items downstream
         let order = self.order.clone();
         for node_id in order {
-            let flushed = self.nodes[node_id.index()].flush(pool)?;
-            for (out_port, item) in flushed {
-                Self::count_item(&item, &mut packets_processed, &mut units_processed);
-                self.enqueue_outgoing(node_id, out_port, item, &mut work_queue);
+            loop {
+                let (flushed, more) = self.nodes[node_id.index()].flush_batch(pool)?;
+                for (out_port, item) in flushed {
+                    Self::count_item(&item, &mut packets_processed, &mut units_processed);
+                    self.enqueue_outgoing(node_id, out_port, item, &mut work_queue);
+                }
+                self.drain_work_queue(
+                    pool,
+                    &mut work_queue,
+                    &mut packets_processed,
+                    &mut units_processed,
+                )?;
+                if !more {
+                    break;
+                }
             }
-            self.drain_work_queue(
-                pool,
-                &mut work_queue,
-                &mut packets_processed,
-                &mut units_processed,
-            )?;
         }
 
         // Phase 3: Finalize all nodes and aggregate StreamHealth

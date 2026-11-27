@@ -1291,12 +1291,12 @@ impl FadeFilter {
         } else {
             p_raw
         };
-        let elapsed = p_in_fade_tb - s_raw;
-        let t = (elapsed as f64 / self.duration as f64).clamp(0.0, 1.0);
-        match self.kind {
-            FadeKind::In => t,
-            FadeKind::Out => 1.0 - t,
-        }
+        let elapsed = p_in_fade_tb.saturating_sub(s_raw);
+        let index = match self.kind {
+            FadeKind::In => elapsed,
+            FadeKind::Out => self.duration.saturating_sub(elapsed),
+        };
+        (index as f64 / self.duration as f64).clamp(0., 1.)
     }
 }
 
@@ -1361,6 +1361,21 @@ impl VideoFilter for FadeFilter {
     }
 }
 
+// af_afade.c multiplies the integer sample by the double envelope and
+// converts it back by truncation. A sample-format converter rounds instead.
+fn fade_sample(fmt: SampleFormat, input: &[u8], gain: f64, out: &mut [u8]) {
+    match fmt.packed() {
+        SampleFormat::S16 => out.copy_from_slice(
+            &((f64::from(i16::from_ne_bytes(input.try_into().unwrap())) * gain) as i16)
+                .to_ne_bytes(),
+        ),
+        SampleFormat::S32 => out.copy_from_slice(
+            &((f64::from(i32::from_ne_bytes(input.try_into().unwrap())) * gain) as i32)
+                .to_ne_bytes(),
+        ),
+        _ => pack_sample_f64(fmt, unpack_sample_f64(fmt, input) * gain, out),
+    }
+}
 impl AudioFilter for FadeFilter {
     fn process(&mut self, block: AudioBlock, _pool: &BufferPool) -> Result<Option<AudioBlock>> {
         let fmt = block.format;
@@ -1385,8 +1400,7 @@ impl AudioFilter for FadeFilter {
                         .unwrap_or(Timestamp::NONE);
                     let g = self.gain_at(s_pts, sample_tb);
                     let off = s * bps;
-                    let val = unpack_sample_f64(fmt, &src[off..off + bps]) * g;
-                    pack_sample_f64(fmt, val, &mut dst[off..off + bps]);
+                    fade_sample(fmt, &src[off..off + bps], g, &mut dst[off..off + bps]);
                 }
                 new_planes.push(Buffer::from_slice(&dst));
             }
@@ -1400,8 +1414,7 @@ impl AudioFilter for FadeFilter {
                 let g = self.gain_at(s_pts, sample_tb);
                 for ch in 0..channels {
                     let off = (s * channels + ch) * bps;
-                    let val = unpack_sample_f64(fmt, &src[off..off + bps]) * g;
-                    pack_sample_f64(fmt, val, &mut dst[off..off + bps]);
+                    fade_sample(fmt, &src[off..off + bps], g, &mut dst[off..off + bps]);
                 }
             }
             new_planes.push(Buffer::from_slice(&dst));

@@ -1669,6 +1669,8 @@ pub struct TranscodeReq {
     pub no_audio: bool,
     pub size: Option<(u32, u32)>,
     pub pixel_layout: Option<PixelLayout>,
+    pub input_audio_clip: Option<wedeo::graph::ClipRange>,
+    pub output_audio_clip: Option<wedeo::graph::ClipRange>,
     pub sample_rate: Option<u32>,
     pub channels: Option<u32>,
     pub start_sec: Option<f64>,
@@ -1697,6 +1699,8 @@ impl TranscodeReq {
             no_audio: false,
             size: None,
             pixel_layout: None,
+            input_audio_clip: None,
+            output_audio_clip: None,
             sample_rate: None,
             channels: None,
             start_sec: None,
@@ -2194,6 +2198,18 @@ fn build_transcode_graph(
                 let out_id = TrackId(out_header.tracks.len() as u32);
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
+                let ordinal = out_header
+                    .tracks
+                    .iter()
+                    .filter(|t| t.params.audio().is_some())
+                    .count();
+                let filter = crate::audio_filters::expression(&req.codec_options, ordinal);
+                if copy_audio && filter.is_some() {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        "audio filtering requires decoding and encoding",
+                    ));
+                }
                 if copy_audio {
                     let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
                     let pkt_contract =
@@ -2521,10 +2537,43 @@ fn build_transcode_graph(
                 builder.connect(n_demux, in_port, n_dec, 0)?;
 
                 let mut cur_node = n_dec;
-                if let Some(clip) = trim_clip {
+                if let Some(clip) = req.input_audio_clip {
+                    let n = builder.add_audio_filter(
+                        "trim_audio_input",
+                        dec_contract.clone(),
+                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
+                    )?;
+                    builder.connect(cur_node, 0, n, 0)?;
+                    cur_node = n;
+                }
+                if let Some(expr) = filter {
+                    cur_node = crate::audio_filters::attach(
+                        &mut builder,
+                        cur_node,
+                        ap,
+                        &enc_contract,
+                        expr,
+                        req.output_audio_clip
+                            .and_then(|clip| clip.end.get())
+                            .filter(|&n| n < i64::MAX / 2)
+                            .map(|n| n as f64 / 1_000_000.),
+                        &pool,
+                    )?;
+                }
+                let output_clip =
+                    if req.input_audio_clip.is_some() || req.output_audio_clip.is_some() {
+                        req.output_audio_clip
+                    } else {
+                        trim_clip
+                    };
+                if let Some(clip) = output_clip {
                     let n_trim = builder.add_audio_filter(
                         "trim_audio",
-                        dec_contract.clone(),
+                        if req.output_audio_clip.is_some() {
+                            enc_contract.clone()
+                        } else {
+                            dec_contract.clone()
+                        },
                         wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
                     )?;
                     builder.connect(cur_node, 0, n_trim, 0)?;
@@ -2615,7 +2664,7 @@ fn build_transcode_graph(
     Ok((graph, plan, out_fmt, track_count))
 }
 
-fn build_clip_range_from_sec(
+pub(crate) fn build_clip_range_from_sec(
     start_sec: Option<f64>,
     duration_sec: Option<f64>,
 ) -> Result<Option<wedeo::graph::ClipRange>> {
@@ -2626,10 +2675,10 @@ fn build_clip_range_from_sec(
     let s_us = (start_sec.unwrap_or(0.0).max(0.0) * 1_000_000.0).round() as i64;
     let e_us = match duration_sec {
         Some(d) => {
-            if d <= 0.0 {
+            if d < 0.0 {
                 return Err(Error::invalid_argument(
                     "transcode",
-                    "duration (-t) must be > 0",
+                    "duration (-t) must be nonnegative",
                 ));
             }
             s_us.saturating_add((d * 1_000_000.0).round() as i64)
@@ -2637,7 +2686,9 @@ fn build_clip_range_from_sec(
         None => i64::MAX / 2,
     };
     let clip = wedeo::graph::ClipRange::from_ticks(s_us, e_us, tb);
-    clip.validate()?;
+    if e_us != s_us {
+        clip.validate()?;
+    }
     Ok(Some(clip))
 }
 

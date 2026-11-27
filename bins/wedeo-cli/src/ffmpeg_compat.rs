@@ -31,7 +31,7 @@ pub enum FfmpegAction {
     ListDecoders,
     ListEncoders,
     Inspect(Vec<InspectReq>),
-    Transcode(TranscodeReq),
+    Transcode(Box<TranscodeReq>),
     Mux(MuxReq),
 }
 
@@ -349,7 +349,26 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if codec_options.iter().any(|(k, v)| {
+        matches!(k.as_str(), "filter_complex" | "filter_complex_script")
+            && (video_disabled
+                || v.contains(":a")
+                || v.contains("amix")
+                || v.contains("volume")
+                || v.contains("adelay"))
+    }) {
+        return Err(Error::unsupported(
+            "ffmpeg",
+            "complex filtergraphs are unsupported",
+        ));
+    }
     if inputs.len() > 1 {
+        if codec_options
+            .iter()
+            .any(|(name, _)| name == "af" || name.starts_with("filter:a"))
+        {
+            return Err(Error::unsupported("ffmpeg", "multi-input filtered output"));
+        }
         let mut mux = MuxReq::new(out_path);
         mux.format = format;
         mux.tags = tags;
@@ -449,13 +468,22 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     tr.channels = channels;
     tr.start_sec = start_sec;
     tr.duration_sec = duration_sec;
+    tr.input_audio_clip = crate::ops::build_clip_range_from_sec(
+        inp.ss,
+        inp.t
+            .or_else(|| inp.to.map(|end| (end - inp.ss.unwrap_or(0.)).max(0.))),
+    )?;
+    tr.output_audio_clip = crate::ops::build_clip_range_from_sec(
+        out_ss,
+        out_t.or_else(|| out_to.map(|end| (end - out_ss.unwrap_or(0.)).max(0.))),
+    )?;
     tr.strict = strict;
     tr.overwrite = overwrite;
     tr.tags = tags;
     tr.chapters = chapters;
     tr.codec_options = codec_options;
 
-    Ok(FfmpegAction::Transcode(tr))
+    Ok(FfmpegAction::Transcode(Box::new(tr)))
 }
 
 pub fn execute_ffmpeg(reg: &Registry, args: &[String]) -> Result<FfmpegResult> {

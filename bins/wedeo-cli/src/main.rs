@@ -4,6 +4,7 @@
 //!
 //! Licensed under `LGPL-2.1-or-later`.
 
+mod audio_filters;
 mod decoded_proof;
 mod ffmpeg_compat;
 mod json;

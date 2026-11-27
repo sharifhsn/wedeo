@@ -736,3 +736,27 @@ tones after raw, Matroska, MP4 and MOV copies. A one-sample independent
 input has a separate reference difference: both writers produce identical
 packet clocks, but FFmpeg can expose extra PCM when start and tail trimming
 affect the same syncframe. Wedeo applies both edits.
+
+## Audio cuts and single-input filters
+
+On a decode/encode path, input-side `-ss` and `-t` cut before the audio
+filterchain; output-side `-ss`, `-to` and `-t` select samples after the
+filters and negotiated output conversion. Wedeo slices PCM planes at exact
+sample indices. It retains the previous block's ending sample clock when
+that sample rounds to the next Matroska timestamp, preserving real gaps and
+avoiding duplicate or missing samples at millisecond boundaries. A stream
+copy still obeys compressed packet boundaries.
+
+```sh
+wedeo ffmpeg -i input.flac -ss 0.017 -t 0.023 -c:a pcm_s16le excerpt.wav
+wedeo ffmpeg -i input.wav -af 'volume=-6dB,afade=t=in:d=0.25' output.wav
+wedeo ffmpeg -i input.wav -af 'adelay=25|50,apad=pad_len=77' delayed.wav
+```
+
+Single-input audio chains support constant gain in float, double and
+fixed precision, sample- or timestamp-based `atrim`, linear `afade`,
+per-channel `adelay`, finite `apad`, `anull` and `asetpts=PTS-STARTPTS`.
+A bare `apad` can use an explicit output time limit. Padding drains one
+chunk at a time. Unknown simple filters and filtering with explicit audio
+stream copy return errors. General filter expressions, nonlinear fades,
+multi-input mixing and arbitrary labelled filtergraphs remain open.

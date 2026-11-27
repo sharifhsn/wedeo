@@ -1,5 +1,6 @@
 """Compare exact PCM cut boundaries through the CLI on coarse and precise file clocks."""
 import argparse
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -41,7 +42,53 @@ def main():
                         if src != mov or not before:
                             run(*ff, *options)
                             assert read(result) == expected
-    print("Sample-exact PCM edits passed within decoder blocks, across boundaries and through EOF.")
+        # Exercise complete chains through both CLIs and compare the actual
+        # PCM payload, including generated silence and the final partial block.
+        for src in (wav, flac):
+            for graph, before, after in [
+                ("volume=0", [], []),
+                ("volume=-6dB", [], []),
+                ("volume=0.52:precision=fixed", [], []),
+                ("volume=1.25:precision=double", [], []),
+                ("atrim=start_sample=127:end_sample=3001", [], []),
+                ("atrim=start_sample=600:start=0.001:end_sample=1200:end=0.05", [], []),
+                ("atrim=start=0.031:duration=0.073,asetpts=PTS-STARTPTS", [], ["-t", "0.029"]),
+                ("afade=t=in:st=0.013:d=0.14", ["-ss", "0.017"], []),
+                ("afade=t=out:ss=137:ns=1973", [], []),
+                ("volume=0.3,afade=t=in:d=0.19", [], []),
+                ("adelay=25|50", [], []),
+                ("adelay=31S:all=1,atrim=start_sample=23:end_sample=3000", [], []),
+                ("apad=pad_len=77:packet_size=7", [], []),
+                ("apad=whole_len=50000", ["-t", "0.06"], []),
+                ("apad", [], ["-t", "1.1"]),
+                ("anull", [], ["-ar", "16000", "-t", "0.107"]),
+            ]:
+                options = [*before, "-i", src, "-af", graph, *after, "-c:a", "pcm_s16le", result]
+                run(*ff, *options)
+                reference = read(result)
+                run(*wd, *options)
+                assert read(result) == reference, (src.name, graph)
+        # The fixed-volume S32 x86 kernel and floating-point format
+        # negotiation are visible at half-integer boundaries.
+        for input_fmt in ("pcm_s32le", "pcm_f32le"):
+            wide = root / "wide.wav"
+            run(*ff, "-i", wav, "-c:a", input_fmt, wide)
+            for gain in ("1.77", "-0.62"):
+                for encoding in ("pcm_s16le", "pcm_s32le"):
+                    options = ["-i", wide, "-af", f"volume={gain}:precision=fixed", "-c:a", encoding, result]
+                    samples = lambda: run(*ff, "-i", result, "-f", "s32le", "pipe:1")
+                    run(*ff, *options)
+                    reference = samples()
+                    run(*wd, *options)
+                    assert samples() == reference, (input_fmt, gain, encoding)
+        # A short output interval must also bound the generator's EOS drain.
+        run(*wd, "-i", wav, "-af", "apad=pad_len=100000000000", "-t", "0.001", "-c:a", "pcm_s16le", result)
+        assert read(result) == data[:48*4]
+        for options, reason in [(["-af", "unimplemented_audio_filter", "-c:a", "pcm_s16le"], b"unsupported filter"),
+                                (["-af", "volume=0", "-c:a", "copy"], b"requires decoding")]:
+            rejected = subprocess.run([*wd, "-i", wav, *options, result], capture_output=True, timeout=15)
+            assert rejected.returncode and reason in rejected.stderr, rejected.stderr
+    print("Sample-exact PCM cuts, gain, fades, trim, delay, padding, timestamp reset, EOS and error controls passed.")
 
 
 if __name__ == "__main__":
