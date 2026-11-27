@@ -71,6 +71,28 @@ def main():
             actual = tracks(dest)
             assert actual == reference, (name, actual, reference)
             print(json.dumps({"case":name, "tracks":actual}))
+        # One non-seekable container feeds two original FLAC streams and two
+        # decoded products. Compare coded payloads, clocks, and decoded samples.
+        source = root / "tracks.mkv"
+        run(*ff, "-i", a, "-i", b, "-map", "0:a", "-map", "1:a", "-c:a", "flac", source)
+        graph = "[0:a:1]asplit[x][y];[x][0:a:0]concat=n=2:v=0:a=1[out]"
+        opts = ["-i","pipe:0","-filter_complex",graph,"-map","[out]","-map","0:a","-map","[y]",
+                "-c:a","copy","-c:a:0","flac","-c:a:3","flac"]
+        ref, result = root / "ref.mkv", root / "result.mkv"
+        run(*ff, *opts, ref, data=source.read_bytes())
+        run(*wd, *opts, result, data=source.read_bytes())
+        expected, actual = tracks(ref), tracks(result)
+        assert actual == expected
+        def packets(path, index):
+            data = run(args.oracle.with_name("ffprobe"), "-v", "error", "-select_streams", f"a:{index}",
+                       "-show_entries", "packet=pts,dts,duration,data_hash", "-show_data_hash","sha256",
+                       "-of","json",path)
+            return json.loads(data)["packets"]
+        for i in (0, 1):
+            copied = packets(result, i + 1)
+            assert copied == packets(ref, i + 1), (i, copied, packets(ref,i+1))
+            assert [p["data_hash"] for p in copied] == [p["data_hash"] for p in packets(source,i)]
+        print(json.dumps({"case":"pipe with physical tracks and decoded branches", "tracks":actual}))
         for graph, labels in [
             ("[0:a]asplit=0[x]", ["x"]),
             ("[0:a]asplit[a][b][c]", ["a","b","c"]),

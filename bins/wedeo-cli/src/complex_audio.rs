@@ -99,22 +99,21 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
 }
 struct OpenInput {
     header: ContainerHeader,
-    demux: Option<Box<dyn Demuxer>>,
+    packets: split::Source,
 }
 impl OpenInput {
-    fn take_demux(
-        &mut self,
-        spec: &FfmpegInputSpec,
-        reg: &Registry,
-        policy: ErrorPolicy,
-    ) -> Result<Box<dyn Demuxer>> {
-        if let Some(demux) = self.demux.take() {
-            return Ok(demux);
-        }
-        if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:") {
-            return Err(bad("cannot reopen stdin for a second branch"));
-        }
-        open_input(spec, reg, policy)
+    fn add_tracks(&self, builder: &mut GraphBuilder, ports: &[usize]) -> Result<NodeId> {
+        let (ids, contracts) = ports
+            .iter()
+            .map(|&port| {
+                let t = &self.header.tracks[port];
+                (
+                    t.id,
+                    PortContract::Packet(ops::packet_contract_from_track(t)),
+                )
+            })
+            .unzip();
+        self.packets.connect(builder, ids, contracts)
     }
 }
 fn open_input(
@@ -179,8 +178,7 @@ struct Compiler<'a> {
 impl Compiler<'_> {
     fn input(&mut self, index: usize, port: usize) -> Result<Branch> {
         let spec = &self.inputs[index];
-        let open = &mut self.opened[index];
-        let demux = open.take_demux(spec, self.reg, self.policy)?;
+        let open = &self.opened[index];
         let t = &open.header.tracks[port];
         let params = t
             .params
@@ -201,9 +199,9 @@ impl Compiler<'_> {
             params.channel_layout.clone(),
         );
         let mut builder = GraphBuilder::new();
-        let source = builder.add_demuxer(demux);
+        let source = open.add_tracks(&mut builder, &[port])?;
         let mut node = builder.add_decoder(dec, pkt, PortContract::Audio(c.clone()));
-        builder.connect(source, port, node, 0)?;
+        builder.connect(source, 0, node, 0)?;
         if let Some(range) = clip(spec)? {
             let trim = builder.add_audio_filter(
                 "input trim",
@@ -401,7 +399,7 @@ pub fn build(
         let demux = open_input(spec, reg, policy)?;
         opened.push(OpenInput {
             header: demux.header().clone(),
-            demux: Some(demux),
+            packets: split::Source::packets(demux),
         });
     }
     plan.bind_inputs(&opened)?;
@@ -436,6 +434,18 @@ pub fn build(
         opened,
         limit: req.duration_sec,
     };
+    let mut mapped_tracks: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for &(_, i, p) in &physical {
+        mapped_tracks.entry(i).or_default().insert(p);
+    }
+    let mut physical_sources = BTreeMap::new();
+    for (i, tracks) in mapped_tracks {
+        let tracks: Vec<_> = tracks.into_iter().collect();
+        let node = compiler.opened[i].add_tracks(builder, &tracks)?;
+        for (port, track) in tracks.into_iter().enumerate() {
+            physical_sources.insert((i, track), (node, port));
+        }
+    }
     let mut mapped = physical.iter().peekable();
     let mut ordinal = 0;
     let mut sinks = Vec::new();
@@ -449,36 +459,28 @@ pub fn build(
     compiler.compile_stages(sinks)?;
     let mut physical = physical.into_iter().peekable();
     let mut outputs = outputs.into_iter().peekable();
-    let mut source_nodes = BTreeMap::new();
     let mut ports = Vec::new();
     loop {
         let next_map = physical.peek().map_or(usize::MAX, |(pos, _, _)| *pos);
-        let (mut track, port) = if let Some((_, chain)) =
-            outputs.next_if(|(pos, _)| *pos <= next_map)
-        {
-            compiler.output(req, chain, builder)?
-        } else if let Some((_, i, p)) = physical.next() {
-            let input = &mut compiler.opened[i];
-            let node = if let Some(&node) = source_nodes.get(&i) {
-                node
+        let (mut track, port) =
+            if let Some((_, chain)) = outputs.next_if(|(pos, _)| *pos <= next_map) {
+                compiler.output(req, chain, builder)?
+            } else if let Some((_, i, p)) = physical.next() {
+                let input = &compiler.opened[i];
+                let (node, port) = physical_sources[&(i, p)];
+                (
+                    input.header.tracks[p].clone(),
+                    Port {
+                        node,
+                        port,
+                        decoded: false,
+                        format: input.header.format_name,
+                        input_clip: clip(&spec.inputs[i])?,
+                    },
+                )
             } else {
-                let node = builder.add_demuxer(input.take_demux(&spec.inputs[i], reg, policy)?);
-                source_nodes.insert(i, node);
-                node
+                break;
             };
-            (
-                input.header.tracks[p].clone(),
-                Port {
-                    node,
-                    port: p,
-                    decoded: false,
-                    format: input.header.format_name,
-                    input_clip: clip(&spec.inputs[i])?,
-                },
-            )
-        } else {
-            break;
-        };
         track.id = TrackId(ports.len() as u32);
         hdr.tracks.push(track);
         ports.push(port);

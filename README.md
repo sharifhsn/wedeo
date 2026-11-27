@@ -42,6 +42,16 @@ target/debug/wedeo ffmpeg -i voice.wav -c:a pcm_mulaw -f au pipe:1 > voice.au
 
 Use `uvx wedeo --help` to explore the native commands or `uvx wedeo studio` to open the browser studio. The FFmpeg interface supports a subset of FFmpeg options. The prebuilt wheel runs on x86-64 Linux with glibc 2.39 or later. Source installs require Rust and NASM.
 
+### Produce two soundtracks from one pipe
+
+The source-built CLI can decode a WAV from stdin once and send the same samples to two filters.
+This writes the original level to the first FLAC track and a quieter version to the second.
+
+```sh
+wedeo ffmpeg -i pipe:0 -filter_complex '[0:a]asplit[dry][x];[x]volume=0.5[quiet]' \
+  -map '[dry]' -map '[quiet]' -c:a flac levels.mkv < input.wav
+```
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.
