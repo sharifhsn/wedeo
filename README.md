@@ -55,6 +55,15 @@ After `-i`, the same option selects the output layout. For example,
 `-ch_layout stereo -c:a pcm_s16le` downmixes to stereo.
 `wedeo ffmpeg -layouts` lists the names and interleaved order.
 
+### Select AAC quality
+
+The source-built CLI varies the AAC bitrate with the audio. A higher
+`-q:a` requests finer encoding. This example writes an AAC-LC M4A.
+
+```sh
+wedeo ffmpeg -i input.wav -c:a aac -q:a 2 output.m4a
+```
+
 ### Produce two soundtracks from one pipe
 
 The source-built CLI can decode a WAV from stdin once and send the same samples to two filters.

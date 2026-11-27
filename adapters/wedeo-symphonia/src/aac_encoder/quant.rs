@@ -4,6 +4,8 @@ use super::bands::{SF_BITS, SF_CODES};
 use super::high_rate::Window;
 use rusty_aac::encode::{self, BitWriter};
 use std::sync::OnceLock;
+mod vbr;
+pub(super) use vbr::encode_quality;
 
 struct Tables {
     scales: [f32; 256],
@@ -136,46 +138,48 @@ struct Band {
     book: u8,
     bits: usize,
 }
+fn quantize_band(power: &[f32], values: &mut [i32], gain: u8, tables: &Tables) -> Band {
+    let scale = tables.scales[usize::from(gain)];
+    let mut peak = 0;
+    for (dst, &p) in values.iter_mut().zip(power) {
+        let n = (p.abs() * scale + 0.4054).min(8191.) as i32;
+        peak = peak.max(n);
+        *dst = if p.is_sign_negative() { -n } else { n };
+    }
+    let choices: &[usize] = match peak {
+        0 => &[],
+        1 => &[1, 2, 3, 4],
+        2 => &[3, 4, 5, 6],
+        3..=4 => &[5, 6, 7, 8],
+        5..=7 => &[7, 8, 9, 10],
+        8..=12 => &[9, 10, 11],
+        _ => &[11],
+    };
+    let (bits, book) = choices
+        .iter()
+        .map(|&b| (tables.cost(b, values), b))
+        .min()
+        .unwrap_or_default();
+    Band {
+        gain,
+        book: book as u8,
+        bits,
+    }
+}
 struct Channel {
     q: Vec<i32>,
     bands: Vec<Band>,
 }
 impl Channel {
-    fn new(s: &Spectrum<'_>, offsets: &[u16], base: u8, tables: &Tables) -> Self {
+    fn new(s: &Spectrum<'_>, offsets: &[u16], base: impl Fn(usize) -> u8, tables: &Tables) -> Self {
         let mut q = vec![0; s.power.len()];
         let bands = offsets
             .windows(2)
             .enumerate()
             .map(|(i, b)| {
                 let range = usize::from(b[0])..usize::from(b[1]);
-                let gain = base.max(s.floor[i]);
-                let scale = tables.scales[usize::from(gain)];
-                let values = &mut q[range.clone()];
-                let mut peak = 0;
-                for (dst, &p) in values.iter_mut().zip(&s.power[range]) {
-                    let n = (p.abs() * scale + 0.4054).min(8191.) as i32;
-                    peak = peak.max(n);
-                    *dst = if p.is_sign_negative() { -n } else { n };
-                }
-                let choices: &[usize] = match peak {
-                    0 => &[],
-                    1 => &[1, 2, 3, 4],
-                    2 => &[3, 4, 5, 6],
-                    3..=4 => &[5, 6, 7, 8],
-                    5..=7 => &[7, 8, 9, 10],
-                    8..=12 => &[9, 10, 11],
-                    _ => &[11],
-                };
-                let (bits, book) = choices
-                    .iter()
-                    .map(|&b| (tables.cost(b, values), b))
-                    .min()
-                    .unwrap_or_default();
-                Band {
-                    gain,
-                    book: book as u8,
-                    bits,
-                }
+                let gain = base(i).max(s.floor[i]);
+                quantize_band(&s.power[range.clone()], &mut q[range], gain, tables)
             })
             .collect();
         Self { q, bands }
@@ -317,7 +321,7 @@ pub(super) fn encode(
         seq,
         channels: spectra
             .iter()
-            .map(|s| Channel::new(s, offsets, gain, tables))
+            .map(|s| Channel::new(s, offsets, |_| gain, tables))
             .collect(),
     };
     // Bracket the finest affordable gain around the previous frame. Keep

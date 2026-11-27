@@ -93,6 +93,7 @@ fn attack(pcm: &VecDeque<f32>, channels: usize) -> bool {
 }
 pub(super) struct Encoder {
     bitrate: u32,
+    quality: Option<super::quality::Model>,
     max_bits: i32,
     last_gain: u8,
     long_cut: usize,
@@ -118,6 +119,7 @@ impl Encoder {
         bitrate: u32,
         cutoff: u32,
         limit: Option<usize>,
+        quality: Option<super::quality::Model>,
     ) -> Self {
         // aaccoder_nmr.h admits a whole scalefactor band when its first
         // line is below the cutoff. Short spectra are stored by grouped band.
@@ -130,6 +132,7 @@ impl Encoder {
         };
         Self {
             bitrate,
+            quality,
             max_bits: (6144 * channels - 16).min(limit.unwrap_or(usize::MAX)) as i32,
             last_gain: 140,
             long_cut: cutoff_line(bands::long(rate), 1024),
@@ -234,19 +237,32 @@ impl Encoder {
                 }
             }
         }
-        let mean = (u64::from(self.bitrate) * FRAME_LEN as u64 / u64::from(self.rate)) as i32;
-        let budget = (mean
-            + self.credit.min(if self.seq == Window::Long {
-                mean / 4
-            } else {
-                mean
-            }))
-        .clamp(64, self.max_bits) as usize;
-        let output =
-            super::quant::encode(&spectra, bands, &ms, budget, self.seq, &mut self.last_gain);
-        let used = output.bit_len();
+        let output = if let Some(model) = &mut self.quality {
+            super::quant::encode_quality(
+                &spectra,
+                bands,
+                &ms,
+                self.max_bits as usize,
+                self.seq,
+                model,
+                &mut self.last_gain,
+            )
+        } else {
+            let mean = (u64::from(self.bitrate) * FRAME_LEN as u64 / u64::from(self.rate)) as i32;
+            let budget = (mean
+                + self.credit.min(if self.seq == Window::Long {
+                    mean / 4
+                } else {
+                    mean
+                }))
+            .clamp(64, self.max_bits) as usize;
+            let output =
+                super::quant::encode(&spectra, bands, &ms, budget, self.seq, &mut self.last_gain);
+            let used = output.bit_len();
+            self.credit = (self.credit + mean - used as i32).clamp(-mean / 2, 2 * mean);
+            output
+        };
         let data = output.into_bytes();
-        self.credit = (self.credit + mean - used as i32).clamp(-mean / 2, 2 * mean);
         let pts = self.frame * FRAME_LEN as i64;
         self.frame += 1;
         Ok(encode::EncodedPacket {

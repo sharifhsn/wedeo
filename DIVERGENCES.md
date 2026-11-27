@@ -41,7 +41,14 @@ Below 96 kb/s per full-range element channel, the streaming backend applies a
 against the measured Huffman cost, then refines individual bands by distortion
 reduction per added bit. It switches between long and short windows for attacks.
 The high-rate default bandwidth uses FFmpeg 9.1’s NMR cutoff table and the whole
-program bitrate. A positive `-cutoff` sets the requested bandwidth in Hz. Actual
+program bitrate. A positive `-cutoff` sets the requested bandwidth in Hz.
+
+For AAC, `-q:a`, `-aq` and `-qscale:a` request variable-rate quality encoding.
+Higher positive values lower the target noise relative to the masking threshold.
+A coarse and fine scalefactor trellis compares reconstructed spectral error,
+Huffman cost and the cost of adjacent gain differences. A quality target
+controls the frame, while the codec and ADTS budgets bound the emitted size.
+Actual
 bitrate, unshifted sample-domain error and presentation lengths are measured
 separately. The dedicated LFE path uses the low long-window scalefactor bands from FFmpeg’s AAC encoder. Height layouts through 7.1.6 and 9.1.4 use the CRC-protected PCE height extension. Nonadjacent top pairs use two single-channel elements to keep the intervening top center in the correct output position. Reference-authored 7.2.3 and 9.1.6 AAC can also be decoded and re-encoded from their complete PCEs, including the second LFE and elevated sides. For WAVE input with no stored speaker mask, the FFmpeg interface accepts `-ch_layout` before `-i`. Its `-guess_layout_max` option limits count-based guessing. ISO PCM sample entries carry the declared speaker order in the `chnl` box. MOV, AIFF and CAF retain representable assignments through Core Audio layout tags, bitmaps or ordered descriptions. An AAC decoder derives its final speaker order from the coded program. The high-rate regression checks complete decoded signals, packet clocks, energy before a sudden onset and independent stream cutoffs. Perceptual equivalence remains unmeasured.
 

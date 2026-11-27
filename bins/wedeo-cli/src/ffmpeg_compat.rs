@@ -155,7 +155,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 if let Some((key, _)) = codec_options.iter().find(|(k, _)| {
                     matches!(
                         k.split(':').next(),
-                        Some("bits_per_raw_sample" | "frame_size")
+                        Some("bits_per_raw_sample" | "frame_size" | "q")
                     )
                 }) {
                     return Err(Error::invalid_argument(
@@ -360,6 +360,13 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     strict = true;
                 }
             }
+            "-aq" => codec_options.push(("q:a".into(), next_arg(args, &mut i, arg)?)),
+            "-qscale" => {
+                let _ = next_arg(args, &mut i, arg)?;
+            }
+            flag if flag.starts_with("-qscale:") => {
+                codec_options.push((format!("q{}", &flag[7..]), next_arg(args, &mut i, flag)?));
+            }
             s if s.starts_with('-') && s.len() > 1 => {
                 let key = s.trim_start_matches('-').to_string();
                 let val = next_arg(args, &mut i, s)?;
@@ -454,9 +461,13 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             || inputs
                 .iter()
                 .any(|i| i.ss.is_some() || i.t.is_some() || i.to.is_some())
-            || codec_options
-                .iter()
-                .any(|(k, _)| k == "af" || k.starts_with("filter:a") || k.starts_with("c:a:"));
+            || codec_options.iter().any(|(k, _)| {
+                k == "af"
+                    || k.starts_with("filter:a")
+                    || k.starts_with("c:a:")
+                    || k == "q"
+                    || k.starts_with("q:a")
+            });
         if transform || layouts.specified() || inputs.iter().any(|i| i.layouts.specified()) {
             complex = Some(Box::new(crate::complex_audio::Request {
                 inputs: inputs.clone(),

@@ -3,6 +3,7 @@ mod bands;
 mod high_rate;
 mod lfe;
 mod program;
+mod quality;
 mod quant;
 use program::{Added, Config, ElementBudget};
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
@@ -11,6 +12,7 @@ use wedeo_core::*;
 #[derive(Clone, Copy)]
 pub struct Factory {
     cutoff: Option<u32>,
+    quality: Option<quality::Quality>,
     adts: bool,
     force_pce: bool,
     pns: bool,
@@ -20,6 +22,7 @@ impl Default for Factory {
     fn default() -> Self {
         Self {
             cutoff: None,
+            quality: None,
             adts: false,
             force_pce: false,
             pns: true,
@@ -79,8 +82,13 @@ impl Factory {
             .map(parse_cutoff)
             .transpose()?
             .filter(|&hz| hz != 0);
+        let quality = option("q")
+            .map(quality::Quality::parse)
+            .transpose()?
+            .flatten();
         Ok(Self {
             cutoff,
+            quality,
             adts: false,
             force_pce: boolean("aac_pce", false)?,
             pns: boolean("aac_pns", true)? && !mpeg2,
@@ -147,11 +155,7 @@ impl EncoderFactory for Factory {
 }
 
 fn parse_cutoff(s: &str) -> Result<u32> {
-    let (value, unit) = s.strip_suffix(['k', 'K']).map_or((s, 1.), |v| (v, 1000.));
-    let hz = value
-        .parse::<f64>()
-        .ok()
-        .map(|v| v * unit)
+    let hz = quality::number(s)
         .filter(|v| (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(v))
         .ok_or_else(|| Error::invalid_argument("aac", format!("invalid cutoff frequency {s}")))?;
     Ok(hz.round_ties_even().max(0.) as u32)
@@ -220,17 +224,19 @@ fn streaming_encoder(
     channels: usize,
     rate: u32,
     high_cutoff: u32,
+    model: Option<quality::Model>,
 ) -> Full {
     // rusty_aac switches to its fixed 18 dB mask at 96 kb/s per channel.
     // With that many bits, allocate quantizer steps against coded error directly.
     let bitrate_bps = budget.bitrate.max(1);
-    if budget.max_bits.is_some() || bitrate_bps / channels as u32 >= 96_000 {
+    if model.is_some() || budget.max_bits.is_some() || bitrate_bps / channels as u32 >= 96_000 {
         return Full::High(Box::new(high_rate::Encoder::new(
             rate,
             channels,
             bitrate_bps,
             high_cutoff,
             budget.max_bits,
+            model,
         )));
     }
     // Preserve precision in loud tonal bands when the frame budget is tight.
@@ -270,22 +276,31 @@ struct Elements {
 }
 impl Elements {
     fn new(config: &Config, factory: Factory, channels: usize, rate: u32) -> Self {
-        let high_cutoff = factory
-            .cutoff
-            .unwrap_or_else(|| high_bandwidth(config.bitrate, channels, rate));
+        let high_cutoff = factory.cutoff.unwrap_or_else(|| {
+            high_bandwidth(
+                factory.quality.map_or(config.bitrate, |q| {
+                    q.bandwidth_rate.saturating_mul(channels as u32)
+                }),
+                channels,
+                rate,
+            )
+        });
+        // In QSCALE mode aacpsy.c uses half the complete program's nominal
+        // bitrate as the reference for its band masking parameters.
+        let model = |ch| {
+            factory
+                .quality
+                .map(|q| quality::Model::new(q, rate, config.bitrate / 2, high_cutoff, ch))
+        };
+        let full =
+            |budget, ch| streaming_encoder(budget, factory, ch, rate, high_cutoff, model(ch));
         let lanes: Vec<_> = config
             .added
             .iter()
             .map(|&(part, share)| {
                 let coder = match part {
-                    Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share)),
-                    _ => Coder::Full(streaming_encoder(
-                        share,
-                        factory,
-                        part.inputs().len(),
-                        rate,
-                        high_cutoff,
-                    )),
+                    Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share, model(1))),
+                    _ => Coder::Full(full(share, part.inputs().len())),
                 };
                 Lane {
                     coder,
@@ -298,7 +313,7 @@ impl Elements {
             .filter(|c| !lanes.iter().any(|lane| lane.part.inputs().contains(c)))
             .collect();
         Self {
-            bed: streaming_encoder(config.bed, factory, bed_channels.len(), rate, high_cutoff),
+            bed: full(config.bed, bed_channels.len()),
             bed_channels,
             bed_pcm: Vec::new(),
             lanes,
@@ -390,7 +405,7 @@ impl Elements {
                         copy_elements(
                             &mut out,
                             &other.data,
-                            Some((lane.part.inputs().len() == 2, tag)),
+                            Some((u8::from(lane.part.inputs().len() == 2), tag)),
                         )?;
                     }
                 }
@@ -405,7 +420,7 @@ impl Elements {
 fn copy_elements(
     out: &mut rusty_aac::encode::BitWriter,
     data: &[u8],
-    retag: Option<(bool, u8)>,
+    retag: Option<(u8, u8)>,
 ) -> Result<()> {
     let last = data
         .last()
@@ -416,15 +431,15 @@ fn copy_elements(
         .checked_sub(last.trailing_zeros() as usize + 3)
         .ok_or_else(|| Error::internal("aac", "short element terminator"))?;
     let mut input = BitReader::new(data);
-    if let Some((paired, tag)) = retag {
-        let id = if paired { 0x10 } else { 0 };
+    if let Some((kind, tag)) = retag {
+        let id = if kind == 1 { 0x10 } else { 0 };
         if bits < 7 || input.read_bits(7)? != id {
             return Err(Error::internal(
                 "aac",
                 "unexpected additional channel element or tag",
             ));
         }
-        out.write(id | u32::from(tag), 7);
+        out.write((u32::from(kind) << 4) | u32::from(tag), 7);
         bits -= 7;
     }
     while bits > 0 {

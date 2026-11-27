@@ -5,6 +5,9 @@ use rusty_aac::encode::{self, FRAME_LEN};
 use std::collections::VecDeque;
 
 pub(super) struct Lfe {
+    quality: Option<Box<quality::Model>>,
+    rate: u32,
+    quality_cap: usize,
     previous: Box<[f32; FRAME_LEN]>,
     pending: VecDeque<f32>,
     bands: usize,
@@ -14,7 +17,7 @@ pub(super) struct Lfe {
 }
 
 impl Lfe {
-    pub fn new(rate: u32, budget: ElementBudget) -> Self {
+    pub fn new(rate: u32, budget: ElementBudget, quality: Option<quality::Model>) -> Self {
         let (bands, lines) = if rate >= 22050 {
             (3, 12)
         } else if rate >= 11025 {
@@ -23,6 +26,9 @@ impl Lfe {
             (1, 12)
         };
         Self {
+            quality: quality.map(Box::new),
+            rate,
+            quality_cap: budget.max_bits.unwrap_or(6144 - 16).min(6144 - 16),
             previous: Box::new([0.; FRAME_LEN]),
             pending: VecDeque::new(),
             bands,
@@ -65,6 +71,21 @@ impl Lfe {
         }
         let spectrum = encode::analyze_long(&self.previous, &current, super::long_sine());
         *self.previous = current;
+        if let Some(model) = &mut self.quality {
+            let mut spectrum = spectrum;
+            spectrum.truncate(self.lines);
+            let offsets = &bands::long(self.rate)[..=self.bands];
+            let element = quant::encode_quality(
+                &[spectrum],
+                offsets,
+                &[false; 3],
+                self.quality_cap,
+                high_rate::Window::Long,
+                model,
+                &mut 100,
+            );
+            return copy_elements(writer, &element.into_bytes(), Some((3, tag)));
+        }
 
         // abs(q) = floor((abs(X)/2^((gain-100)/4))^(3/4) + 0.4054).
         // Book 11 carries signed pairs up to magnitude 8191 using escapes.
