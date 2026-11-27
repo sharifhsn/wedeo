@@ -2282,7 +2282,12 @@ fn build_transcode_graph(
                             ap.channel_layout.clone()
                         }
                     });
-                let dst_fmt = if out_codec_id == CodecId::Flac
+                let dst_layout = if out_codec_id == CodecId::Alac {
+                    wedeo::syntax::alac::encoder_layout(&dst_layout)
+                } else {
+                    dst_layout
+                };
+                let dst_fmt = if matches!(out_codec_id, CodecId::Flac | CodecId::Alac)
                     && ap.format.packed() == SampleFormat::S32
                     && (1..=16).contains(&ap.bits_per_coded_sample)
                 {
@@ -2316,6 +2321,11 @@ fn build_transcode_graph(
                     out_ap.bit_rate = i64::from(cfg.bitrate());
                     out_ap.frame_size = 1536;
                     out_ap.initial_padding = 256;
+                }
+                if out_codec_id == CodecId::Alac {
+                    out_ap.bits_per_coded_sample =
+                        if dst_fmt == SampleFormat::S16 { 16 } else { 24 };
+                    out_ap.frame_size = 4096;
                 }
                 if out_codec_id == CodecId::WavPack {
                     out_ap.bits_per_coded_sample = if dst_sr == ap.sample_rate
@@ -2369,7 +2379,22 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = enc_factory.open(&out_track, enc_ctx, PassMode::Single)?;
+                let encoder = if out_codec_id == CodecId::Alac
+                    && let Some((_, level)) = req.codec_options.iter().rev().find(|(k, _)| {
+                        matches!(k.as_str(), "compression_level" | "compression_level:a")
+                    }) {
+                    let level = level.parse().map_err(|_| {
+                        Error::invalid_argument("alac", "expected an integer compression level")
+                    })?;
+                    enc_factory.open_with_compression_level(
+                        &out_track,
+                        enc_ctx,
+                        PassMode::Single,
+                        level,
+                    )?
+                } else {
+                    enc_factory.open(&out_track, enc_ctx, PassMode::Single)?
+                };
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Audio(ref mut ap_mut) = out_track.params {
                     ap_mut.extradata = extradata.clone();
@@ -3328,7 +3353,9 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
+        "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc" | "caf" => {
+            mt == MediaType::Audio
+        }
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3367,7 +3394,7 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
-    if codec == CodecId::Flac {
+    if matches!(codec, CodecId::Flac | CodecId::Alac) {
         return match src.packed() {
             SampleFormat::U8 | SampleFormat::S16 => SampleFormat::S16,
             _ => SampleFormat::S32,

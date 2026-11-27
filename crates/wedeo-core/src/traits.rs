@@ -190,6 +190,19 @@ pub trait EncoderFactory: Send + Sync {
         ctx: CodecContext,
         pass: PassMode,
     ) -> Result<Box<dyn Encoder>>;
+    /// Open with an explicit compression level when the codec implements one.
+    fn open_with_compression_level(
+        &self,
+        _track: &TrackDescriptor,
+        _ctx: CodecContext,
+        _pass: PassMode,
+        _level: i32,
+    ) -> Result<Box<dyn Encoder>> {
+        Err(crate::Error::unsupported(
+            "encoder",
+            "compression level is unsupported",
+        ))
+    }
     fn options(&self) -> &'static [OptionSchema] {
         &[]
     }

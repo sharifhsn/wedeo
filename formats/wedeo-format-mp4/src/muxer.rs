@@ -460,6 +460,15 @@ impl Muxer for Mp4Muxer {
         }
         let duration = if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
+        } else if track.codec_id == CodecId::Alac {
+            let config = wedeo_syntax::alac::magic_cookie(&track.extradata)?;
+            let block = u32::from_be_bytes(config[..4].try_into().unwrap());
+            rescale_q(
+                i64::from(wedeo_syntax::alac::packet_frames(pkt.data.data(), block)?),
+                Rational::new(1, track.sample_rate as i32),
+                track_tb,
+            )
+            .max(1) as u32
         } else if track.codec_id == CodecId::Flac {
             // A terminal FLAC block can be shorter than one Matroska tick.
             rescale_q(
@@ -543,7 +552,10 @@ impl Muxer for Mp4Muxer {
         } else {
             duration
         };
-        if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac) {
+        if matches!(
+            track.codec_id,
+            CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+        ) {
             if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
                     .ok()
@@ -799,8 +811,10 @@ fn audio_sample_clock(
 }
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
-    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac)
-        && (desc.codec_id == CodecId::Aac || desc.edit_list.is_empty())
+    if matches!(
+        desc.codec_id,
+        CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+    ) && (desc.codec_id == CodecId::Aac || desc.edit_list.is_empty())
         && let Some(audio) = desc.params.audio()
         && audio.sample_rate > 0
     {

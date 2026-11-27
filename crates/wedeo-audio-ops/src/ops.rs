@@ -291,7 +291,14 @@ impl AudioOpList {
     pub fn build(src: AudioContract, dst: AudioContract) -> Result<Self> {
         // libswresample's auto_matrix limits integer output to unity gain.
         let integer_output = !matches!(dst.format.packed(), SampleFormat::F32 | SampleFormat::F64);
+        // swr stores the automatic center/surround settings as AV_OPT_TYPE_FLOAT.
+        // Explicit matrix builders continue to accept full precision weights.
         let mut builder = AudioOpListBuilder::new(src)
+            .rematrix_options(RematrixOptions {
+                center_mix_level: f64::from(std::f32::consts::FRAC_1_SQRT_2),
+                surround_mix_level: f64::from(std::f32::consts::FRAC_1_SQRT_2),
+                ..RematrixOptions::default()
+            })
             .normalize_rematrix(integer_output)
             .format(dst.format)
             .sample_rate(dst.sample_rate)

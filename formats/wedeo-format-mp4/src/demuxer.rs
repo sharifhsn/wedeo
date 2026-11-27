@@ -360,6 +360,9 @@ impl Mp4Demuxer {
                 if codec_id == CodecId::Ac3 && !stsd.extradata.is_empty() {
                     ap = wedeo_syntax::ac3::Config::from_dac3(&stsd.extradata)?.params();
                 }
+                if codec_id == CodecId::Alac {
+                    wedeo_syntax::alac::apply_cookie(&mut ap, &stsd.extradata)?;
+                }
                 if codec_id == CodecId::Flac {
                     let (rate, _, bits) = wedeo_syntax::flac::geometry(&stsd.extradata)?;
                     ap.sample_rate = rate;

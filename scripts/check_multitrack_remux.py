@@ -180,7 +180,7 @@ def main():
             return [(stream, [(p.get("pts"), p.get("dts"), p.get("duration")) for p in packets])
                     for stream, packets in timing(path)]
 
-        for codec in ("flac", "aac"):
+        for codec in ("flac", "aac", "alac"):
             for ext in ("mp4", "mkv"):
                 output = Path(tmp) / f"encoded-{codec}.{ext}"
                 ref = Path(tmp) / f"reference-{codec}.{ext}"
@@ -192,7 +192,7 @@ def main():
                 for index in range(2):
                     expected, actual = samples(ref, index), samples(output, index)
                     assert len(expected) == len(actual) and any(expected)
-                    if codec == "flac":
+                    if codec in ("flac", "alac"):
                         assert max(abs(a-b) for a,b in zip(expected, actual)) <= 1, (ext,index)
                     else:
                         # Independent lossy encoders, aligned at presentation sample zero.

@@ -621,10 +621,20 @@ fn write_stsc() -> Vec<u8> {
 
 fn write_stsz(track: &TrackState) -> Vec<u8> {
     let mut c = Vec::with_capacity(8 + track.sample_sizes.len() * 4);
-    c.extend_from_slice(&0u32.to_be_bytes());
+    // movenc uses a constant stsz when possible. mov.c's single-tick
+    // audio indexing path takes its byte size from this field.
+    let constant = track
+        .sample_sizes
+        .first()
+        .copied()
+        .filter(|size| track.sample_sizes.iter().all(|s| s == size))
+        .unwrap_or(0);
+    c.extend_from_slice(&constant.to_be_bytes());
     c.extend_from_slice(&track.sample_count.to_be_bytes());
-    for &size in &track.sample_sizes {
-        c.extend_from_slice(&size.to_be_bytes());
+    if constant == 0 {
+        for &size in &track.sample_sizes {
+            c.extend_from_slice(&size.to_be_bytes());
+        }
     }
     full_box(b"stsz", 0, 0, &c)
 }

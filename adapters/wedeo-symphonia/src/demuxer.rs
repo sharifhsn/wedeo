@@ -177,6 +177,11 @@ fn track_to_descriptor(
     audio_params.initial_padding = track.codec_params.delay.unwrap_or(aac_delay);
     audio_params.trailing_padding = track.codec_params.padding.unwrap_or(aac_padding);
     if let Some(extra) = &track.codec_params.extra_data {
+        if codec_id == CodecId::Alac {
+            // Keep the demuxer's fallback metadata on an invalid cookie. Opening
+            // the decoder validates the cookie independently.
+            let _ = wedeo_syntax::alac::apply_cookie(&mut audio_params, extra);
+        }
         audio_params.extradata = extra.to_vec();
     }
 
@@ -331,8 +336,30 @@ impl SymphoniaDemuxer {
         let forward_ends = (!is_seekable).then(SharedEnds::default);
         let media_source = WedeoMediaSource::new(source, forward_ends.clone());
         let mut mss = MediaSourceStream::new(Box::new(media_source), Default::default());
-        let is_ogg = mss.read_quad_bytes().is_ok_and(|magic| magic == *b"OggS");
+        let magic = mss.read_quad_bytes().ok();
+        let is_ogg = magic == Some(*b"OggS");
         mss.seek_buffered(0);
+        let mut caf_block = None;
+        if magic == Some(*b"caff") {
+            let mut desc = [0u8; 52];
+            if std::io::Read::read_exact(&mut mss, &mut desc).is_ok()
+                && &desc[8..12] == b"desc"
+                && &desc[28..32] == b"alac"
+            {
+                caf_block = Some(u32::from_be_bytes(desc[40..44].try_into().unwrap()));
+            }
+            mss.seek_buffered(0);
+        }
+        // CAF commonly puts the variable packet table after the media. A
+        // pipe cannot seek back from it. Use an anonymous file for this
+        // container only, so the buffered media never has to fit in RAM.
+        #[cfg(not(target_arch = "wasm32"))]
+        if caf_block.is_some() && !is_seekable {
+            let mut file = tempfile::tempfile().map_err(|e| Error::io("caf", &e))?;
+            std::io::copy(&mut mss, &mut file).map_err(|e| Error::io("caf", &e))?;
+            std::io::Seek::rewind(&mut file).map_err(|e| Error::io("caf", &e))?;
+            mss = MediaSourceStream::new(Box::new(file), Default::default());
+        }
 
         let fmt_opts = FormatOptions {
             enable_gapless: true,
@@ -362,6 +389,12 @@ impl SymphoniaDemuxer {
 
         for (idx, sym_track) in sym_tracks.iter().enumerate() {
             let mut desc = track_to_descriptor(sym_track, idx, aac_start, aac_end);
+            if let Some(block) = caf_block
+                && let StreamParams::Audio(a) = &mut desc.params
+            {
+                a.frame_size = block;
+            }
+
             let wedeo_id = desc.id;
             let time_base = desc.time_base;
             let sym_id = sym_track.id;
@@ -454,6 +487,17 @@ impl Demuxer for SymphoniaDemuxer {
                     };
                     pkt.dts = pkt.pts;
                     pkt.duration = sym_pkt.dur() as i64;
+                    let track = &self.header.tracks[track_idx];
+                    if track.codec_id == CodecId::Alac
+                        && let Some(a) = track.params.audio()
+                        && a.frame_size > 0
+                    {
+                        // A CAF packet table can advertise a full 4096-sample
+                        // packet even when the actual last access unit is short.
+                        let coded =
+                            wedeo_syntax::alac::packet_frames(pkt.data.data(), a.frame_size)?;
+                        pkt.duration = i64::from(coded);
+                    }
                     pkt.flags = PacketFlags::KEY;
 
                     if let Some(clock) = &mut track_state.ogg_opus {

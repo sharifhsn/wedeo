@@ -688,7 +688,25 @@ impl CompiledAudioOps {
         // conversion can still require f64 to preserve the input integer bits.
         let high_precision =
             |fmt: SampleFormat| matches!(fmt.packed(), SampleFormat::F64 | SampleFormat::S64);
-        let use_f64 = high_precision(op_list.src.format)
+        // swri_rematrix_build treats a row that copies one input or is
+        // silent as routing only. S32 inputs retain all 32 bits on that path.
+        let only_routes = |m: &ChannelMatrix| {
+            m.in_channels > 0
+                && m.coeffs.chunks_exact(m.in_channels).all(|row| {
+                    let mut sources = row.iter().copied().filter(|&x| x != 0.0);
+                    sources
+                        .next()
+                        .is_none_or(|v| v == 1.0 && sources.next().is_none())
+                })
+        };
+        let route_s32 = (pre_rematrix.is_some() || post_rematrix.is_some())
+            && op_list.src.format.packed() == SampleFormat::S32
+            && op_list.dst.format.packed() == SampleFormat::S32
+            && resample_cfg.is_none()
+            && pre_rematrix.as_ref().is_none_or(only_routes)
+            && post_rematrix.as_ref().is_none_or(only_routes);
+        let use_f64 = route_s32
+            || high_precision(op_list.src.format)
             || (resample_cfg.is_none()
                 && pre_rematrix.is_none()
                 && post_rematrix.is_none()
@@ -896,6 +914,10 @@ impl CompiledAudioOps {
             return Ok(());
         }
         if self.is_noop {
+            let mut block = block;
+            if self.src.channel_layout != self.dst.channel_layout {
+                block.channel_layout = self.dst.channel_layout.clone();
+            }
             out.push(block);
             return Ok(());
         }

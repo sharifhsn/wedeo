@@ -12,4 +12,4 @@ workspace = true
 
 [dependencies]
 wedeo-core.workspace = true
-wedeo-syntax = { workspace = true, features = ["wavpack","ac3", "flac"] }
+wedeo-syntax = { workspace = true, features = ["alac", "wavpack","ac3", "flac"] }

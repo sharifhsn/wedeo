@@ -89,6 +89,27 @@ one ALAC FullBox, including on repeated remuxes. WAV stream copy retains the ADP
 compressed data, and writes the decoded frame count to the seekable output's
 fact chunk.
 
+### Apple Lossless
+
+The general CLI encodes ALAC in M4A/MP4, MOV, Matroska and CAF. The FFmpeg
+interface accepts `-compression_level 0` (verbatim), `1` (fixed initial
+predictor) and `2` (per-block Levinson predictor, the default). The input
+format selects 16 or 24 encoded bits, as in FFmpeg n9.1. S32 input to the
+24-bit encoder discards eight low bits. All eight coded speaker configurations
+are supported; other input layouts use the negotiated mix. Symphonia handles
+decoding, including the distinct channel ordering required for seven and
+eight speakers. The process gate checks packet payloads, clocks, layout,
+end-of-stream sample counts, and hashes of full decoded PCM.
+
+Variable-size ALAC CAF output requires a seekable sink. Wedeo writes both
+packet size and actual sample count in the CAF table. This preserves a short
+final packet when reopened by FFmpeg; a fixed-frame CAF table with a
+remainder can make FFmpeg subtract padding from already-short decoded audio.
+The native CLI reads tail-indexed ALAC CAF on stdin by buffering the compressed
+input in an anonymous temporary file before decoding. This incurs disk I/O
+and delays the first output until EOF. The browser build has no filesystem
+spooling path. MP4 and Matroska support ALAC stdout.
+
 ### PCM sample widths, mixing and resampling
 
 The native CLI compares complete output against the pinned FFmpeg build
@@ -452,8 +473,8 @@ and overflow fallback of 1,000 ticks per second.
 The runtime gate in `scripts/check_ima4.py` compares complete AIFF-C encodes,
 MOV sample clocks and actual decoded audio against the pinned FFmpeg build.
 It includes raw packet copies, CAF priming across block boundaries, short
-endings, seekable and streamed inputs, and invalid step indices. Producing CAF,
-fragmented IMA4 MOV, and arbitrary multisegment edits remain outside this gate.
+endings, seekable and streamed inputs, and invalid step indices. CAF output is exercised separately in `scripts/check_alac.py`. Fragmented
+IMA4 MOV and arbitrary multisegment edits remain outside this gate.
 
 ## Dolby Digital (AC-3)
 

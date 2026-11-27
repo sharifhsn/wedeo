@@ -1,6 +1,7 @@
 //! AIFF-C packet I/O. The aifc reader locates SSND without decoding its
 //! samples; the codec graph gets the same packet bytes as libavformat.
 mod caf;
+mod caf_writer;
 mod writer;
 
 use std::io::{self, Read, Seek, SeekFrom};
@@ -186,7 +187,7 @@ impl Demuxer for Reader {
     }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
         let pos = self.source.tell();
-        let count = self.end.map_or(self.packet_size, |end| {
+        let mut count = self.end.map_or(self.packet_size, |end| {
             end.saturating_sub(pos).min(self.packet_size as u64) as usize
         });
         if count == 0 {
@@ -197,10 +198,22 @@ impl Demuxer for Reader {
         }
         let mut buf = vec![0; count];
         if self.end.is_none() {
-            if self.source.read(&mut buf[..1]).map_err(io_error)? == 0 {
+            let mut filled = 0;
+            while filled < count {
+                let n = self.source.read(&mut buf[filled..]).map_err(io_error)?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            if filled == 0 {
                 return Ok(RecvStatus::Eof);
             }
-            self.source.read_exact(&mut buf[1..]).map_err(io_error)?;
+            if !filled.is_multiple_of(self.align as usize) {
+                return Err(invalid("incomplete sound block"));
+            }
+            buf.truncate(filled);
+            count = filled;
         } else {
             self.source.read_exact(&mut buf).map_err(io_error)?;
         }
@@ -315,4 +328,5 @@ pub(super) fn register(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(Factory));
     reg.register_demuxer(Arc::new(caf::CafIma4));
     reg.register_muxer(Arc::new(Factory));
+    reg.register_muxer(Arc::new(caf_writer::Factory));
 }

@@ -21,6 +21,7 @@ mod aac_decoder;
 mod aac_encoder;
 mod ac3;
 mod aifc;
+mod alac_encoder;
 pub mod channel_layout;
 pub mod codec_map;
 pub mod decoder;
@@ -45,6 +46,7 @@ use wedeo_core::Registry;
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
     reg.register_encoder(std::sync::Arc::new(aac_encoder::Factory));
+    reg.register_encoder(std::sync::Arc::new(alac_encoder::Factory));
     ac3::register(reg);
     flac::register(reg);
     aifc::register(reg);

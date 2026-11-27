@@ -362,16 +362,18 @@ impl MkvDemuxer {
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks =
-                    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac) {
-                        rescale_q(
-                            ts.default_duration_ticks,
-                            Rational::new(1, 1_000_000_000),
-                            self.segment_time_base,
-                        )
-                    } else {
-                        (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
-                    };
+                ts.default_duration_ticks = if matches!(
+                    desc.codec_id,
+                    CodecId::Alac | CodecId::Aac | CodecId::Ac3 | CodecId::Flac
+                ) {
+                    rescale_q(
+                        ts.default_duration_ticks,
+                        Rational::new(1, 1_000_000_000),
+                        self.segment_time_base,
+                    )
+                } else {
+                    (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
+                };
             }
         }
 
@@ -744,6 +746,9 @@ impl MkvDemuxer {
                 let mut a = AudioStreamParams::new(final_rate, sample_fmt, channel_layout);
                 a.frame_size = frame_size;
                 a.bits_per_coded_sample = bit_depth;
+                if codec_id == CodecId::Alac {
+                    wedeo_syntax::alac::apply_cookie(&mut a, &codec_private)?;
+                }
                 if codec_id == CodecId::Flac {
                     let (rate, _, bits) = wedeo_syntax::flac::geometry(&codec_private)?;
                     a.sample_rate = rate;

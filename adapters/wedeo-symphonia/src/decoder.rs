@@ -138,6 +138,7 @@ pub struct SymphoniaDecoderWrapper {
     flac_checks: Option<u64>,
     drained: bool,
     pending_skip: usize,
+    alac_reorder: bool,
     sample_rate: u32,
     channel_layout: ChannelLayout,
     track_id: TrackId,
@@ -271,6 +272,7 @@ impl SymphoniaDecoderWrapper {
             flac_checks: (track.codec_id == CodecId::Flac).then_some(0),
             drained: false,
             pending_skip: 0,
+            alac_reorder: track.codec_id == CodecId::Alac && audio.channel_layout.nb_channels >= 7,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
@@ -464,6 +466,17 @@ impl Decoder for SymphoniaDecoderWrapper {
                 &self.ctx.pool,
             )?;
 
+            if self.alac_reorder && block.nb_samples != 0 {
+                // Symphonia names ALAC surrounds as side speakers. At 7/8
+                // channels its packed order also differs from alac_data.c.
+                let channels = block.channel_layout.nb_channels as usize;
+                let pcm = block.planes[0]
+                    .try_data_mut()
+                    .ok_or_else(|| Error::internal("alac", "decoded plane is shared"))?;
+                for f in pcm.chunks_exact_mut(4 * channels) {
+                    f[16..].rotate_left(4 * (channels - 6));
+                }
+            }
             let (mut trim_start, mut trim_end) = extract_sample_trim(&pkt);
             if let (Some((start, end)), Some(pts)) = (self.ima4_media_range, pkt.pts.get()) {
                 let sample_tb = Rational::new(1, effective_sr as i32);

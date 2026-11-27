@@ -128,9 +128,6 @@ impl MkvMuxer {
         let Some(cluster) = self.pending_cluster.take() else {
             return Ok(());
         };
-        if cluster.body.is_empty() {
-            return Ok(());
-        }
 
         let cluster_rel_offset = self.sink_pos.saturating_sub(self.segment_data_start);
         for (track_number, ts) in cluster.cue_tracks {
@@ -449,7 +446,7 @@ impl Muxer for MkvMuxer {
                     }
                     let fixed_samples = match track.codec_id {
                         CodecId::Ac3 => 1536,
-                        CodecId::Aac | CodecId::Flac => a.frame_size,
+                        CodecId::Alac | CodecId::Aac | CodecId::Flac => a.frame_size,
                         _ => 0,
                     };
                     if fixed_samples > 0 && a.sample_rate > 0 {
@@ -464,6 +461,12 @@ impl Muxer for MkvMuxer {
                             wedeo_syntax::flac::private_data(&a.extradata, &a.channel_layout)?;
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &private);
                         flac_info_offset = Some((entry.len() - private.len() + 8) as u64);
+                    } else if track.codec_id == CodecId::Alac {
+                        write_bytes_element(
+                            &mut entry,
+                            CODEC_PRIVATE,
+                            wedeo_syntax::alac::magic_cookie(&a.extradata)?,
+                        );
                     } else if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
@@ -537,7 +540,7 @@ impl Muxer for MkvMuxer {
                 next_audio_sample: 0,
                 fixed_audio_samples: match track.codec_id {
                     CodecId::Ac3 => 1536,
-                    CodecId::Aac | CodecId::Flac => {
+                    CodecId::Alac | CodecId::Aac | CodecId::Flac => {
                         track.params.audio().map_or(0, |a| a.frame_size)
                     }
                     _ => 0,
@@ -851,6 +854,15 @@ impl Muxer for MkvMuxer {
     }
 
     fn finalize(mut self: Box<Self>) -> Result<()> {
+        // A zero-packet track still needs a Cluster for an independent reader
+        // to finish header discovery. No media block or sample is fabricated.
+        if self.header_written {
+            self.pending_cluster.get_or_insert_with(|| PendingCluster {
+                timecode: 0,
+                body: Vec::new(),
+                cue_tracks: Vec::new(),
+            });
+        }
         self.flush_cluster()?;
 
         let mut cues_rel_offset = None;

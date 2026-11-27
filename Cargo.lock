@@ -2721,6 +2721,7 @@ dependencies = [
  "rustdct",
  "rusty_aac",
  "symphonia",
+ "tempfile",
  "wedeo-core",
  "wedeo-syntax",
 ]
