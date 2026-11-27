@@ -20,7 +20,7 @@ use wedeo::{Error, Metadata, Rational, Registry, Result, Timestamp};
 use crate::ops::{
     InspectReq, MuxReq, RunReport, TranscodeReq, format_codecs_table, format_decoders_table,
     format_encoders_table, format_formats_table, parse_pixel_layout, parse_size,
-    parse_timestamp_sec, run_cli_transcode as run_transcode, run_inspect, run_mux,
+    parse_timestamp_sec, run_cli_mux, run_cli_transcode as run_transcode, run_inspect,
 };
 
 #[derive(Debug, Clone)]
@@ -532,8 +532,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k == "smc-interval"
                     || k.split(':').next() == Some("aac_rc")
             });
-        if crate::ops::is_stdout_path(&out_path)
-            || raw_output.is_some()
+        if raw_output.is_some()
             || transform
             || layouts.specified()
             || inputs.iter().any(|i| i.layouts.specified())
@@ -653,7 +652,7 @@ pub fn execute_ffmpeg(reg: &Registry, args: &[String]) -> Result<FfmpegResult> {
         FfmpegAction::Transcode(req) => {
             Ok(FfmpegResult::Report(Box::new(run_transcode(reg, &req)?)))
         }
-        FfmpegAction::Mux(req) => Ok(FfmpegResult::Report(Box::new(run_mux(reg, &req)?))),
+        FfmpegAction::Mux(req) => Ok(FfmpegResult::Report(Box::new(run_cli_mux(reg, &req)?))),
     }
 }
 

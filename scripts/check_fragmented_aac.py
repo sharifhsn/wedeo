@@ -146,6 +146,15 @@ def main():
             assert pcm(ff, "pipe:0", data) == pcm(ff, master)
             assert len(pcm(wd, master)) == len(pcm(ff, master))
             assert pcm(wd, "pipe:0", data) == pcm(wd, master)
+        # Separate input files undergo stored-edit negotiation before writing
+        # a common faststart index to stdout.
+        second = Path(__file__).resolve().parents[1]/"tests/wedeo-oracle/data/aac_he.m4a"
+        data = run(*wd, "-i", src, "-i", second, "-map", "1:a:0", "-map", "0:a:0",
+                   "-c:a", "copy", "-movflags", "+faststart", "-f", "mp4", "-")
+        assert b"moof" not in top_level(data)
+        copy.write_bytes(data)
+        assert pcm(ff, copy, track=0) == pcm(ff, second)
+        assert pcm(ff, copy, track=1) == pcm(ff, src)
         # A partial stream copy must never inherit gapless counts from the full index.
         data = run(*wd, "-i", src, "-t", "0.25", "-c:a", "copy", "-f", "mp4", "-")
         frag.write_bytes(data)

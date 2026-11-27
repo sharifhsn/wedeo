@@ -3744,13 +3744,23 @@ fn configured_muxer(
 }
 
 pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
+    mux_output(reg, req, false)
+}
+
+pub fn run_cli_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
+    mux_output(reg, req, is_stdout_path(&req.output))
+}
+
+fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     if req.video_inputs.is_empty() && req.audio_inputs.is_empty() && req.extra_inputs.is_empty() {
         return Err(Error::invalid_argument(
             "mux",
             "at least one input (--video, --audio, or --input) is required",
         ));
     }
-    check_overwrite(&req.output, req.overwrite)?;
+    if !stdout {
+        check_overwrite(&req.output, req.overwrite)?;
+    }
 
     let policy = if req.strict {
         ErrorPolicy::Strict
@@ -3897,7 +3907,11 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         out_header.chapters = req.chapters.clone();
     }
 
-    let sink = Box::new(FileSink::create(&req.output)?);
+    let sink: Box<dyn ByteSink> = if stdout {
+        Box::new(std::io::BufWriter::new(std::io::stdout()))
+    } else {
+        Box::new(FileSink::create(&req.output)?)
+    };
     let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
