@@ -30,6 +30,18 @@ def split_links(data):
     return [data[a:b] for a, b in zip(starts, starts[1:] + [len(data)])]
 
 
+def headers_only(link):
+    pages = list(page_offsets(link))
+    # These encoder fixtures put all comments/setup on their second page.
+    prefix = link[:pages[1][2]]
+    eos = bytearray(27)
+    eos[:6] = b"OggS\x00\x04"
+    eos[14:18] = link[14:18]
+    eos[18:22] = (2).to_bytes(4, "little")
+    eos[22:26] = checksum(eos).to_bytes(4, "little")
+    return prefix + eos
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", required=True, type=Path)
@@ -96,6 +108,13 @@ def main():
                 assert peak <= 2, peak
                 print("Opus signed-16 peak differences: FFmpeg native", max(abs(x-y) for x, y in zip(a, b)),
                       "and libopus", peak)
+            empty = headers_only(links[1])
+            expected_short = decode(wd, links[0], fmt) + decode(wd, links[2], fmt)
+            for pieces in ([empty, links[0], links[2]], [links[0], empty, links[2]], [links[0], links[2], empty]):
+                wire = b"".join(pieces)
+                out.write_bytes(wire)
+                assert decode(wd, wire, fmt) == expected_short
+                assert run(*wd, "-i", out, "-f", fmt, "-") == expected_short
             payloads = [packets(link) for link in links]
             for pipe in (False, True):
                 input_args = ["-i", "pipe:0" if pipe else chain]

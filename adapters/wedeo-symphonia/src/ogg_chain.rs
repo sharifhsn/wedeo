@@ -365,6 +365,13 @@ pub(super) fn open(
             ended: false,
         })))
     };
+    // Symphonia requires an audio packet while opening an Opus link. The
+    // page reader also accepts a complete OpusHead/OpusTags stream with no
+    // coded packets. Seekable standalone Opus keeps its ordinary indexed reader.
+    let backend = match backend {
+        Backend::Symphonia => Backend::Pages,
+        other => other,
+    };
     let first = backend.open(source.section(0).unwrap(), policy, None)?;
     let mut header = first.header().clone();
     if matches!(source, Source::File { .. }) {
