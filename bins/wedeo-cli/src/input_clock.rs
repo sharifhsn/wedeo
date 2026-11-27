@@ -209,6 +209,17 @@ impl Demuxer for Shifted {
             && let Some(&(_, ticks, tb)) = self.shifts.iter().find(|(id, _, _)| *id == p.track_id)
         {
             let shift = rescale_q(ticks, tb, p.time_base);
+            for side in &mut p.side_data {
+                if let SideData::OggPage {
+                    end_granule: Some(granule),
+                } = side
+                    && let Some(a) = self.header.track(p.track_id).and_then(|t| t.params.audio())
+                {
+                    let samples =
+                        rescale_q(shift, p.time_base, Rational::new(1, a.sample_rate as i32));
+                    *granule = granule.saturating_add_signed(samples);
+                }
+            }
             for value in [&mut p.pts, &mut p.dts] {
                 if value.get().is_some() {
                     *value = value.checked_add(shift).ok_or_else(|| {

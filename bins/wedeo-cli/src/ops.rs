@@ -605,6 +605,7 @@ pub struct TrackInspectSummary {
     pub channel_layout: Option<String>,
     pub channel_layout_declared: bool,
     pub sample_format: Option<String>,
+    pub bits_per_raw_sample: Option<u32>,
     pub frame_size: Option<u32>,
     // Subtitle / Data
     pub subtitle_format: Option<String>,
@@ -667,6 +668,7 @@ impl TrackInspectSummary {
             channel_layout: None,
             channel_layout_declared: false,
             sample_format: None,
+            bits_per_raw_sample: None,
             frame_size: None,
             subtitle_format: None,
             schema_tag: None,
@@ -704,6 +706,9 @@ impl TrackInspectSummary {
                 summary.channel_layout_declared =
                     !a.channel_layout_is_guess && !a.channel_layout.channels.is_empty();
                 summary.sample_format = Some(a.format.name().to_string());
+                if t.codec_id == CodecId::Flac && a.bits_per_coded_sample > 0 {
+                    summary.bits_per_raw_sample = Some(a.bits_per_coded_sample);
+                }
                 if a.frame_size > 0 {
                     summary.frame_size = Some(a.frame_size);
                 }
@@ -1770,6 +1775,7 @@ pub struct TranscodeReq {
     pub overwrite: bool,
     pub prefer_gpu: bool,
     pub tags: Vec<(String, String)>,
+    pub(crate) stream_tags: Vec<crate::stream_map::StreamTag>,
     pub chapters: Vec<wedeo::core::Chapter>,
     pub codec_options: Vec<(String, String)>,
 }
@@ -1860,6 +1866,7 @@ impl TranscodeReq {
             overwrite: false,
             prefer_gpu: false,
             tags: Vec::new(),
+            stream_tags: Vec::new(),
             chapters: Vec::new(),
             codec_options: Vec::new(),
         }
@@ -2994,6 +3001,9 @@ fn build_transcode_graph(
         ));
     }
 
+    for tag in &req.stream_tags {
+        tag.apply(&mut out_header)?;
+    }
     let sink: Box<dyn ByteSink> = match destination {
         Destination::File => Box::new(FileSink::create(&req.output)?),
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
@@ -3533,6 +3543,7 @@ pub struct MuxReq {
     pub output: String,
     pub format: Option<String>,
     pub tags: Vec<(String, String)>,
+    pub(crate) stream_tags: Vec<crate::stream_map::StreamTag>,
     pub chapters: Vec<wedeo::core::Chapter>,
     pub preserve_all: bool,
     pub strict: bool,
@@ -3552,6 +3563,7 @@ impl MuxReq {
             output: output.into(),
             format: None,
             tags: Vec::new(),
+            stream_tags: Vec::new(),
             chapters: Vec::new(),
             preserve_all: true,
             strict: false,
@@ -3757,6 +3769,9 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
         out_header.tracks.push(out_track);
     }
 
+    for tag in &req.stream_tags {
+        tag.apply(&mut out_header)?;
+    }
     for (k, v) in &req.tags {
         out_header.metadata.set(k, v);
     }
@@ -3919,8 +3934,8 @@ pub(crate) fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract 
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "ogg" | "opus" | "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff" | "aifc"
-        | "caf" => mt == MediaType::Audio,
+        "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "flac" | "wv" | "aiff"
+        | "aifc" | "caf" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {

@@ -6,38 +6,50 @@ use ::ogg::writing::{
 use std::{collections::BTreeMap, hash::BuildHasher};
 use wedeo_core::*;
 use wedeo_syntax::vorbis::{Headers, PacketClock};
-pub(crate) struct Factory(pub bool);
+pub(crate) enum Factory {
+    Ogg,
+    Oga,
+    Opus,
+}
 impl MuxerFactory for Factory {
     fn descriptor(&self) -> &MuxerDescriptor {
-        if self.0 {
-            &MuxerDescriptor {
+        match self {
+            Self::Ogg => &MuxerDescriptor {
+                name: "ogg",
+                long_name: "Ogg audio",
+                extensions: &["ogg"],
+                mime_types: &["audio/ogg"],
+                default_audio: CodecId::Vorbis,
+                default_video: CodecId::None,
+            },
+            Self::Oga => &MuxerDescriptor {
+                name: "oga",
+                long_name: "Ogg audio",
+                extensions: &["oga"],
+                mime_types: &["audio/ogg"],
+                default_audio: CodecId::Flac,
+                default_video: CodecId::None,
+            },
+            Self::Opus => &MuxerDescriptor {
                 name: "opus",
                 long_name: "Ogg Opus",
                 extensions: &["opus"],
                 mime_types: &["audio/ogg"],
                 default_audio: CodecId::Opus,
                 default_video: CodecId::None,
-            }
-        } else {
-            &MuxerDescriptor {
-                name: "ogg",
-                long_name: "Ogg audio",
-                extensions: &["ogg", "oga"],
-                mime_types: &["audio/ogg"],
-                default_audio: CodecId::Vorbis,
-                default_video: CodecId::None,
-            }
+            },
         }
     }
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
         Ok(Box::new(Writer {
             out: PacketWriter::new(sink),
             tracks: BTreeMap::new(),
-            opus_only: self.0,
+            opus_only: matches!(self, Self::Opus),
         }))
     }
 }
 enum Clock {
+    Flac(super::ogg_flac::Stream),
     Opus(i64),
     Vorbis(PacketClock),
 }
@@ -50,6 +62,9 @@ struct Track {
     next: i64,
     first: bool,
     page_start: i64,
+    page_segments: usize,
+    page_bytes: usize,
+    shift: i64,
     pending: Option<(Vec<u8>, u64, Option<bool>)>,
 }
 struct Writer {
@@ -60,7 +75,7 @@ struct Writer {
 fn io(e: std::io::Error) -> Error {
     Error::io("ogg", &e)
 }
-fn tags(opus: bool, global: &Metadata, t: &TrackDescriptor) -> Result<Vec<u8>> {
+fn metadata(global: &Metadata, t: &TrackDescriptor) -> Metadata {
     let mut m = global.clone();
     for (k, v) in t.metadata.iter() {
         m.set(k, v);
@@ -68,21 +83,17 @@ fn tags(opus: bool, global: &Metadata, t: &TrackDescriptor) -> Result<Vec<u8>> {
     if let Some(lang) = &t.language {
         m.set("language", lang);
     }
+    m
+}
+
+fn tags(opus: bool, global: &Metadata, t: &TrackDescriptor) -> Result<Vec<u8>> {
+    let m = metadata(global, t);
     let mut out = if opus {
         b"OpusTags".to_vec()
     } else {
         b"\x03vorbis".to_vec()
     };
-    out.extend(5u32.to_le_bytes());
-    out.extend(b"Wedeo");
-    out.extend((m.iter().count() as u32).to_le_bytes());
-    for (k, v) in m.iter() {
-        let s = format!("{k}={v}");
-        let len =
-            u32::try_from(s.len()).map_err(|_| Error::invalid_data("ogg", "comment too long"))?;
-        out.extend(len.to_le_bytes());
-        out.extend(s.as_bytes());
-    }
+    out.extend(wedeo_syntax::flac::comment(m.iter())?);
     if !opus {
         out.push(1);
     }
@@ -96,6 +107,7 @@ impl Muxer for Writer {
         let base =
             std::collections::hash_map::RandomState::new().hash_one("wedeo ogg serial") as u32;
         let mut headers = Vec::new();
+        let mut art = super::ogg_flac::unassigned_art(h)?;
         for (i, t) in h.tracks.iter().enumerate() {
             let a = t
                 .params
@@ -115,6 +127,13 @@ impl Muxer for Writer {
                         vec![tags(true, &h.metadata, t)?],
                     )
                 }
+                CodecId::Flac if !self.opus_only => {
+                    let (first, rest, rate) =
+                        super::ogg_flac::headers(a, metadata(&h.metadata, t), &art)?;
+                    art.clear();
+                    let state = super::ogg_flac::Stream::new(&a.extradata, rest.len() as u16, t)?;
+                    (Clock::Flac(state), rate, first, rest)
+                }
                 CodecId::Vorbis if !self.opus_only => {
                     let v = Headers::parse(&a.extradata)?;
                     let rate = u32::from_le_bytes(v.ident[12..16].try_into().unwrap());
@@ -128,7 +147,7 @@ impl Muxer for Writer {
                 _ => {
                     return Err(Error::unsupported(
                         "ogg",
-                        "expected Opus or Vorbis with codec headers",
+                        "expected FLAC, Opus or Vorbis with codec headers",
                     ));
                 }
             };
@@ -153,6 +172,15 @@ impl Muxer for Writer {
                         next: 0,
                         first: true,
                         page_start: 0,
+                        page_segments: 0,
+                        page_bytes: 0,
+                        shift: t.single_media_edit().map_or(0, |(delay, e)| {
+                            rescale_q(
+                                delay.saturating_sub(e.media_time.raw()),
+                                t.time_base,
+                                Rational::new(1, rate as i32),
+                            )
+                        }),
                         pending: None,
                     },
                 )
@@ -160,15 +188,26 @@ impl Muxer for Writer {
             {
                 return Err(Error::invalid_argument("ogg", "duplicate track id"));
             }
-            headers.push((serial, first, rest));
+            headers.push((t.id, serial, first, rest));
         }
         // All BOS pages precede all remaining headers in a multiplexed file.
-        for (serial, first, _) in &mut headers {
+        for (id, serial, first, _) in &mut headers {
+            if let Clock::Flac(state) = &mut self.tracks.get_mut(&id.0).unwrap().clock {
+                if self.out.inner_mut().is_seekable() {
+                    state.bos = Some(
+                        self.out
+                            .inner_mut()
+                            .seek(std::io::SeekFrom::Current(0))
+                            .map_err(io)?,
+                    );
+                }
+                first[17..].copy_from_slice(&state.info.provisional());
+            }
             self.out
                 .write_packet(std::mem::take(first), *serial, EndPage, 0)
                 .map_err(io)?;
         }
-        for (serial, _, rest) in headers {
+        for (_, serial, _, rest) in headers {
             let n = rest.len();
             for (i, data) in rest.into_iter().enumerate() {
                 self.out
@@ -188,8 +227,29 @@ impl Muxer for Writer {
             .tracks
             .get_mut(&p.track_id.0)
             .ok_or_else(|| Error::invalid_argument("ogg", "unknown track"))?;
+        if let Clock::Flac(state) = &t.clock
+            && !state.present(p)?
+        {
+            return Ok(());
+        }
         if let Some((data, g, boundary)) = t.pending.take() {
-            let close = boundary.unwrap_or_else(|| g as i64 - t.page_start >= i64::from(t.tb.den));
+            let full = t.page_segments + data.len() / 255 + 1;
+            t.page_segments = full % 255;
+            t.page_bytes = if full < 255 {
+                t.page_bytes + data.len()
+            } else if t.page_segments > 0 {
+                (t.page_segments - 1) * 255 + data.len() % 255
+            } else {
+                0
+            };
+            // oggenc flushes a partially filled page before a packet that
+            // would not fit. Truly large packets still use continued pages.
+            let close = boundary.unwrap_or_else(|| {
+                g as i64 - t.page_start >= i64::from(t.tb.den)
+                    || (matches!(t.clock, Clock::Flac(_))
+                        && t.page_bytes > 0
+                        && p.len() > 65025 - t.page_bytes)
+            });
             self.out
                 .write_packet(
                     data,
@@ -198,7 +258,9 @@ impl Muxer for Writer {
                     g,
                 )
                 .map_err(io)?;
-            if close {
+            if close || t.page_segments == 0 {
+                t.page_segments = 0;
+                t.page_bytes = 0;
                 t.page_start = g as i64;
             }
         }
@@ -214,6 +276,22 @@ impl Muxer for Writer {
             .max()
             .unwrap_or(0);
         let end = match &mut t.clock {
+            Clock::Flac(state) => {
+                let samples = i64::from(state.info.observe(p)?);
+                let start = pts.map_or(t.next, |n| n.saturating_add(t.shift));
+                if t.first {
+                    t.page_start = start;
+                }
+                let span = if p.duration > 0 {
+                    rescale_q(p.duration, p.time_base, t.tb)
+                } else {
+                    samples
+                };
+                t.next = start
+                    .checked_add(span)
+                    .ok_or_else(|| Error::invalid_data("ogg/flac", "sample clock overflow"))?;
+                t.next
+            }
             Clock::Opus(pre) => {
                 let n = opus1::packet::nb_samples(data, opus1::SampleRate::Hz48000)
                     .map_err(|e| Error::invalid_data("ogg/opus", e.to_string()))?
@@ -280,6 +358,26 @@ impl Muxer for Writer {
                 crc.process_buf_bytes(&page);
                 page[22..26].copy_from_slice(&crc.crc().to_le_bytes());
                 self.out.inner_mut().write_all(&page).map_err(io)?;
+            }
+        }
+        for t in self.tracks.values() {
+            if let Clock::Flac(state) = &t.clock
+                && let Some(pos) = state.bos
+            {
+                let dst = self.out.inner_mut();
+                let end = dst.seek(std::io::SeekFrom::Current(0)).map_err(io)?;
+                dst.seek(std::io::SeekFrom::Start(pos)).map_err(io)?;
+                // A fresh logical writer rebuilds the fixed-size BOS page
+                // including its CRC, without changing any other page.
+                PacketWriter::new(&mut *dst)
+                    .write_packet(
+                        super::ogg_flac::ident(&state.info.final_info(), state.header_count),
+                        t.serial,
+                        EndPage,
+                        0,
+                    )
+                    .map_err(io)?;
+                dst.seek(std::io::SeekFrom::Start(end)).map_err(io)?;
             }
         }
         self.out.inner_mut().flush().map_err(io)

@@ -141,3 +141,44 @@ pub(crate) fn ordered<'a>(
     }
     Ok(matched.then_some(out))
 }
+
+/// Output stream metadata is evaluated after mapping, in command-line order.
+#[derive(Clone, Debug)]
+pub(crate) struct StreamTag {
+    streams: Rule,
+    key: String,
+    value: String,
+}
+impl StreamTag {
+    pub fn parse(selector: &str, assignment: &str) -> Result<Self> {
+        let (key, value) = assignment.split_once('=').ok_or_else(|| {
+            Error::invalid_argument("ffmpeg", "expected key=value for stream metadata")
+        })?;
+        let map = if selector.is_empty() {
+            "0?".to_owned()
+        } else {
+            format!("0:{selector}?")
+        };
+        Ok(Self {
+            streams: Rule::parse(&map)?,
+            key: key.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+    pub fn apply(&self, header: &mut ContainerHeader) -> Result<()> {
+        let selected =
+            resolve(std::slice::from_ref(&self.streams), [&*header])?.unwrap_or_default();
+        for (_, i) in selected {
+            let t = &mut header.tracks[i];
+            if self.key.eq_ignore_ascii_case("language") {
+                t.language = (!self.value.is_empty()).then(|| self.value.clone());
+            }
+            if self.value.is_empty() {
+                t.metadata.remove(&self.key);
+            } else {
+                t.metadata.set(&self.key, &self.value);
+            }
+        }
+        Ok(())
+    }
+}

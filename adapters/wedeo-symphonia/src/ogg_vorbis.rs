@@ -1,5 +1,4 @@
-//! Ogg Vorbis page timing. A first packet primes the decoder and the final
-//! page's granule determines discard padding (libavformat/oggparsevorbis.c).
+//! Page-backed Ogg audio packetization, stream headers, clocks and seek preroll.
 use ::ogg::reading::{BasePacketReader, PageParser};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -8,7 +7,7 @@ use std::{
 use wedeo_core::*;
 use wedeo_syntax::vorbis::{Headers, PacketClock};
 fn bad(e: impl std::fmt::Display) -> Error {
-    Error::invalid_data("ogg/vorbis", e.to_string())
+    Error::invalid_data("ogg/audio", e.to_string())
 }
 struct SeekIo<'a>(&'a mut BufByteSource);
 impl Read for SeekIo<'_> {
@@ -26,7 +25,7 @@ impl DemuxerFactory for Factory {
     fn descriptor(&self) -> &DemuxerDescriptor {
         &DemuxerDescriptor {
             name: "ogg_vorbis",
-            long_name: "Ogg Vorbis and multistream Opus",
+            long_name: "Ogg Vorbis, Opus and FLAC",
             extensions: &["ogg", "oga"],
             mime_types: &["audio/ogg"],
         }
@@ -65,7 +64,8 @@ impl DemuxerFactory for Factory {
             let body = start + laces.len();
             let len: usize = laces.iter().map(|&x| usize::from(x)).sum();
             streams += 1;
-            if b.get(body..body + 7) == Some(b"\x01vorbis")
+            if b.get(body..body + 5) == Some(super::ogg_flac::MAGIC)
+                || b.get(body..body + 7) == Some(b"\x01vorbis")
                 || (b.get(body..body + 8) == Some(b"OpusHead") && b.get(body + 18) == Some(&255))
             {
                 seen = true;
@@ -88,8 +88,15 @@ impl DemuxerFactory for Factory {
             self.probe(b, ext)
         }
     }
-    fn open(&self, src: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::new(src)?))
+    fn open_for_verify(
+        &self,
+        src: Box<dyn ByteSource>,
+        _: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Reader::new(src, ErrorPolicy::Strict)?))
+    }
+    fn open(&self, src: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Reader::new(src, policy)?))
     }
 }
 struct Track {
@@ -102,6 +109,14 @@ struct Track {
     first: bool,
     ready: bool,
     opus_remaining: i64,
+    flac_headers_left: Option<u16>,
+    eos: bool,
+    next_sequence: Option<u32>,
+}
+#[derive(Default)]
+struct PartialPacket {
+    bytes: usize,
+    start: u64,
 }
 struct Reader {
     src: BufByteSource,
@@ -111,10 +126,11 @@ struct Reader {
     health: StreamHealth,
     pending: VecDeque<Packet>,
     sealed: bool,
-    partial: BTreeMap<u32, usize>,
+    partial: BTreeMap<u32, PartialPacket>,
+    policy: ErrorPolicy,
 }
 impl Reader {
-    fn new(src: Box<dyn ByteSource>) -> Result<Self> {
+    fn new(src: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
         let mut r = Self {
             src: BufByteSource::new(src),
             split: BasePacketReader::new(),
@@ -124,6 +140,7 @@ impl Reader {
             pending: VecDeque::new(),
             sealed: false,
             partial: BTreeMap::new(),
+            policy,
         };
         r.headers()?;
         r.lengths()?;
@@ -190,27 +207,52 @@ impl Reader {
         let pos = self.src.tell();
         let mut h = [0; 27];
         if self.src.read(&mut h[..1]).map_err(bad)? == 0 {
+            if self.policy == ErrorPolicy::Strict
+                && self
+                    .tracks
+                    .iter()
+                    .any(|(_, t)| !t.eos && self.header.tracks[t.index].codec_id == CodecId::Flac)
+            {
+                return Err(bad("incomplete Ogg FLAC logical stream at EOF"));
+            }
             return Ok(false);
         }
         self.src.read_exact(&mut h[1..]).map_err(bad)?;
         let serial = u32::from_le_bytes(h[14..18].try_into().unwrap());
         let gp = i64::from_le_bytes(h[6..14].try_into().unwrap());
+        let sequence = u32::from_le_bytes(h[18..22].try_into().unwrap());
+        if self.policy == ErrorPolicy::Strict
+            && let Some(t) = self.tracks.get(&serial)
+            && self.header.tracks[t.index].codec_id == CodecId::Flac
+            && (t.eos || t.next_sequence.is_some_and(|n| n != sequence))
+        {
+            return Err(bad("Ogg FLAC page sequence discontinuity"));
+        }
         let (mut parser, n) = PageParser::new(h).map_err(bad)?;
         let mut laces = vec![0; n];
         self.src.read_exact(&mut laces).map_err(bad)?;
         let partial = self.partial.entry(serial).or_default();
         if h[5] & 1 == 0 {
-            *partial = 0;
+            partial.bytes = 0;
         }
-        for &n in &laces {
-            *partial += usize::from(n);
-            if *partial > 16 * 1024 * 1024 {
+        let mut packet_start = if partial.bytes == 0 {
+            pos
+        } else {
+            partial.start
+        };
+        for &lace in &laces {
+            if partial.bytes == 0 {
+                partial.start = pos;
+            }
+            partial.bytes += usize::from(lace);
+            if partial.bytes > 16 * 1024 * 1024 {
                 return Err(bad("Ogg packet exceeds 16 MiB"));
             }
-            if n < 255 {
-                *partial = 0;
+            if lace < 255 {
+                partial.bytes = 0;
             }
         }
+        let ends_on_boundary = partial.bytes == 0;
         let mut body = vec![0; parser.parse_segments(laces)];
         self.src.read_exact(&mut body).map_err(bad)?;
         self.split
@@ -218,6 +260,7 @@ impl Reader {
             .map_err(bad)?;
         let mut page_dur = 0i64;
         while let Some(p) = self.split.read_packet() {
+            let start_pos = std::mem::replace(&mut packet_start, pos);
             if p.first_in_stream() {
                 if self.sealed {
                     return Err(Error::unsupported(
@@ -225,24 +268,38 @@ impl Reader {
                         "chained logical stream after header negotiation",
                     ));
                 }
-                let (codec, rate, ch, skip) =
-                    if p.data.starts_with(b"OpusHead") && p.data.len() >= 19 {
-                        (
-                            CodecId::Opus,
-                            48000,
-                            usize::from(p.data[9]),
-                            i64::from(u16::from_le_bytes([p.data[10], p.data[11]])),
-                        )
-                    } else if p.data.starts_with(b"\x01vorbis") && p.data.len() == 30 {
-                        (
-                            CodecId::Vorbis,
-                            u32::from_le_bytes(p.data[12..16].try_into().unwrap()),
-                            usize::from(p.data[11]),
-                            0,
-                        )
-                    } else {
-                        return Err(bad("unknown Ogg audio identification"));
-                    };
+                let flac = if p.data.starts_with(super::ogg_flac::MAGIC) {
+                    if !p.last_in_page() || n != 1 || gp != 0 || !ends_on_boundary {
+                        return Err(bad("FLAC identification must occupy its own BOS page"));
+                    }
+                    Some(super::ogg_flac::identification(&p.data)?)
+                } else {
+                    None
+                };
+                let (codec, rate, ch, skip) = if let Some((a, _)) = &flac {
+                    (
+                        CodecId::Flac,
+                        a.sample_rate,
+                        a.channel_layout.nb_channels as usize,
+                        0,
+                    )
+                } else if p.data.starts_with(b"OpusHead") && p.data.len() >= 19 {
+                    (
+                        CodecId::Opus,
+                        48000,
+                        usize::from(p.data[9]),
+                        i64::from(u16::from_le_bytes([p.data[10], p.data[11]])),
+                    )
+                } else if p.data.starts_with(b"\x01vorbis") && p.data.len() == 30 {
+                    (
+                        CodecId::Vorbis,
+                        u32::from_le_bytes(p.data[12..16].try_into().unwrap()),
+                        usize::from(p.data[11]),
+                        0,
+                    )
+                } else {
+                    return Err(bad("unknown Ogg audio identification"));
+                };
                 if rate == 0 || rate > i32::MAX as u32 || ch == 0 {
                     return Err(bad("invalid Ogg audio geometry"));
                 }
@@ -252,7 +309,12 @@ impl Reader {
                     wedeo_syntax::vorbis::layout(ch as u32)
                 };
                 let index = self.header.tracks.len();
-                let mut a = AudioStreamParams::new(rate, SampleFormat::F32, layout);
+                let (mut a, flac_headers_left) = flac.unwrap_or_else(|| {
+                    (
+                        AudioStreamParams::new(rate, SampleFormat::F32, layout),
+                        None,
+                    )
+                });
                 if codec == CodecId::Opus {
                     a.extradata = p.data.clone();
                     a.initial_padding = skip as u32;
@@ -273,6 +335,9 @@ impl Reader {
                         next: -skip,
                         ready: false,
                         opus_remaining: skip,
+                        flac_headers_left,
+                        eos: false,
+                        next_sequence: None,
                         previous_granule: 0,
                         first: true,
                     },
@@ -284,6 +349,19 @@ impl Reader {
                 .get_mut(&serial)
                 .ok_or_else(|| bad("unknown logical stream"))?;
             let desc = &mut self.header.tracks[t.index];
+            if !t.ready && desc.codec_id == CodecId::Flac {
+                t.ready = super::ogg_flac::metadata(
+                    &p.data,
+                    desc,
+                    &mut t.flac_headers_left,
+                    &mut self.header.attachments,
+                )?;
+                if gp != 0 && gp != -1 || t.ready && (!p.last_in_page() || !ends_on_boundary) {
+                    return Err(bad("invalid Ogg FLAC header page boundary"));
+                }
+
+                continue;
+            }
             if !t.ready && desc.codec_id == CodecId::Opus {
                 let tags = p
                     .data
@@ -321,7 +399,9 @@ impl Reader {
                 }
                 continue;
             }
-            let duration = if let Some(clock) = &mut t.clock {
+            let duration = if desc.codec_id == CodecId::Flac {
+                i64::from(wedeo_syntax::flac::frame_samples(&p.data)?)
+            } else if let Some(clock) = &mut t.clock {
                 clock.duration(&p.data)?
             } else {
                 opus1::packet::nb_samples(&p.data, opus1::SampleRate::Hz48000).map_err(bad)? as i64
@@ -335,16 +415,19 @@ impl Reader {
             pkt.dts = pkt.pts;
             pkt.duration = duration;
             pkt.flags |= PacketFlags::KEY;
-            pkt.pos = Some(pos);
+            pkt.pos = Some(start_pos);
             t.next = t.next.saturating_add(duration);
             page_dur += duration;
             let mut skip_end = 0;
             if p.last_in_page() && gp >= 0 {
-                if p.last_in_stream() {
+                if p.last_in_stream() && desc.codec_id != CodecId::Flac {
                     skip_end =
                         (page_dur.saturating_sub(gp.saturating_sub(t.previous_granule))).max(0);
                 }
                 t.previous_granule = gp;
+                if desc.codec_id == CodecId::Flac {
+                    t.next = gp;
+                }
             }
             let skip_start = t.opus_remaining.min(duration);
             t.opus_remaining -= skip_start;
@@ -362,10 +445,14 @@ impl Reader {
             });
             self.pending.push_back(pkt);
         }
+        if let Some(t) = self.tracks.get_mut(&serial) {
+            t.eos = h[5] & 4 != 0;
+            t.next_sequence = Some(sequence.wrapping_add(1));
+        }
         Ok(true)
     }
 }
-fn read_comments(mut b: &[u8], meta: &mut Metadata) -> Result<()> {
+pub(super) fn read_comments(mut b: &[u8], meta: &mut Metadata) -> Result<()> {
     fn word(b: &mut &[u8]) -> Result<usize> {
         let (h, t) = b
             .split_at_checked(4)
@@ -424,6 +511,8 @@ impl Demuxer for Reader {
             .unwrap_or(0);
         let rate = i64::from(desc.time_base.den);
         let opus = desc.codec_id == CodecId::Opus;
+        let vorbis = desc.codec_id == CodecId::Vorbis;
+        let flac = desc.codec_id == CodecId::Flac;
         // Bisect by granule on long single-stream files. Discard one whole
         // anchor page to reestablish clock and previous-mode state. EOS alone
         // cannot supply the previous granule needed to determine tail trim.
@@ -440,6 +529,8 @@ impl Demuxer for Reader {
                 self.partial.clear();
                 let t = self.tracks.get_mut(&serial).unwrap();
                 t.previous_granule = 0;
+                t.next_sequence = None;
+                t.eos = false;
                 t.next = 0;
                 t.first = false;
                 t.opus_remaining = 0;
@@ -480,6 +571,11 @@ impl Demuxer for Reader {
             let start = p.pts.raw();
             if start.saturating_add(p.duration) > tick {
                 if start < tick {
+                    if flac {
+                        p.pts = Timestamp::new(tick);
+                        p.dts = p.pts;
+                        p.duration -= tick - start;
+                    }
                     p.side_data.push(SideData::SampleTrim {
                         skip_start: (tick - start) as u32,
                         skip_end: 0,
@@ -501,7 +597,7 @@ impl Demuxer for Reader {
                     });
                     warm.push_back(p);
                 }
-            } else {
+            } else if vorbis {
                 warm.clear();
                 warm.push_back(p);
             }

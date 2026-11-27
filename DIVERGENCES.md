@@ -644,6 +644,12 @@ checks. It drains through EOF. The packet listing limit affects report
 formatting. See `scripts/check_flac.py` for independent waveform, checksum,
 packet-copy, metadata, speaker-layout and stream/EOF checks.
 
+## FLAC in Ogg
+
+The native Ogg writer supports FLAC, Opus and Vorbis logical streams in the same file. The `.oga` extension selects FLAC; `.ogg` retains its Vorbis default. Ogg FLAC uses one identification page, one metadata block per header packet and one unchanged FLAC frame per audio packet. The page-backed reader retains packet start offsets across continued pages. It applies explicit FLAC speaker-mask comments; the reference FFprobe can report its count-based FLAC layout while also displaying the mask tag. [Ogg mapping in RFC 9639](https://www.rfc-editor.org/rfc/rfc9639.html#section-10.1)
+
+A seekable writer finalizes the STREAMINFO count, frame-size extrema and available PCM MD5, including the Ogg header-page CRC. On a pipe the count and MD5 are left unknown and the last granule is written at EOS. `inspect --decoded-proof` reads the actual packets and checks their FLAC footer CRCs. Comments, application metadata and pictures can survive packet copy; old positional seek tables and padding are omitted. The global comment dictionary and per-output-stream metadata follow FFmpeg's merge order. Partial in-frame FLAC edits require encoding to preserve the requested samples in Ogg. The runtime gate exercises both decoders and the actual file and pipe interfaces. [Regression commands](scripts/check_ogg_flac.py)
+
 ## Ogg, Opus and Vorbis output
 
 The CLI encodes native Opus with `opus1` and Vorbis with `vorbis-enc`.

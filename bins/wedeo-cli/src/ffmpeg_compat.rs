@@ -35,7 +35,7 @@ pub enum FfmpegAction {
     ListEncoders,
     Inspect(Vec<InspectReq>),
     Transcode(Box<TranscodeReq>),
-    Mux(MuxReq),
+    Mux(Box<MuxReq>),
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +107,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut mapped_labels = Vec::new();
     let mut maps: Vec<Rule> = Vec::new();
     let mut tags: Vec<(String, String)> = Vec::new();
+    let mut stream_tags = Vec::new();
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut codec_options: Vec<(String, String)> = Vec::new();
 
@@ -164,6 +165,12 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-i" => {
                 let raw = next_arg(args, &mut i, "-i")?;
+                if !stream_tags.is_empty() {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        "stream metadata belongs after the input",
+                    ));
+                }
                 if let Some((key, _)) = codec_options.iter().find(|(k, _)| {
                     matches!(
                         k.split(':').next(),
@@ -276,7 +283,12 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     maps.push(Rule::parse(&spec)?);
                 }
             }
-            "-metadata" => {
+            flag if flag == "-metadata:s" || flag.starts_with("-metadata:s:") => {
+                let selector = flag.strip_prefix("-metadata:s:").unwrap_or("");
+                let assignment = next_arg(args, &mut i, flag)?;
+                stream_tags.push(crate::stream_map::StreamTag::parse(selector, &assignment)?);
+            }
+            "-metadata" | "-metadata:g" => {
                 let kv = next_arg(args, &mut i, "-metadata")?;
                 if let Some((k, v)) = kv.split_once('=') {
                     tags.push((k.to_string(), v.to_string()));
@@ -538,6 +550,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         let mut mux = MuxReq::new(out_path);
         mux.format = format;
         mux.tags = tags;
+        mux.stream_tags = stream_tags;
         mux.chapters = chapters;
         mux.strict = strict;
         mux.overwrite = overwrite;
@@ -547,7 +560,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         mux.stream_maps = maps;
         mux.no_video = video_disabled;
         mux.no_audio = audio_disabled;
-        return Ok(FfmpegAction::Mux(mux));
+        return Ok(FfmpegAction::Mux(Box::new(mux)));
     }
 
     let mut inp = inputs.remove(0);
@@ -611,6 +624,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     tr.strict = strict;
     tr.overwrite = overwrite;
     tr.tags = tags;
+    tr.stream_tags = stream_tags;
     tr.chapters = chapters;
     tr.codec_options = codec_options;
 

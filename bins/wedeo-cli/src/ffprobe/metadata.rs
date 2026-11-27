@@ -56,7 +56,18 @@ pub(super) fn metadata_json(
                 obj.push(("channel_layout".into(), JsonValue::Str(display)));
             }
             if let Some(ref sf) = t.sample_format {
-                obj.push(("sample_fmt".into(), JsonValue::Str(sf.clone())));
+                let reported = if t.bits_per_raw_sample.is_some_and(|n| n <= 16) {
+                    "s16"
+                } else {
+                    sf.as_str()
+                };
+                obj.push(("sample_fmt".into(), JsonValue::Str(reported.into())));
+            }
+            if let Some(bits) = t.bits_per_raw_sample {
+                obj.push((
+                    "bits_per_raw_sample".into(),
+                    JsonValue::Str(bits.to_string()),
+                ));
             }
             if let Some(pts) = t.start_pts.or_else(|| {
                 matches!(rep.format_name.as_str(), "ogg" | "aiff" | "flac").then_some(0)

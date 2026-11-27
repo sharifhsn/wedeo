@@ -678,3 +678,45 @@ fn frame_rgb24_file_fed_textures() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
 }
+
+#[test]
+fn ogg_flac_reader_seeks_to_the_requested_stereo_sample() {
+    let wav = temp_path("seek-source.wav");
+    let oga = temp_path("seek-output.oga");
+    let rate = 16000;
+    let frames = rate as usize * 12 + 37;
+    create_synthetic_wav(&wav, rate, frames);
+    let encode = Command::new(wedeo_bin())
+        .args(["ffmpeg", "-i"])
+        .arg(&wav)
+        .arg(&oga)
+        .output()
+        .unwrap();
+    assert!(
+        encode.status.success(),
+        "{}",
+        String::from_utf8_lossy(&encode.stderr)
+    );
+    let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &oga).unwrap();
+    for pos in [0, rate as i64 * 8 + 31, 1025, frames as i64 - 1] {
+        reader
+            .seek(wedeo::SeekTarget {
+                track: Some(TrackId(0)),
+                timestamp: Timestamp::new(pos),
+                time_base: Rational::new(1, rate as i32),
+                backward: true,
+            })
+            .unwrap();
+        let block = reader.next_block().unwrap().unwrap();
+        assert_eq!(block.pts, Timestamp::new(pos));
+        assert_eq!(block.format, SampleFormat::S32);
+        let value = ((pos * 257) % 10000) as i32 * 65536;
+        let pcm = block.planes[0].data();
+        assert_eq!(i32::from_ne_bytes(pcm[..4].try_into().unwrap()), value);
+        assert_eq!(i32::from_ne_bytes(pcm[4..8].try_into().unwrap()), -value);
+    }
+    assert!(reader.next_block().unwrap().is_none());
+    drop(reader);
+    std::fs::remove_file(oga).unwrap();
+    std::fs::remove_file(wav).unwrap();
+}

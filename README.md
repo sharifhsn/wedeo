@@ -55,6 +55,18 @@ After `-i`, the same option selects the output layout. For example,
 `-ch_layout stereo -c:a pcm_s16le` downmixes to stereo.
 `wedeo ffmpeg -layouts` lists the names and interleaved order.
 
+### Write a lossless Ogg soundtrack
+
+The source-built CLI uses FLAC by default for `.oga`. You can also select the codec and container explicitly:
+
+```sh
+wedeo ffmpeg -i input.wav -c:a flac -f ogg recording.oga
+wedeo ffmpeg -i recording.oga -c:a copy archive.flac
+wedeo inspect --decoded-proof --json recording.oga
+```
+
+For a full-width signed 32-bit master, include `-sample_fmt s32 -strict experimental -bits_per_raw_sample 32` when encoding through the FFmpeg interface. Use `-metadata:s:a:0 language=eng` to label the first output soundtrack.
+
 ### Inspect audio packets
 
 The source-built CLI can report each encoded packet from one soundtrack. This prints the first five timestamps, durations, byte sizes and SHA-256 payload hashes as JSON.
