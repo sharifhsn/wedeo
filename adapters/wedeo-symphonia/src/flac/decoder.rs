@@ -107,7 +107,11 @@ impl Decoder for FullWidth {
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         if let Some(p) = self.packet.take() {
             match self.decode(&p) {
-                Ok(a) if a.nb_samples > 0 => return Ok(RecvStatus::Ready(MediaUnit::Audio(a))),
+                Ok(a)
+                    if a.nb_samples > 0 && !p.flags.contains(wedeo_core::PacketFlags::DISCARD) =>
+                {
+                    return Ok(RecvStatus::Ready(MediaUnit::Audio(a)));
+                }
                 Ok(_) => {}
                 Err(e) => {
                     self.health.record(HealthEvent {

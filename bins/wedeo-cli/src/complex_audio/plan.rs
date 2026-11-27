@@ -159,10 +159,10 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn bind_inputs(&mut self, opened: &[OpenInput]) -> Result<()> {
+    pub fn bind_inputs(&mut self, headers: &[ContainerHeader]) -> Result<()> {
         let mut unused = BTreeSet::new();
-        for (i, input) in opened.iter().enumerate() {
-            for (p, track) in input.header.tracks.iter().enumerate() {
+        for (i, header) in headers.iter().enumerate() {
+            for (p, track) in header.tracks.iter().enumerate() {
                 if track.params.audio().is_some() {
                     unused.insert((i, p));
                 }
@@ -174,7 +174,7 @@ impl Plan {
                     *input = if let Some(&pad) = self.labels.get(name) {
                         Input::Pad(pad)
                     } else {
-                        let (i, p) = port(name, opened)?;
+                        let (i, p) = port(name, headers)?;
                         unused.remove(&(i, p));
                         Input::Track(i, p)
                     };

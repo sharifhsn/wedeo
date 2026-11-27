@@ -307,6 +307,7 @@ fn encode_samples_into(codec_id: CodecId, src: &[u8], dst: &mut [u8]) {
 
 /// Native FFmpeg `n9.1` PCM decoder.
 pub struct PcmDecoder {
+    presentation_start: wedeo_core::Timestamp,
     media_edit: Option<(i64, wedeo_core::EditSegment)>,
     codec_id: CodecId,
     sample_format: SampleFormat,
@@ -367,6 +368,7 @@ impl PcmDecoder {
         };
 
         Ok(Self {
+            presentation_start: track.start_time,
             media_edit: track.single_media_edit(),
             codec_id: expected_codec,
             sample_format,
@@ -442,6 +444,32 @@ impl PcmDecoder {
                 return Ok(None);
             }
             pts = presented;
+        }
+        if pkt.flags.contains(PacketFlags::DISCARD) {
+            return Ok(None);
+        }
+        // A resolved edit can put the first packet before the stream start.
+        // Consume its signalled partial-frame skip while preserving side data
+        // on ordinary timestamped PCM packets.
+        if self.media_edit.is_none()
+            && let (Some(ts), Some(origin)) = (pts.get(), self.presentation_start.get())
+            && ts < rescale_q(origin, self.time_base, time_base)
+            && let Some(skip) = pkt.side_data.iter().find_map(|s| match s {
+                wedeo_core::SideData::SampleTrim { skip_start, .. } => Some(*skip_start),
+                _ => None,
+            })
+        {
+            start = (skip as usize).min(buf_size / block_bytes) * block_bytes;
+            if start == buf_size {
+                return Ok(None);
+            }
+            pts = pts
+                .checked_add(rescale_q(
+                    i64::from(skip),
+                    Rational::new(1, self.sample_rate as i32),
+                    time_base,
+                ))
+                .unwrap_or(wedeo_core::Timestamp::NONE);
         }
         let total_samples = (buf_size - start) / self.coded_bps;
         let nb_samples = (total_samples / channels) as u32;

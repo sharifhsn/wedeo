@@ -15,6 +15,7 @@ pub struct TrackProof {
     kind: MediaType,
     codec: CodecId,
     pub status: &'static str,
+    pub units: u64,
     pictures: u64,
     frames: u64,
     audio: Option<(SampleFormat, u32, u32)>,
@@ -28,6 +29,7 @@ impl TrackProof {
             kind: track.params.media_type(),
             codec: track.codec_id,
             status: "no_decoder",
+            units: 0,
             pictures: 0,
             frames: 0,
             audio: None,
@@ -37,6 +39,7 @@ impl TrackProof {
     }
 
     pub fn observe(&mut self, unit: &MediaUnit) -> Result<()> {
+        self.units += 1;
         match (self.kind, unit) {
             (MediaType::Video, MediaUnit::Video(_)) => {
                 self.pictures += 1;

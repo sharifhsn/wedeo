@@ -8,6 +8,7 @@ mod chnl;
 pub mod demuxer;
 mod ec3;
 pub mod muxer;
+mod replay_source;
 
 use std::sync::Arc;
 

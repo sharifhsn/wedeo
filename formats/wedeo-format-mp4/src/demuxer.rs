@@ -15,6 +15,10 @@ use wedeo_core::{
     TrackDescriptor, TrackDisposition, TrackId, VideoStreamParams, reduce, rescale_q,
 };
 
+#[path = "audio_sequence.rs"]
+mod audio_sequence;
+use audio_sequence::AudioSequence;
+
 use crate::boxes::{self, ElstEntry, StsdEntry, Trex};
 
 // ---------------------------------------------------------------------------
@@ -297,7 +301,10 @@ impl TrackParseState {
 // Demuxer state
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Mp4TrackState {
+    sequence: Option<std::sync::Arc<AudioSequence>>,
+    present_sequence: bool,
     probe_audio: bool,
     audio_edit_end: Option<i64>,
     verify_edit_end: Option<usize>,
@@ -307,7 +314,7 @@ struct Mp4TrackState {
     track_id: TrackId,
     mp4_track_id: u32,
     is_video: bool,
-    samples: Vec<SampleEntry>,
+    samples: std::sync::Arc<Vec<SampleEntry>>,
     current_sample: usize,
     timescale: u32,
     display_matrix: Option<[i32; 9]>,
@@ -318,8 +325,17 @@ struct Mp4TrackState {
 }
 
 impl Mp4TrackState {
+    fn entry_at(&self, i: usize) -> Option<SampleEntry> {
+        if self.present_sequence
+            && let Some(sequence) = &self.sequence
+        {
+            sequence.entry(&self.samples, i)
+        } else {
+            self.samples.get(i).copied()
+        }
+    }
     fn next_entry(&self) -> Option<SampleEntry> {
-        let mut entry = *self.samples.get(self.current_sample)?;
+        let mut entry = self.entry_at(self.current_sample)?;
         if let Some(width) = self.linear_pcm_width {
             let bytes = self.seek_skip * width;
             entry.offset += u64::from(bytes);
@@ -334,13 +350,13 @@ impl Mp4TrackState {
         self.current_sample = index;
         self.last_dts = None;
         self.seek_skip = self
-            .samples
-            .get(index)
-            .filter(|_| self.linear_pcm_width.is_some())
-            .map_or(0, |s| {
+            .entry_at(index)
+            .zip(self.linear_pcm_width)
+            .map_or(0, |(s, width)| {
+                let frames = s.duration.min(s.size / width);
                 timestamp
                     .saturating_sub(s.dts)
-                    .clamp(0, i64::from(s.duration.saturating_sub(1))) as u32
+                    .clamp(0, i64::from(frames.saturating_sub(1))) as u32
             });
     }
 }
@@ -415,6 +431,9 @@ impl Mp4Demuxer {
                 break;
             }
 
+            if &hdr.box_type == b"mdat" && !io.is_seekable() && box_end != u64::MAX {
+                io = crate::replay_source::enable(io)?;
+            }
             if box_end == u64::MAX {
                 break;
             }
@@ -652,16 +671,23 @@ impl Mp4Demuxer {
                 .map(|e| e.to_edit_segment(timescale, movie_timescale, tps.duration))
                 .collect();
 
-            let verify_edit_end = if !is_fragmented && tps.is_audio() && tps.ctts.is_empty() {
-                apply_audio_edit(
-                    &mut samples,
-                    &desc,
-                    purpose,
-                    linear_pcm_width.is_some() || pcm_indexed,
-                )
+            let sequence = if tps.is_audio() && !is_fragmented && tps.ctts.is_empty() {
+                AudioSequence::compile(&desc, &samples, pcm_indexed || linear_pcm_width.is_some())?
             } else {
                 None
             };
+            let present_sequence = sequence.is_some() && purpose != DemuxPurpose::Verify;
+            let verify_edit_end =
+                if sequence.is_none() && !is_fragmented && tps.is_audio() && tps.ctts.is_empty() {
+                    apply_audio_edit(
+                        &mut samples,
+                        &desc,
+                        purpose,
+                        linear_pcm_width.is_some() || pcm_indexed,
+                    )
+                } else {
+                    None
+                };
             let probe_audio = matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
                 || desc.codec_id == CodecId::Aac
                     && desc
@@ -686,8 +712,13 @@ impl Mp4Demuxer {
                         .map(|s| s.dts.saturating_add(i64::from(s.cts_offset))),
                 )
             };
+            if present_sequence && let Some(s) = &sequence {
+                s.describe(&mut desc);
+            }
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
+                sequence: sequence.map(std::sync::Arc::new),
+                present_sequence,
                 probe_audio,
                 audio_edit_end,
                 verify_edit_end,
@@ -697,7 +728,7 @@ impl Mp4Demuxer {
                 track_id,
                 mp4_track_id,
                 is_video: tps.is_video(),
-                samples,
+                samples: std::sync::Arc::new(samples),
                 current_sample: 0,
                 timescale,
                 display_matrix: tps.display_matrix,
@@ -746,6 +777,9 @@ impl Mp4Demuxer {
             header.chapters = parsed_chapters;
         }
 
+        if !io.is_seekable() && tracks.iter().any(|t| t.sequence.is_some()) {
+            io = crate::replay_source::enable(io)?;
+        }
         let mut demuxer = Self {
             probe_order,
             replay: VecDeque::new(),
@@ -997,7 +1031,7 @@ impl Mp4Demuxer {
                 let is_non_sync = (flags & 0x0001_0000) != 0;
                 let is_keyframe = !is_non_sync || !track.is_video;
 
-                track.samples.push(SampleEntry {
+                std::sync::Arc::make_mut(&mut track.samples).push(SampleEntry {
                     offset,
                     size,
                     dts,
@@ -1081,6 +1115,7 @@ impl Mp4Demuxer {
             let edit_end = self.tracks[track_idx].audio_edit_end;
             if let Some(prev) = last_dts
                 && sample.dts < prev
+                && !self.tracks[track_idx].present_sequence
             {
                 self.record_or_fail(
                     track_id,
@@ -1253,6 +1288,18 @@ impl Mp4Demuxer {
                     );
                 }
             }
+            if track.present_sequence
+                && let Some(seq) = &track.sequence
+            {
+                seq.project(
+                    &track.samples,
+                    track.current_sample - 1,
+                    &self.header.tracks[track_idx],
+                    &mut pkt,
+                    self.probe_order,
+                    track.linear_pcm_width.is_some() || track.pcm_indexed,
+                );
+            }
             if sample.is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
@@ -1283,6 +1330,68 @@ impl Demuxer for Mp4Demuxer {
         &self.header
     }
 
+    fn preserve_track_edits(&mut self, id: TrackId) -> Result<()> {
+        let Some(t) = self.tracks.iter_mut().find(|t| t.track_id == id) else {
+            return Err(Error::invalid_argument("mp4/remux", "unknown track"));
+        };
+        if t.present_sequence
+            && let Some(s) = &t.sequence
+        {
+            let desc = &mut self.header.tracks[id.0 as usize];
+            desc.edit_list.clone_from(&s.original_edits);
+            desc.duration = s.original_duration;
+            t.present_sequence = false;
+            // Header probing may have read ahead on a fragmented or ambiguous
+            // stream. Edit sequences only apply to nonfragmented indexed input.
+            t.set_position(0, i64::MIN);
+        }
+        Ok(())
+    }
+
+    fn add_stored_edit_track(&mut self, id: TrackId) -> Result<Option<usize>> {
+        let src = self
+            .tracks
+            .get(id.0 as usize)
+            .ok_or_else(|| Error::invalid_argument("mp4/remux", "unknown track"))?;
+        if !src.present_sequence {
+            return Ok(None);
+        }
+        let mut track = src.clone();
+        let index = self.tracks.len();
+        track.track_id = TrackId(
+            u32::try_from(index)
+                .map_err(|_| Error::invalid_data("mp4/remux", "too many tracks"))?,
+        );
+        let mut desc = self.header.tracks[id.0 as usize].clone();
+        desc.id = track.track_id;
+        self.header.tracks.push(desc);
+        self.tracks.push(track);
+        self.preserve_track_edits(TrackId(index as u32))?;
+        Ok(Some(index))
+    }
+    fn replay_edited_tracks(&mut self) -> Result<Vec<TrackId>> {
+        let mut ids = Vec::new();
+        for (track, desc) in self.tracks.iter_mut().zip(&mut self.header.tracks) {
+            if !track.present_sequence
+                && let Some(seq) = &track.sequence
+            {
+                seq.describe(desc);
+                track.present_sequence = true;
+                track.set_position(0, i64::MIN);
+                track.sent_display_matrix = false;
+                track.sent_extra_side_data = false;
+                ids.push(track.track_id);
+            } else {
+                track.current_sample = track.samples.len();
+            }
+        }
+        if !ids.is_empty() {
+            self.replay.clear();
+            self.ec3_units.clear();
+            self.eof = false;
+        }
+        Ok(ids)
+    }
     fn health(&self) -> &StreamHealth {
         &self.health
     }
@@ -1308,8 +1417,22 @@ impl Demuxer for Mp4Demuxer {
             return Ok(RecvStatus::Ready(p));
         }
         let track = &self.tracks[p.track_id.0 as usize];
-        let final_sample = !self.is_fragmented && track.current_sample == track.samples.len();
-        self.ec3_units = crate::ec3::split(desc, p, final_sample)?;
+        if track.present_sequence
+            && let Some(seq) = &track.sequence
+        {
+            self.ec3_units = crate::ec3::split(desc, p.clone(), false)?;
+            seq.project_ec3(
+                &track.samples,
+                track.current_sample - 1,
+                desc,
+                &p,
+                &mut self.ec3_units,
+                self.probe_order,
+            );
+        } else {
+            let final_sample = !self.is_fragmented && track.current_sample == track.samples.len();
+            self.ec3_units = crate::ec3::split(desc, p, final_sample)?;
+        }
         Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }
 
@@ -1339,7 +1462,11 @@ impl Demuxer for Mp4Demuxer {
             target_ts
         };
 
-        let keyframe_idx = if track.samples.is_empty() {
+        let keyframe_idx = if track.present_sequence
+            && let Some(seq) = &track.sequence
+        {
+            seq.seek_index(&track.samples, ts_in_track)
+        } else if track.samples.is_empty() {
             0
         } else {
             let pos = match track.samples.binary_search_by_key(&ts_in_track, |s| s.dts) {
@@ -1381,9 +1508,15 @@ impl Demuxer for Mp4Demuxer {
             }
             let other_tb = Rational::new(1, other.timescale.max(1) as i32);
             let other_dts = rescale_q(anchor_dts, track_tb, other_tb);
-            let idx = match other.samples.binary_search_by_key(&other_dts, |s| s.dts) {
-                Ok(k) => k,
-                Err(k) => k.saturating_sub(1),
+            let idx = if other.present_sequence
+                && let Some(seq) = &other.sequence
+            {
+                seq.seek_index(&other.samples, other_dts)
+            } else {
+                match other.samples.binary_search_by_key(&other_dts, |s| s.dts) {
+                    Ok(k) => k,
+                    Err(k) => k.saturating_sub(1),
+                }
             };
             other.set_position(idx, other_dts);
         }

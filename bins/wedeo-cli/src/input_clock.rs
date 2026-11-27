@@ -74,26 +74,7 @@ pub(crate) fn open_input(
 }
 
 impl InputClock {
-    pub fn open(
-        &self,
-        reg: &Registry,
-        path: &str,
-        policy: ErrorPolicy,
-    ) -> Result<Box<dyn Demuxer>> {
-        self.open_source(reg, path, stdin_source(path), policy)
-    }
-
-    pub fn open_source(
-        &self,
-        reg: &Registry,
-        path: &str,
-        source: Option<Box<dyn ByteSource>>,
-        policy: ErrorPolicy,
-    ) -> Result<Box<dyn Demuxer>> {
-        self.apply(open_input(self.raw.as_ref(), reg, path, source, policy)?)
-    }
-
-    fn apply(&self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
+    pub(crate) fn apply(&self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
         let source = demux.header();
         let origin = source
             .start_time
@@ -140,10 +121,49 @@ impl InputClock {
                     shift = 0;
                 }
             } else if !track.edit_list.is_empty() && shift != 0 {
-                return Err(Error::unsupported(
-                    "input clock",
-                    "cannot shift a multi-segment presentation edit",
-                ));
+                if track.params.audio().is_none()
+                    || track
+                        .edit_list
+                        .iter()
+                        .any(|e| e.rate != Rational::new(1, 1))
+                {
+                    return Err(Error::unsupported(
+                        "input clock",
+                        "cannot shift this multi-segment presentation edit",
+                    ));
+                }
+                let first = track
+                    .edit_list
+                    .iter()
+                    .position(|e| e.media_time.is_known())
+                    .unwrap_or(track.edit_list.len());
+                let delay = track.edit_list[..first]
+                    .iter()
+                    .try_fold(shift, |sum, e| {
+                        sum.checked_add(rescale_q(e.duration, e.time_base, track.time_base))
+                    })
+                    .ok_or_else(|| {
+                        Error::invalid_argument("input clock", "edit duration overflow")
+                    })?;
+                if delay < 0 {
+                    return Err(Error::unsupported(
+                        "input clock",
+                        "offset crosses the first presentation edit",
+                    ));
+                }
+                track.edit_list.drain(..first);
+                if delay > 0 {
+                    track.edit_list.insert(
+                        0,
+                        EditSegment {
+                            media_time: Timestamp::NONE,
+                            duration: delay,
+                            time_base: track.time_base,
+                            rate: Rational::new(1, 1),
+                        },
+                    );
+                }
+                shift = 0;
             }
             track.start_time = track
                 .start_time

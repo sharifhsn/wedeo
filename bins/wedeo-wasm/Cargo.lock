@@ -873,6 +873,7 @@ dependencies = [
 name = "wedeo-format-mp4"
 version = "0.3.1"
 dependencies = [
+ "tempfile",
  "wedeo-core",
  "wedeo-syntax",
 ]

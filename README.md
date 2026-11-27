@@ -66,6 +66,16 @@ wedeo ffprobe -select_streams a:0 -read_intervals '%+#5' \
 
 Use `-count_packets -show_entries stream=index,time_base,nb_read_packets` for a per-stream count. Packet hashes cover compressed or PCM payloads in the input container.
 
+### Copy a soundtrack with MOV edits
+
+A soundtrack can play several regions of the same stored audio, including the same region twice. The source-built CLI keeps those edits when copying a soundtrack to another MP4:
+
+```sh
+wedeo ffmpeg -i edited.mov -map 0:a:0 -c:a copy soundtrack.mp4
+```
+
+To export the samples in playback order instead, use `-c:a pcm_s16le soundtrack.wav`.
+
 ### Select AAC quality
 
 The source-built CLI varies the AAC bitrate with the audio. A higher

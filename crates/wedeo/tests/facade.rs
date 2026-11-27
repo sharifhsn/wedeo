@@ -306,3 +306,85 @@ fn video_reader_decodes_bundled_vp9_ivf() {
     assert!(frame_count >= 1, "expected at least one decoded VP9 frame");
     assert_eq!(reader.health().corrupt_packets, 0);
 }
+
+#[cfg(all(feature = "mp4", feature = "pcm"))]
+#[test]
+fn pcm_audio_reader_seeks_in_edited_presentation_order() {
+    use wedeo::core::*;
+    let path =
+        std::env::temp_dir().join(format!("wedeo-mov-edited-seek-{}.mp4", std::process::id()));
+    let registry = native_registry();
+    let mut mux = registry
+        .find_muxer_by_name("mov")
+        .unwrap()
+        .create(Box::new(FileSink::create(&path).unwrap()))
+        .unwrap();
+    let tb = Rational::new(1, 48000);
+    let mut t = TrackDescriptor::new(
+        TrackId(0),
+        CodecId::PcmS16le,
+        tb,
+        StreamParams::Audio(AudioStreamParams::new(
+            48000,
+            SampleFormat::S16,
+            ChannelLayout::mono(),
+        )),
+    );
+    for start in [8192, 2048] {
+        t.edit_list.push(EditSegment {
+            media_time: Timestamp::new(start),
+            duration: 1024,
+            time_base: tb,
+            rate: Rational::new(1, 1),
+        });
+    }
+    let mut header = ContainerHeader::new("mov");
+    header.tracks.push(t);
+    mux.write_header(&header).unwrap();
+    for start in (0..12288).step_by(1024) {
+        let data: Vec<_> = (start..start + 1024)
+            .flat_map(|s| (s as i16).to_le_bytes())
+            .collect();
+        let mut pkt = Packet::new(Buffer::from_slice(&data), TrackId(0), tb);
+        pkt.pts = Timestamp::new(start);
+        pkt.dts = pkt.pts;
+        pkt.duration = 1024;
+        pkt.flags = PacketFlags::KEY;
+        mux.write_packet(&pkt).unwrap();
+    }
+    mux.finalize().unwrap();
+    let mut reader = wedeo::audio::AudioReader::open(&registry, &path).unwrap();
+    for (ts, source) in [
+        (0, 8192),
+        (1023, 9215),
+        (1024, 2048),
+        (1623, 2647),
+        (1, 8193),
+    ] {
+        reader
+            .seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(ts),
+                time_base: tb,
+                backward: true,
+            })
+            .unwrap();
+        let block = reader.next_block().unwrap().unwrap();
+        assert_eq!(block.pts, Timestamp::new(ts));
+        assert_eq!(
+            i16::from_ne_bytes(block.planes[0].data()[..2].try_into().unwrap()),
+            source
+        );
+    }
+    reader
+        .seek(SeekTarget {
+            track: None,
+            timestamp: Timestamp::new(2048),
+            time_base: tb,
+            backward: true,
+        })
+        .unwrap();
+    assert!(reader.next_block().unwrap().is_none());
+    drop(reader);
+    std::fs::remove_file(path).unwrap();
+}

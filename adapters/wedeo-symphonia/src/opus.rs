@@ -290,6 +290,9 @@ impl Decoder for OpusDecoderWrapper {
                     original_duration.saturating_sub(advance).max(0)
                 };
             }
+            if pkt.flags.contains(wedeo_core::PacketFlags::DISCARD) {
+                continue;
+            }
             propagate_non_trim_side_data(&pkt, &mut block);
 
             return Ok(RecvStatus::Ready(MediaUnit::Audio(block)));

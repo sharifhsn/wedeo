@@ -216,7 +216,11 @@ impl Decoder for Ac3Decoder {
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         if let Some(p) = self.pending.take() {
             match self.decode(&p) {
-                Ok(b) if b.nb_samples > 0 => return Ok(RecvStatus::Ready(MediaUnit::Audio(b))),
+                Ok(b)
+                    if b.nb_samples > 0 && !p.flags.contains(wedeo_core::PacketFlags::DISCARD) =>
+                {
+                    return Ok(RecvStatus::Ready(MediaUnit::Audio(b)));
+                }
                 Ok(_) => {}
                 Err(e) => {
                     *self.state = Default::default();

@@ -1186,7 +1186,40 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
     } else {
         open_demuxer_path(reg, &req.input, policy)?
     };
-    inspect_open(reg, req, &mut *demuxer, true)
+    let mut report = inspect_open(reg, req, &mut *demuxer, true)?;
+    if req.decoded_proof {
+        let tracks = demuxer.replay_edited_tracks()?;
+        if !tracks.is_empty() {
+            // Keep physical CRC coverage and replace only the decoded output
+            // receipts that require a repeated, reordered or disjoint timeline.
+            let mut replay = InspectReq::new(&req.input);
+            replay.decoded_proof = true;
+            let presented = inspect_open(reg, &replay, &mut *demuxer, false)?;
+            if !presented.health.is_clean {
+                return Err(Error::invalid_data(
+                    "decoded proof",
+                    "unclean edited presentation",
+                ));
+            }
+            let physical = report
+                .decoded_tracks
+                .as_mut()
+                .expect("decoded proofs enabled");
+            let mut edited = presented.decoded_tracks.expect("decoded proofs enabled");
+            for id in tracks {
+                let old = physical
+                    .get_mut(&id.0)
+                    .ok_or_else(|| Error::internal("decoded proof", "missing physical track"))?;
+                let mut new = edited.remove(&id.0).ok_or_else(|| {
+                    Error::internal("decoded proof", "missing presentation track")
+                })?;
+                report.decoded_units = report.decoded_units - old.units + new.units;
+                new.flac_crcs = old.flac_crcs;
+                *old = new;
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Inspect a demuxer already opened by the caller. Packet reporters can use the
@@ -2123,19 +2156,65 @@ fn build_transcode_graph(
                 Some("using CPU; build with --features gpu-wgpu for GPU video conversion".into());
         }
     }
+    let mut stored_ports = BTreeMap::new();
     let (in_hdr, sources) = if let Some(spec) = &req.input_graph {
-        crate::complex_audio::build(req, spec, reg, policy, &mut builder)?
+        crate::complex_audio::build(req, spec, reg, policy, &mut builder, &out_fmt)?
     } else {
-        let demuxer = match (&req.ffmpeg_input_clock, source) {
-            (Some(clock), input) => clock.open_source(reg, &req.input, input, policy)?,
-            (None, Some(input)) => wedeo::open_demuxer(reg, input, None, policy)?,
-            (None, None) => open_demuxer_path(reg, &req.input, policy)?,
+        let clock = req.ffmpeg_input_clock.as_ref();
+        let mut demuxer = crate::input_clock::open_input(
+            clock.and_then(|c| c.raw.as_ref()),
+            reg,
+            &req.input,
+            source,
+            policy,
+        )?;
+        let visible = demuxer.header().tracks.len();
+        let mut aliases = Vec::new();
+        if matches!(out_fmt.as_str(), "mp4" | "mov")
+            && req.start_sec.is_none()
+            && req.duration_sec.is_none()
+            && !req.no_audio
+        {
+            let h = demuxer.header();
+            let selected = crate::stream_map::resolve(&req.stream_maps, [h])?
+                .unwrap_or_else(|| (0..h.tracks.len()).map(|i| (0, i)).collect());
+            let mut copy = std::collections::BTreeSet::new();
+            let mut decode = std::collections::BTreeSet::new();
+            for (ordinal, track) in selected
+                .iter()
+                .map(|&(_, i)| &h.tracks[i])
+                .filter(|t| t.params.audio().is_some())
+                .enumerate()
+            {
+                if req.audio_encoder(ordinal) == Some("copy") {
+                    copy.insert(track.id.0);
+                } else {
+                    decode.insert(track.id.0);
+                }
+            }
+            for &id in copy.intersection(&decode) {
+                if let Some(port) = demuxer.add_stored_edit_track(TrackId(id))? {
+                    aliases.push((id, port));
+                }
+            }
+            for &id in copy.difference(&decode) {
+                demuxer.preserve_track_edits(TrackId(id))?;
+            }
+        }
+        let demuxer = if let Some(c) = clock {
+            c.apply(demuxer)?
+        } else {
+            demuxer
         };
         let mut hdr = demuxer.header().clone();
         if let Some(layouts) = &req.ffmpeg_input_layouts {
             layouts.apply_input(&mut hdr)?;
         }
         let node = builder.add_demuxer(demuxer);
+        for (id, port) in aliases {
+            stored_ports.insert(id, (hdr.tracks[port].clone(), node, port));
+        }
+        hdr.tracks.truncate(visible);
         let ports = (0..hdr.tracks.len())
             .map(|port| crate::complex_audio::Port {
                 node,
@@ -2421,6 +2500,10 @@ fn build_transcode_graph(
                     ));
                 }
                 if copy_audio {
+                    let (in_track, n_demux, in_port) = stored_ports
+                        .get(&in_track.id.0)
+                        .map_or((in_track, n_demux, in_port), |(t, n, p)| (t, *n, *p));
+                    let in_pkt_contract = packet_contract_from_track(in_track);
                     let out_track = copied_track(in_track, out_id, src.format, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
@@ -3582,10 +3665,25 @@ pub fn run_mux(reg: &Registry, req: &MuxReq) -> Result<RunReport> {
     let mut opened = Vec::new();
     for (i, (path, filter)) in sources.into_iter().enumerate() {
         all_inputs.push(path.to_string());
-        let demuxer = if let Some(clock) = req.input_clocks.get(i) {
-            clock.open(reg, path, policy)?
+        let clock = req.input_clocks.get(i);
+        let source = clock.and_then(|_| crate::input_clock::stdin_source(path));
+        let mut demuxer = crate::input_clock::open_input(
+            clock.and_then(|c| c.raw.as_ref()),
+            reg,
+            path,
+            source,
+            policy,
+        )?;
+        if matches!(out_fmt.as_str(), "mp4" | "mov") {
+            let ids: Vec<_> = demuxer.header().tracks.iter().map(|t| t.id).collect();
+            for id in ids {
+                demuxer.preserve_track_edits(id)?;
+            }
+        }
+        let demuxer = if let Some(c) = clock {
+            c.apply(demuxer)?
         } else {
-            open_demuxer_path(reg, path, policy)?
+            demuxer
         };
         let in_hdr = demuxer.header().clone();
         if req.preserve_all {

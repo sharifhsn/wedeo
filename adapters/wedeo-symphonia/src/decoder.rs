@@ -519,6 +519,9 @@ impl Decoder for SymphoniaDecoderWrapper {
                     f[16..].rotate_left(4 * (channels - 6));
                 }
             }
+            if pkt.flags.contains(wedeo_core::PacketFlags::DISCARD) {
+                continue;
+            }
             let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
             trim_start = trim_start.saturating_add(self.pending_skip);
             self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);

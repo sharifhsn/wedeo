@@ -119,7 +119,7 @@ impl OpenInput {
         self.packets.connect(builder, ids, contracts)
     }
 }
-fn port(label: &str, opened: &[OpenInput]) -> Result<(usize, usize)> {
+fn port(label: &str, headers: &[ContainerHeader]) -> Result<(usize, usize)> {
     let mut parts = label.split(':');
     let index = parts
         .next()
@@ -129,10 +129,9 @@ fn port(label: &str, opened: &[OpenInput]) -> Result<(usize, usize)> {
                 "unknown, cyclic or already consumed label [{label}]"
             ))
         })?;
-    let tracks = &opened
+    let tracks = &headers
         .get(index)
         .ok_or_else(|| bad(format!("no input {index}")))?
-        .header
         .tracks;
     let selector = parts.next();
     let port = if selector.is_none() || selector == Some("a") {
@@ -374,9 +373,11 @@ pub fn build(
     reg: &Registry,
     policy: ErrorPolicy,
     builder: &mut GraphBuilder,
+    out_fmt: &str,
 ) -> Result<(ContainerHeader, Vec<Port>)> {
     let mut plan = Plan::parse(spec.graph.as_deref())?;
-    let mut opened = Vec::new();
+    let mut demuxers = Vec::new();
+    let mut headers = Vec::new();
     let mut stdin = false;
     for spec in &spec.inputs {
         if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:")
@@ -384,15 +385,17 @@ pub fn build(
         {
             return Err(bad("multiple stdin inputs"));
         }
-        let demux = spec.clock.open(reg, &spec.path, policy)?;
-        let mut header = demux.header().clone();
-        spec.layouts.apply_input(&mut header)?;
-        opened.push(OpenInput {
-            header,
-            packets: split::Source::packets(demux),
-        });
+        let demux = crate::input_clock::open_input(
+            spec.clock.raw.as_ref(),
+            reg,
+            &spec.path,
+            crate::input_clock::stdin_source(&spec.path),
+            policy,
+        )?;
+        headers.push(demux.header().clone());
+        demuxers.push(demux);
     }
-    plan.bind_inputs(&opened)?;
+    plan.bind_inputs(&headers)?;
     let mut outputs: Vec<_> = plan.implicit.drain(..).map(|pad| (0, pad)).collect();
     for (position, label) in &spec.mapped {
         let pad = plan
@@ -402,25 +405,60 @@ pub fn build(
         outputs.push((*position, *pad));
     }
     let mut physical =
-        crate::stream_map::ordered(&spec.physical, opened.iter().map(|i| &i.header))?
-            .unwrap_or_else(|| {
-                if spec.graph.is_some() {
-                    Vec::new()
-                } else {
-                    opened
-                        .iter()
-                        .enumerate()
-                        .flat_map(|(i, s)| (0..s.header.tracks.len()).map(move |p| (0, i, p)))
-                        .collect()
-                }
-            });
+        crate::stream_map::ordered(&spec.physical, headers.iter())?.unwrap_or_else(|| {
+            if spec.graph.is_some() {
+                Vec::new()
+            } else {
+                headers
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(i, s)| (0..s.tracks.len()).map(move |p| (0, i, p)))
+                    .collect()
+            }
+        });
     physical.retain(
-        |&(_, i, p)| match opened[i].header.tracks[p].params.media_type() {
+        |&(_, i, p)| match headers[i].tracks[p].params.media_type() {
             MediaType::Video => !req.no_video,
             MediaType::Audio => !req.no_audio,
             _ => true,
         },
     );
+    // Resolve the visible stream map first. A physical copy branch may need a
+    // second cursor over the same source as a decoded filtergraph input.
+    if matches!(out_fmt, "mp4" | "mov") && req.start_sec.is_none() && req.duration_sec.is_none() {
+        let mut aliases = BTreeMap::new();
+        let mut audio = 0;
+        for (position, i, p) in &mut physical {
+            let track = &headers[*i].tracks[*p];
+            if track.params.audio().is_none() {
+                continue;
+            }
+            let ordinal = audio + outputs.iter().filter(|(pos, _)| pos <= position).count();
+            audio += 1;
+            if req.audio_encoder(ordinal) == Some("copy") && clip(&spec.inputs[*i])?.is_none() {
+                let key = (*i, *p);
+                let alias = match aliases.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        *e.insert(demuxers[*i].add_stored_edit_track(track.id)?)
+                    }
+                };
+                if let Some(port) = alias {
+                    *p = port;
+                }
+            }
+        }
+    }
+    let mut opened = Vec::new();
+    for (input, demux) in spec.inputs.iter().zip(demuxers) {
+        let demux = input.clock.apply(demux)?;
+        let mut header = demux.header().clone();
+        input.layouts.apply_input(&mut header)?;
+        opened.push(OpenInput {
+            header,
+            packets: split::Source::packets(demux),
+        });
+    }
     let mut hdr = opened[0].header.clone();
     hdr.tracks.clear();
     let mut compiler = Compiler {

@@ -4,7 +4,7 @@ use crate::buffer::{Buffer, BufferPool};
 use crate::error::{ErrorPolicy, RecvStatus, Result, SendStatus, StreamHealth};
 use crate::io::{ByteSink, ByteSource};
 use crate::media::{
-    CodecId, ContainerHeader, MediaType, MediaUnit, Packet, SeekTarget, TrackDescriptor,
+    CodecId, ContainerHeader, MediaType, MediaUnit, Packet, SeekTarget, TrackDescriptor, TrackId,
 };
 
 /// Boundary-only schema metadata for CLI/JSON option validation (library code uses typed structs).
@@ -40,6 +40,21 @@ pub trait Demuxer: Send {
     fn header(&self) -> &ContainerHeader;
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>>;
     fn seek(&mut self, target: SeekTarget) -> Result<()>;
+    /// Before reading an edit-preserving remux, expose the stored packets and
+    /// original container edits for this track. Ordinary streams need no change.
+    fn preserve_track_edits(&mut self, _track: TrackId) -> Result<()> {
+        Ok(())
+    }
+    /// Add a separate stored-packet port when one input track is both copied
+    /// and decoded. Return its port index, or None for an ordinary timeline.
+    fn add_stored_edit_track(&mut self, _track: TrackId) -> Result<Option<usize>> {
+        Ok(None)
+    }
+    /// After physical verification, replay only tracks whose edit sequence
+    /// changes decoded output order. The default has no second pass.
+    fn replay_edited_tracks(&mut self) -> Result<Vec<TrackId>> {
+        Ok(Vec::new())
+    }
     fn health(&self) -> &StreamHealth;
 }
 
