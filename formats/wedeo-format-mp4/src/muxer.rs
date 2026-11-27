@@ -104,6 +104,49 @@ type MediaSpool = tempfile::SpooledTempFile;
 #[cfg(target_arch = "wasm32")]
 type MediaSpool = std::io::Cursor<Vec<u8>>;
 
+enum FragmentPayload {
+    Memory(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Spool(MediaSpool),
+}
+impl FragmentPayload {
+    fn new(policy: FragmentPolicy, tracks: usize) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        if policy.needs_spool() {
+            return Self::Spool(tempfile::spooled_tempfile(1_048_576 / tracks));
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = (policy, tracks);
+        Self::Memory(Vec::new())
+    }
+    fn append(&mut self, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Memory(v) => {
+                v.extend_from_slice(data);
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spool(s) => s.write_all(data),
+        }
+    }
+    fn drain(&mut self, out: &mut dyn ByteSink) -> std::io::Result<()> {
+        match self {
+            Self::Memory(v) => {
+                out.write_all(v)?;
+                v.clear();
+                Ok(())
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Spool(s) => {
+                s.rewind()?;
+                std::io::copy(s, out)?;
+                s.rewind()?;
+                s.set_len(0)
+            }
+        }
+    }
+}
+
 /// Native ISOBMFF / MP4 / M4A muxer owning a `Box<dyn ByteSink>`.
 pub struct Mp4Muxer {
     quicktime: bool,
@@ -122,7 +165,7 @@ pub struct Mp4Muxer {
     pending_moov: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
-    frag_tracks: Vec<FragmentTrackData<MediaSpool>>,
+    frag_tracks: Vec<FragmentTrackData<FragmentPayload>>,
     policy: FragmentPolicy,
     cut_origin: Option<(i64, Rational)>,
     frag_total_bytes: usize,
@@ -275,13 +318,7 @@ impl Mp4Muxer {
             if ft.samples.is_empty() {
                 continue;
             }
-            ft.payload.rewind().map_err(io)?;
-            std::io::copy(&mut ft.payload, &mut self.sink).map_err(io)?;
-            ft.payload.rewind().map_err(io)?;
-            #[cfg(not(target_arch = "wasm32"))]
-            ft.payload.set_len(0).map_err(io)?;
-            #[cfg(target_arch = "wasm32")]
-            ft.payload.get_mut().clear();
+            ft.payload.drain(self.sink.as_mut()).map_err(io)?;
             ft.samples.clear();
         }
         self.frag_total_bytes = 0;
@@ -666,10 +703,7 @@ impl Mp4Muxer {
                 base_decode_time: 0,
                 data_offset: 0,
                 samples: Vec::new(),
-                #[cfg(not(target_arch = "wasm32"))]
-                payload: tempfile::spooled_tempfile(1_048_576 / header.tracks.len()),
-                #[cfg(target_arch = "wasm32")]
-                payload: MediaSpool::default(),
+                payload: FragmentPayload::new(self.policy, header.tracks.len()),
             });
         }
 
@@ -1252,7 +1286,7 @@ impl Mp4Muxer {
                     s.duration > 0 && s.duration < self.tracks[track_idx].audio_frame_samples
                 });
             let ft = &self.frag_tracks[track_idx];
-            let elapsed = if ft.samples.is_empty() {
+            let elapsed = if !self.policy.needs_clock() || ft.samples.is_empty() {
                 0
             } else {
                 rescale_q(
@@ -1302,7 +1336,7 @@ impl Mp4Muxer {
                 self.tracks[track_idx].fragment_windows.push(coded_frame);
             }
             ft.payload
-                .write_all(data)
+                .append(data)
                 .map_err(|e| Error::io("mp4/fragment", &e))?;
             self.frag_total_bytes = self
                 .frag_total_bytes

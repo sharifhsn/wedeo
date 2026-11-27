@@ -96,6 +96,19 @@ impl FragmentPolicy {
         self.max_us == 0 && self.bytes == 0 && self.flags & EVERY == 0
     }
 
+    pub(super) fn needs_clock(self) -> bool {
+        self.max_us != 0 || self.min_us != 0
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn needs_spool(self) -> bool {
+        self.min_us != 0
+            || self.delayed()
+            || self.indexed_first()
+            || (self.flags & EVERY == 0
+                && (self.bytes > 1_048_576 || self.bytes == 0 && self.max_us != 0))
+    }
+
     pub(super) fn cut(
         self,
         elapsed_us: i64,
