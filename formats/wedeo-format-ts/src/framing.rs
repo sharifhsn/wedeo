@@ -27,6 +27,9 @@ impl Framer {
                 audio.preserve_transport();
                 Box::new(audio)
             }
+            0x81 => Box::new(crate::dolby::Dolby::new(CodecId::Ac3)),
+            0x87 => Box::new(crate::dolby::Dolby::new(CodecId::Eac3)),
+            3 | 4 => Box::new(crate::mpa::MpegAudio::default()),
             0x1b => Box::new(H264AnnexBFramer::new()),
             0x11 => Box::new(LoasFramer::default()),
             _ => {
@@ -52,7 +55,7 @@ impl Framer {
         if desc.codec_id == CodecId::H264 {
             self.video(b, desc, eof)
         } else {
-            self.audio(b, desc)
+            self.audio(b, desc, eof)
         }
     }
     fn video(&mut self, b: &[u8], desc: &mut TrackDescriptor, eof: bool) -> Result<Option<Unit>> {
@@ -100,6 +103,12 @@ impl Framer {
             Buffer::from_slice(&h264::annexb_to_avcc(frame, 4)?)
         };
         let mut pkt = Packet::new(payload, desc.id, CLOCK);
+        if !self.report {
+            let widths = h264::iter_annexb_nals(frame)
+                .map(|n| n.map(|n| n.start_code_len as u8))
+                .collect::<Result<Vec<_>>>()?;
+            pkt.side_data.push(SideData::AvcStartCodes(widths));
+        }
         if key {
             pkt.flags = PacketFlags::KEY;
         }
@@ -116,7 +125,34 @@ impl Framer {
             time_base: tb,
         }))
     }
-    fn audio(&mut self, b: &[u8], desc: &mut TrackDescriptor) -> Result<Option<Unit>> {
+    fn audio(&mut self, b: &[u8], desc: &mut TrackDescriptor, eof: bool) -> Result<Option<Unit>> {
+        if matches!(self.inner.format_name(), "mpa" | "ac3" | "eac3") {
+            let step = self.inner.next_unit(b, eof)?;
+            let FrameStep::Emit {
+                consume,
+                params: Some(info),
+                ..
+            } = step
+            else {
+                return Ok(None);
+            };
+            desc.codec_id = self.inner.codec_id();
+            if let Some(a) = info.stream_params {
+                desc.params = a;
+            }
+            let mut p = Packet::new(Buffer::from_slice(&b[..consume]), desc.id, CLOCK);
+            p.flags = PacketFlags::KEY;
+            return Ok(Some(Unit {
+                size: consume,
+                packet: p,
+                ticks: info
+                    .duration
+                    .ok_or_else(|| bad("missing MPEG audio duration"))?,
+                time_base: info
+                    .time_base
+                    .ok_or_else(|| bad("missing MPEG audio rate"))?,
+            }));
+        }
         // mpegtsenc can signal stream_type 0x11 while forwarding an
         // already ADTS-framed input unchanged. Establish framing from
         // the first access unit, preserving the PMT codec tag separately.

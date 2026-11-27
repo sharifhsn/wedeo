@@ -1,0 +1,105 @@
+"""Read Wedeo's actual transport output with an independent FFmpeg/FFprobe."""
+import argparse
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+
+from check_ac3 import run
+from check_alac import source
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--wedeo", type=Path, required=True)
+    parser.add_argument("--oracle", type=Path, default=Path("target/ffmpeg-oracle/ffmpeg"))
+    args = parser.parse_args()
+    ff = [args.oracle, "-v", "error", "-y"]
+    fp = [args.oracle.with_name("ffprobe"), "-v", "error"]
+    wd = [args.wedeo, "ffmpeg", "-y"]
+    repo = Path(__file__).resolve().parents[1]
+
+    def transport(tool, inputs, *options):
+        return run(*tool, *inputs, "-c", "copy", *options, "-metadata", "service_provider=Wedeo",
+                   "-f", "mpegts", "pipe:1")
+
+    def decode(tool, path, audio=0):
+        return run(*tool, "-i", path, "-map", f"0:a:{audio}", "-f", "s16le", "-")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        wav, mono, stereo, native, reference = [root/name for name in
+            ("signal.wav", "mono.m4a", "stereo.m4a", "native.ts", "reference.ts")]
+        for dest, rate, mask in ((mono, 16000, 4), (stereo, 44100, 3)):
+            source(wav, 16, mask, rate + 157, rate)
+            run(*ff, "-i", wav, "-c:a", "aac", "-f", "mp4", dest)
+
+        # Whole-file equality checks every PES byte, table CRC, continuity counter and clock.
+        for options in ([], ["-mpegts_flags", "latm"], ["-muxdelay", "0"],
+                        ["-mpegts_copyts", "1"], ["-mpegts_flags", "initial_discontinuity"]):
+            inputs = ["-i", stereo]
+            native.write_bytes(transport(wd, inputs, *options))
+            reference.write_bytes(transport(ff, inputs, *options))
+            assert native.read_bytes() == reference.read_bytes(), options
+            audio = decode(ff, native)
+            assert any(audio) and audio == decode(ff, reference)
+            wire = run(*wd, "-i", "pipe:0", "-c", "copy", *options, "-metadata", "service_provider=Wedeo",
+                       "-f", "mpegts", "pipe:1", data=stereo.read_bytes())
+            assert wire == native.read_bytes(), options
+
+        asset = repo/"web/samples/h264_aac_320x240.mp4"
+        reference.write_bytes(transport(ff, ["-i", asset], "-map", "0"))
+        for flags in ([], ["-mpegts_flags", "latm"]):
+            native.write_bytes(transport(wd, ["-i", reference], "-map", "0", *flags))
+            for media, fmt in (("v", "rawvideo"), ("a", "s16le")):
+                def samples(path):
+                    return run(*ff, "-threads", "1", "-i", path, "-map", f"0:{media}:0",
+                               "-threads", "1", "-f", fmt, "-")
+                result = samples(native)
+                assert any(result) and result == samples(reference)
+            codec = run(*fp, "-select_streams", "a", "-show_entries", "stream=codec_name",
+                        "-of", "csv=p=0", native).decode().splitlines()[0].strip(",")
+            assert codec == ("aac_latm" if flags else "aac"), codec
+
+        inputs = ["-i", stereo, "-i", mono]
+        opts = ["-map", "1:a", "-map", "0:a", "-streamid", "0:500", "-streamid", "1:650",
+                "-program", "program_num=42:title=Ice:st=0", "-program", "program_num=73:title=Sea:st=1",
+                "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=fra"]
+        native.write_bytes(transport(wd, inputs, *opts))
+        reference.write_bytes(transport(ff, inputs, *opts))
+        def programs(path):
+            data = json.loads(run(*fp, "-show_programs", "-of", "json", path))["programs"]
+            return [(p["program_id"], p["pmt_pid"], p["pcr_pid"], p["tags"]["service_name"],
+                     [(int(s["id"], 16), int(s["sample_rate"]), s["tags"]["language"])
+                      for s in p["streams"]]) for p in data]
+        assert programs(native) == programs(reference) == [
+            (42, 4096, 500, "Ice", [(500, 16000, "eng")]),
+            (73, 4097, 650, "Sea", [(650, 44100, "fra")])]
+        for index in range(2):
+            assert decode(ff, native, index) == decode(ff, reference, index)
+
+        for codec in ("mp2", "mp3", "ac3", "eac3", "dependent"):
+            if codec == "dependent":
+                raw = repo/"tests/wedeo-oracle/data/eac3_71_tones.eac3"
+            else:
+                raw = root/("audio." + codec)
+                run(*ff, "-i", wav, "-c:a", "libmp3lame" if codec == "mp3" else codec, raw)
+            native.write_bytes(transport(wd, ["-i", raw]))
+            reference.write_bytes(transport(ff, ["-i", raw]))
+            fields = ["-show_packets", "-show_data_hash", "sha256", "-of", "json"]
+            packets = json.loads(run(*fp, *fields, native))["packets"]
+            assert packets and packets == json.loads(run(*fp, *fields, reference))["packets"], codec
+            assert packets == json.loads(run(args.wedeo, "ffprobe", *fields, native))["packets"], codec
+            pcm = decode(ff, native)
+            assert any(pcm) and pcm == decode(ff, reference), codec
+            assert decode(wd, native) == decode(wd, reference), codec
+
+        for options in (["-streamid", "0:17"], ["-streamid", "0:4096"], ["-muxrate", "1000000"]):
+            attempt = subprocess.run([*wd, "-i", mono, "-c", "copy", *options, "-f", "mpegts", "-"],
+                                     capture_output=True, timeout=10)
+            assert attempt.returncode and not attempt.stdout, options
+    print("Transport bytes, both AAC framings, picture and sound, programs, MPEG audio, Dolby and refusal controls passed.")
+
+
+if __name__ == "__main__":
+    main()

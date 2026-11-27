@@ -1368,6 +1368,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "mpeg2ts"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "83c1d679004305ea6e44eb53526da5816934a05b4b5b3b9a470e708a41d70a18"
+
+[[package]]
 name = "mpeg2ts-reader"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2837,7 +2843,10 @@ dependencies = [
 name = "wedeo-format-ts"
 version = "0.3.1"
 dependencies = [
+ "mpeg2ts",
  "mpeg2ts-reader",
+ "oxideav-mp2",
+ "rusty_mp3",
  "wedeo-core",
  "wedeo-syntax",
 ]

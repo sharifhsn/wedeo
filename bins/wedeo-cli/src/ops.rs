@@ -2752,7 +2752,11 @@ fn build_transcode_graph(
                             out_id.0 as usize,
                             ordinal,
                         )?
-                        .with_adts(out_fmt == "adts");
+                        .with_adts(
+                            out_fmt == "adts"
+                                || (out_fmt == "mpegts"
+                                    && wedeo::formats::ts::write::uses_adts(&req.codec_options)?),
+                        );
                     aac_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &aac_config
                 } else if out_codec_id == CodecId::Mp3 {
@@ -3745,7 +3749,9 @@ fn configured_muxer(
     options: &[(String, String)],
     sink: Box<dyn ByteSink>,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
-    if out_fmt == "latm" {
+    if out_fmt == "mpegts" {
+        wedeo::formats::ts::write::create(sink, options)
+    } else if out_fmt == "latm" {
         let interval = options
             .iter()
             .rev()
@@ -4101,7 +4107,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
-        "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
+        "mp4" | "mov" | "mpegts" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
             matches!(
                 mt,
@@ -4211,6 +4217,13 @@ fn copied_track(
 ) -> TrackDescriptor {
     let mut output = input.clone();
     output.id = id;
+    if input_format == "mp4"
+        && output_format == "mpegts"
+        && output.language.is_none()
+        && output.params.audio().is_some()
+    {
+        output.language = Some("und".to_owned());
+    }
     // One ACM packet may aggregate several codec blocks. CAF describes a
     // fixed packet span; copying from WAV/MOV/MKV does not establish one.
     if matches!(output_format, "matroska" | "mkv")

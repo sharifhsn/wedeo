@@ -47,7 +47,7 @@ fn advance(ts: i64, duration: i64, tb: Rational) -> i64 {
 }
 impl PesStream {
     pub fn new(stream: Stream, report: bool) -> Result<(Self, TrackDescriptor)> {
-        let framer = Framer::new(stream.kind, stream.pid, report)?;
+        let framer = Framer::new(stream.codec_kind, stream.pid, report)?;
         let mut desc = TrackDescriptor::new(
             TrackId(u32::from(stream.pid)),
             framer.inner.codec_id(),
@@ -218,8 +218,17 @@ impl PesStream {
                 }
             }
             pkt.duration = rescale_q_rnd(n, tb, CLOCK, Rounding::Down, false);
-            self.pts = self.pts.map(|v| if n > 0 { advance(v, n, tb) } else { v });
-            self.dts = self.dts.map(|v| if n > 0 { advance(v, n, tb) } else { v });
+            let next = |v: i64| {
+                if matches!(self.stream.codec_kind, 3 | 4 | 0x81 | 0x87) {
+                    v.saturating_add(pkt.duration)
+                } else if n > 0 {
+                    advance(v, n, tb)
+                } else {
+                    v
+                }
+            };
+            self.pts = self.pts.map(next);
+            self.dts = self.dts.map(next);
             out.push_back(pkt);
             consumed += size;
         }

@@ -424,6 +424,8 @@ pub enum SideData {
     OriginalAdtsFrame(Buffer),
     /// PES stream id for an access unit carried in MPEG-TS.
     MpegTsStreamId(u8),
+    /// Original three- or four-byte start codes for AVC NALs converted to length prefixes.
+    AvcStartCodes(Vec<u8>),
     /// Physical LOAS packet for exact stream copy and packet inspection.
     OriginalLoasFrame {
         wire: Buffer,

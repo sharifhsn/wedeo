@@ -309,7 +309,6 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             | "-fflags"
             | "-flags"
             | "-muxpreload"
-            | "-muxdelay"
             | "-probesize"
             | "-analyzeduration"
             | "-q:v"

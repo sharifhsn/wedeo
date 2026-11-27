@@ -35,7 +35,7 @@ pub(crate) struct Interleaver {
 }
 impl Interleaver {
     pub fn for_header(header: &ContainerHeader) -> Option<Self> {
-        if header.tracks.len() < 2 || !matches!(header.format_name, "mp4" | "mov") {
+        if header.tracks.len() < 2 || !matches!(header.format_name, "mp4" | "mov" | "mpegts") {
             return None;
         }
         let streams = header

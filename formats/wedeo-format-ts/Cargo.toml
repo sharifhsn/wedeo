@@ -13,4 +13,7 @@ workspace = true
 [dependencies]
 wedeo-core.workspace = true
 mpeg2ts-reader = "=0.18.2"
-wedeo-syntax = { path = "../../crates/wedeo-syntax", version = "0.3.1", default-features = false, features = ["aac", "h264"] }
+wedeo-syntax = { path = "../../crates/wedeo-syntax", version = "0.3.1", default-features = false, features = ["aac", "h264","ac3"] }
+mpeg2ts = "=0.6.1"
+oxideav-mp2 = "=0.0.11"
+rusty_mp3 = "=1.2.2"

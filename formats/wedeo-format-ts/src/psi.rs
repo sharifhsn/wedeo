@@ -95,6 +95,7 @@ pub(crate) fn programs(section: &[u8]) -> Result<Vec<(u16, u16)>> {
 pub(crate) struct Stream {
     pub pid: u16,
     pub kind: u8,
+    pub codec_kind: u8,
     pub language: Option<String>,
 }
 
@@ -115,21 +116,34 @@ pub(crate) fn streams(section: &[u8]) -> Result<Vec<Stream>> {
     let mut out = Vec::new();
     for info in pmt.streams() {
         let mut language = None;
+        let kind = info.stream_type().0;
+        let mut codec_kind = kind;
         for desc in info.descriptors::<CoreDescriptors>() {
-            if let CoreDescriptors::ISO639Language(d) =
-                desc.map_err(|_| bad("invalid PMT descriptor"))?
-                && let Some(lang) = d.languages().next()
-            {
-                language = Some(
-                    lang.map_err(|_| bad("invalid ISO 639 language"))?
-                        .code()
-                        .into_owned(),
-                );
+            match desc.map_err(|_| bad("invalid PMT descriptor"))? {
+                CoreDescriptors::ISO639Language(d) => {
+                    if let Some(lang) = d.languages().next() {
+                        language = Some(
+                            lang.map_err(|_| bad("invalid ISO 639 language"))?
+                                .code()
+                                .into_owned(),
+                        );
+                    }
+                }
+                CoreDescriptors::Registration(d) if kind == 6 => {
+                    let ident = d.format_identifier();
+                    codec_kind = match <&[u8]>::from(&ident) {
+                        b"AC-3" => 0x81,
+                        b"EAC3" => 0x87,
+                        _ => kind,
+                    };
+                }
+                _ => {}
             }
         }
         out.push(Stream {
             pid: info.elementary_pid().into(),
-            kind: info.stream_type().0,
+            kind,
+            codec_kind,
             language,
         });
     }

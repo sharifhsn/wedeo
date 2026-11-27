@@ -2,9 +2,12 @@
 //! elementary readers; the coded AAC packets use the existing Wedeo framers.
 #![forbid(unsafe_code)]
 
+mod dolby;
 mod framing;
+mod mpa;
 mod pes;
 mod psi;
+pub mod write;
 
 use mpeg2ts_reader::packet::Packet as TsPacket;
 use std::collections::{BTreeMap, VecDeque};
@@ -288,7 +291,7 @@ impl Reader {
             && !self.tracks.is_empty()
             && self.programs.keys().all(|k| self.maps.contains_key(k))
             && self.header.tracks.iter().all(|t| match &t.params {
-                StreamParams::Audio(a) => !a.extradata.is_empty(),
+                StreamParams::Audio(a) => a.sample_rate > 0 && a.channel_layout.nb_channels > 0,
                 StreamParams::Video(v) => !v.extradata.is_empty(),
                 _ => false,
             })

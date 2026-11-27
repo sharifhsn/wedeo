@@ -66,6 +66,8 @@ pub mod formats {
     pub use wedeo_format_mkv as mkv;
     #[cfg(feature = "mp4")]
     pub use wedeo_format_mp4 as mp4;
+    #[cfg(feature = "mpegts")]
+    pub use wedeo_format_ts as ts;
     #[cfg(feature = "wav")]
     pub use wedeo_format_wav as wav;
     #[cfg(feature = "au")]
@@ -228,7 +230,10 @@ pub fn native_registry() -> Registry {
 
     // Native container formats first (highest probe priority).
     #[cfg(feature = "mpegts")]
-    reg.register_demuxer(std::sync::Arc::new(wedeo_format_ts::Factory));
+    {
+        reg.register_demuxer(std::sync::Arc::new(wedeo_format_ts::Factory));
+        reg.register_muxer(std::sync::Arc::new(wedeo_format_ts::write::Factory));
+    }
     #[cfg(feature = "wav")]
     wedeo_format_wav::register_wav(&mut reg);
     #[cfg(feature = "wav")]

@@ -872,13 +872,15 @@ The reader uses the existing rusty_aac LATM parser for a single synchronously fr
 
 For fresh framing the default `-smc-interval 20` inserts a StreamMuxConfig on the first and every twentieth subsequent frame. The supported range is 1–65,535. A compatible LOAS-to-LOAS packet copy can retain the original framing, including ancillary data, configuration cadence and LD/ELD frames. Fresh LD/ELD framing is unsupported. The reference muxer also rejects these object types. FFprobe reports the physical LOAS packets on its 1/28,224,000 clock. A short file can have no reported timestamps while its decoded PCM still has a known length. [Runtime acceptance](scripts/check_latm.py)
 
-## AAC in MPEG transport streams
+## Audio and H.264 in MPEG transport streams
 
 Wedeo reads 188-byte TS, 192-byte M2TS and 204-byte transport packets. Program tables supply audio PIDs and language tags. ADTS and LOAS/LATM use the existing AAC readers. For input that labels ADTS as LATM, the decoder uses the actual framing and FFprobe retains the PMT codec tag. H.264 pictures can accompany the audio. The TS reader converts Annex B to the packet format used by the native decoder and MP4 writer.
 
 `wedeo ffmpeg -f mpegts -i pipe:0 -map 0:a:0 -f s16le pipe:1` extracts PCM. `wedeo ffmpeg -i broadcast.ts -map 0 -c copy recording.mp4` preserves the supported sound and picture tracks. Classic MP4 accounts for video decoder preroll and the first picture’s presentation time in its edit list. Fragmented MP4 shifts all tracks onto the same nonnegative decode clock, preserving the A/V offset across fragments. MPEG-TS FFprobe duration estimates can end at the final PES timestamp plus one access-unit duration. Actual decoded samples can extend beyond that estimate. Audio seeks on files replay from the beginning to recover the codec overlap and noise state before returning the requested suffix.
 
-The input currently accepts AAC and H.264. A PMT with another elementary stream type, a changing track configuration or a damaged selected packet can stop the operation. The runner checks file and pipe decoding, reversed track selection across programs, independent MP4 decoding and corruption handling. [Runtime regression](scripts/check_mpegts_audio.py)
+The native reader and variable-bitrate 188-byte TS writer support AAC, MPEG audio layers II and III, AC-3, E-AC-3 (including dependent channels), and H.264. For example, `wedeo ffmpeg -i input.mp4 -map 0 -c copy -f mpegts pipe:1` streams a transport with ADTS audio. Add `-mpegts_flags latm` for LOAS/LATM audio. Wedeo reframes ADTS input for that option. FFmpeg can retain the original ADTS bytes under a LATM program tag. MPEG-TS exposes coded priming and padding that an MP4 edit may hide.
+
+Output programs can use explicit stream PIDs, titles, languages and PCR intervals. The default service provider is Wedeo. Each program table must fit one PSI section. Constant mux rates and 192-byte M2TS output are unsupported. DVB AC-3 uses the registration and basic AC-3 descriptors. A changing elementary configuration or damaged packet can stop decoding. [Read regression](scripts/check_mpegts_audio.py) · [Write regression](scripts/check_mpegts_write.py)
 
 ## Edited AAC and fragmented MP4
 
