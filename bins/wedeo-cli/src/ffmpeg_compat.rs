@@ -9,6 +9,7 @@
 //! and handling common post-processor flags (`-version`, `-map`, `-movflags`,
 //! `-bsf:*`, `-metadata`, `-sn`/`-dn`/`-ignore_unknown`, `-to`, etc.).
 
+use crate::audio_layout::LayoutOptions;
 use crate::stream_map::Rule;
 
 use wedeo::core::Chapter;
@@ -28,6 +29,7 @@ pub enum FfmpegAction {
     ListBsfs,
     ListCodecs,
     ListFormats,
+    ListLayouts,
     ListDecoders,
     ListEncoders,
     Inspect(Vec<InspectReq>),
@@ -37,6 +39,7 @@ pub enum FfmpegAction {
 
 #[derive(Debug, Clone)]
 pub struct FfmpegInputSpec {
+    pub layouts: LayoutOptions,
     pub path: String,
     pub ss: Option<f64>,
     pub t: Option<f64>,
@@ -73,6 +76,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut output: Option<String> = None;
 
     // Input-scoped pending options (before -i)
+    let mut layouts = LayoutOptions::default();
     let mut pending_in_ss: Option<f64> = None;
     let mut pending_in_t: Option<f64> = None;
     let mut pending_in_to: Option<f64> = None;
@@ -109,6 +113,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-bsfs" => return Ok(FfmpegAction::ListBsfs),
             "-codecs" => return Ok(FfmpegAction::ListCodecs),
             "-formats" => return Ok(FfmpegAction::ListFormats),
+            "-layouts" => return Ok(FfmpegAction::ListLayouts),
             "-decoders" => return Ok(FfmpegAction::ListDecoders),
             "-encoders" => return Ok(FfmpegAction::ListEncoders),
             "-y" => overwrite = true,
@@ -119,14 +124,25 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
             | "-nostats" | "-copyts" | "-start_at_zero" | "-shortest" | "-fix_sub_duration"
             | "-bitexact" | "-accurate_seek" | "-noaccurate_seek" | "-copyinkf" | "-re" => {}
+            flag if matches!(
+                flag.trim_start_matches('-').split(':').next(),
+                Some("ch_layout" | "channel_layout" | "guess_layout_max")
+            ) =>
+            {
+                let key = flag.trim_start_matches('-');
+                let (name, selector) = key.split_once(':').unwrap_or((key, ""));
+                layouts.set(name, selector, &next_arg(args, &mut i, flag)?)?;
+            }
             "-i" => {
                 let raw = next_arg(args, &mut i, "-i")?;
+                let input_layouts = std::mem::take(&mut layouts);
                 let path = strip_file_proto(&raw);
                 if let Some(meta) = try_parse_ffmetadata1(&path) {
                     tags.extend(meta.tags);
                     chapters.extend(meta.chapters);
                 } else {
                     inputs.push(FfmpegInputSpec {
+                        layouts: input_layouts,
                         path,
                         ss: pending_in_ss.take(),
                         t: pending_in_t.take(),
@@ -339,6 +355,12 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if layouts.has_guess_limit() {
+        return Err(Error::invalid_argument(
+            "ffmpeg",
+            "guess_layout_max belongs before an input",
+        ));
+    }
     let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);
     if !mapped_labels.is_empty() && graph.is_none() {
         return Err(Error::invalid_argument(
@@ -388,7 +410,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             || codec_options
                 .iter()
                 .any(|(k, _)| k == "af" || k.starts_with("filter:a") || k.starts_with("c:a:"));
-        if transform {
+        if transform || layouts.specified() || inputs.iter().any(|i| i.layouts.specified()) {
             complex = Some(Box::new(crate::complex_audio::Request {
                 inputs: inputs.clone(),
                 graph: None,
@@ -441,6 +463,8 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     }
 
     let mut tr = TranscodeReq::new(inp.path, out_path);
+    tr.ffmpeg_input_layouts = Some(inp.layouts);
+    tr.output_layouts = layouts;
     tr.stream_maps = maps;
     tr.input_graph = complex;
     tr.format = format;
@@ -481,6 +505,7 @@ pub fn execute_ffmpeg(reg: &Registry, args: &[String]) -> Result<FfmpegResult> {
         FfmpegAction::Version => Ok(FfmpegResult::Text(ffmpeg_version_text("ffmpeg"))),
         FfmpegAction::ListBsfs => Ok(FfmpegResult::Text(ffmpeg_bsfs_text("ffmpeg"))),
         FfmpegAction::ListCodecs => Ok(FfmpegResult::Text(format_codecs_table(reg))),
+        FfmpegAction::ListLayouts => Ok(FfmpegResult::Text(wedeo::ChannelLayout::catalog())),
         FfmpegAction::ListFormats => Ok(FfmpegResult::Text(format_formats_table(reg))),
         FfmpegAction::ListDecoders => Ok(FfmpegResult::Text(format_decoders_table(reg))),
         FfmpegAction::ListEncoders => Ok(FfmpegResult::Text(format_encoders_table(reg))),
@@ -538,6 +563,8 @@ Usage:
   (or symlink `ffmpeg` & `ffprobe` via `wedeo install-shim <dir>`)
 
 Supported Flags:
+  -layouts            List standard speaker layouts and ordering
+  -ch_layout <layout> Declare input speakers before -i or select output speakers after -i
   -i <input>          Input file (repeatable for muxing; strips `file:` prefix)
   -map <spec>         Stream selection (e.g. `-map 0:v:0 -map 1:a:0`)
   -c:v / -c:a / -c    Codec selection (`copy`, `av1`, `pcm_s16le`, ...)
@@ -574,6 +601,7 @@ pub fn execute_ffprobe(reg: &Registry, args: &[String]) -> Result<String> {
         let arg = args[i].as_str();
         match arg {
             "-version" | "--version" => return Ok(ffmpeg_version_text("ffprobe")),
+            "-layouts" => return Ok(wedeo::ChannelLayout::catalog()),
             "-bsfs" => return Ok(ffmpeg_bsfs_text("ffprobe")),
             "-h" | "-help" | "--help" => {
                 return Ok(

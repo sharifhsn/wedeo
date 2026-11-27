@@ -164,6 +164,7 @@ fn track_to_descriptor(
 
     let format = guess_sample_format(codec_id, if raw_bits > 0 { raw_bits } else { coded_bits });
     let mut audio_params = AudioStreamParams::new(sample_rate, format, channel_layout);
+    audio_params.channel_layout_is_guess = track.codec_params.channels.is_none();
     audio_params.bits_per_coded_sample = coded_bits;
     if matches!(codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav) {
         audio_params.frame_size = track

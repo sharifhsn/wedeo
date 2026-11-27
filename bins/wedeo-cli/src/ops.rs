@@ -1657,6 +1657,8 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
+    pub ffmpeg_input_layouts: Option<crate::audio_layout::LayoutOptions>,
+    pub output_layouts: crate::audio_layout::LayoutOptions,
     pub input_graph: Option<Box<crate::complex_audio::Request>>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
     pub input: String,
@@ -1709,6 +1711,22 @@ impl TranscodeReq {
             .map_err(|_| Error::invalid_argument("transcode", "invalid stream sampling rate"))?
             .or(self.sample_rate))
     }
+    pub(crate) fn audio_layout(
+        &self,
+        stream: usize,
+        ordinal: usize,
+    ) -> Result<Option<ChannelLayout>> {
+        if let Some(layout) = self.output_layouts.selected(stream, ordinal) {
+            return Ok(Some(layout.clone()));
+        }
+        Ok(self.audio_channels(ordinal)?.map(|n| {
+            if self.ffmpeg_input_layouts.is_some() {
+                ChannelLayout::standard_for_count(n).unwrap_or_else(|| ChannelLayout::unspec(n))
+            } else {
+                ChannelLayout::default_for_count(n)
+            }
+        }))
+    }
     pub(crate) fn audio_channels(&self, ordinal: usize) -> Result<Option<u32>> {
         Ok(self
             .stream_option("ac:a", ordinal)
@@ -1727,6 +1745,8 @@ impl TranscodeReq {
     }
     pub fn new(input: impl Into<String>, output: impl Into<String>) -> Self {
         Self {
+            ffmpeg_input_layouts: None,
+            output_layouts: Default::default(),
             input_graph: None,
             stream_maps: Vec::new(),
             input: input.into(),
@@ -2058,7 +2078,10 @@ fn build_transcode_graph(
             Some(input) => wedeo::open_demuxer(reg, input, None, policy)?,
             None => open_demuxer_path(reg, &req.input, policy)?,
         };
-        let hdr = demuxer.header().clone();
+        let mut hdr = demuxer.header().clone();
+        if let Some(layouts) = &req.ffmpeg_input_layouts {
+            layouts.apply_input(&mut hdr)?;
+        }
         let node = builder.add_demuxer(demuxer);
         let ports = (0..hdr.tracks.len())
             .map(|port| crate::complex_audio::Port {
@@ -2422,22 +2445,21 @@ fn build_transcode_graph(
                         ap.sample_rate
                     }
                 });
-                let dst_layout = req
-                    .audio_channels(ordinal)?
-                    .map(ChannelLayout::default_for_count)
-                    .unwrap_or_else(|| {
-                        if matches!(out_codec_id, CodecId::Mp2 | CodecId::Mp3)
-                            && ap.channel_layout.nb_channels > 2
-                        {
-                            ChannelLayout::stereo()
-                        } else if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3)
-                            && ap.channel_layout.nb_channels > 6
-                        {
-                            ChannelLayout::from_wav_channel_mask(0x60f)
-                        } else {
-                            ap.channel_layout.clone()
-                        }
-                    });
+                let requested_layout = req.audio_layout(out_id.0 as usize, ordinal)?;
+                let layout_specified = requested_layout.is_some();
+                let dst_layout = requested_layout.unwrap_or_else(|| {
+                    if matches!(out_codec_id, CodecId::Mp2 | CodecId::Mp3)
+                        && ap.channel_layout.nb_channels > 2
+                    {
+                        ChannelLayout::stereo()
+                    } else if matches!(out_codec_id, CodecId::Ac3 | CodecId::Eac3)
+                        && ap.channel_layout.nb_channels > 6
+                    {
+                        ChannelLayout::from_wav_channel_mask(0x60f)
+                    } else {
+                        ap.channel_layout.clone()
+                    }
+                });
                 let dst_layout = if out_codec_id == CodecId::Alac {
                     wedeo::syntax::alac::encoder_layout(&dst_layout)
                 } else {
@@ -2452,12 +2474,11 @@ fn build_transcode_graph(
                     compatible_audio_encoder_format(out_codec_id, ap.format)
                 };
                 let wav_adpcm = matches!(out_codec_id, CodecId::AdpcmImaWav | CodecId::AdpcmMs);
-                let dst_layout =
-                    if wav_adpcm && req.channels.is_none() && dst_layout.nb_channels > 1 {
-                        ChannelLayout::stereo()
-                    } else {
-                        dst_layout
-                    };
+                let dst_layout = if wav_adpcm && !layout_specified && dst_layout.nb_channels > 1 {
+                    ChannelLayout::stereo()
+                } else {
+                    dst_layout
+                };
                 let enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
 
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);

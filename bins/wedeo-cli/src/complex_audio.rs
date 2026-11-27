@@ -270,9 +270,7 @@ impl Compiler<'_> {
                 });
                 let target = hints.iter().find(|h| {
                     matches!(h.format, Some(SampleFormat::F32 | SampleFormat::F64))
-                        && h.channels.is_none_or(|ch| {
-                            ChannelLayout::default_for_count(ch) == c.channel_layout
-                        })
+                        && h.layout.as_ref().is_none_or(|l| *l == c.channel_layout)
                 });
                 if needs_conversion && let Some(hint) = target {
                     c.sample_rate = hint.rate.unwrap_or(c.sample_rate);
@@ -319,9 +317,7 @@ impl Compiler<'_> {
                     AudioContract::new(
                         h.format.unwrap_or(c.format),
                         h.rate.unwrap_or(c.sample_rate),
-                        h.channels
-                            .map(ChannelLayout::default_for_count)
-                            .unwrap_or_else(|| c.channel_layout.clone()),
+                        h.layout.clone().unwrap_or_else(|| c.channel_layout.clone()),
                     )
                 })
                 .collect();
@@ -397,8 +393,10 @@ pub fn build(
             return Err(bad("multiple stdin inputs"));
         }
         let demux = open_input(spec, reg, policy)?;
+        let mut header = demux.header().clone();
+        spec.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {
-            header: demux.header().clone(),
+            header,
             packets: split::Source::packets(demux),
         });
     }
@@ -411,18 +409,26 @@ pub fn build(
             .ok_or_else(|| bad(format!("missing graph output [{label}]")))?;
         outputs.push((*position, *pad));
     }
-    let physical = crate::stream_map::ordered(&spec.physical, opened.iter().map(|i| &i.header))?
-        .unwrap_or_else(|| {
-            if spec.graph.is_some() {
-                Vec::new()
-            } else {
-                opened
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(i, s)| (0..s.header.tracks.len()).map(move |p| (0, i, p)))
-                    .collect()
-            }
-        });
+    let mut physical =
+        crate::stream_map::ordered(&spec.physical, opened.iter().map(|i| &i.header))?
+            .unwrap_or_else(|| {
+                if spec.graph.is_some() {
+                    Vec::new()
+                } else {
+                    opened
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(i, s)| (0..s.header.tracks.len()).map(move |p| (0, i, p)))
+                        .collect()
+                }
+            });
+    physical.retain(
+        |&(_, i, p)| match opened[i].header.tracks[p].params.media_type() {
+            MediaType::Video => !req.no_video,
+            MediaType::Audio => !req.no_audio,
+            _ => true,
+        },
+    );
     let mut hdr = opened[0].header.clone();
     hdr.tracks.clear();
     let mut compiler = Compiler {
@@ -447,13 +453,16 @@ pub fn build(
         }
     }
     let mut mapped = physical.iter().peekable();
+    let mut stream = 0;
     let mut ordinal = 0;
     let mut sinks = Vec::new();
     for &(position, pad) in &outputs {
         while let Some(&(_, i, p)) = mapped.next_if(|(pos, _, _)| *pos < position) {
+            stream += 1;
             ordinal += usize::from(compiler.opened[i].header.tracks[p].params.audio().is_some());
         }
-        sinks.push((pad, Hint::output(req, ordinal)?));
+        sinks.push((pad, Hint::output(req, stream, ordinal)?));
+        stream += 1;
         ordinal += 1;
     }
     compiler.compile_stages(sinks)?;

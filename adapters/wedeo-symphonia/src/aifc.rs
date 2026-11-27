@@ -130,6 +130,7 @@ impl Reader {
         let frames = if id == CodecId::AdpcmImaQt { 64 } else { 1 };
         let mut audio =
             AudioStreamParams::new(rate, format, ChannelLayout::default_for_count(channels));
+        audio.channel_layout_is_guess = true;
         audio.frame_size = frames;
         audio.block_align = align;
         audio.bits_per_coded_sample = if frames == 64 { 4 } else { bytes * 8 };

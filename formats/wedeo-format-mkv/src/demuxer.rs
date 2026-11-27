@@ -777,6 +777,7 @@ impl MkvDemuxer {
                 }
                 let sample_fmt = infer_audio_sample_format(codec_id, bit_depth);
                 let mut a = AudioStreamParams::new(final_rate, sample_fmt, channel_layout);
+                a.channel_layout_is_guess = codec_id.name().starts_with("pcm_");
                 a.frame_size = frame_size;
                 a.bits_per_coded_sample = bit_depth;
                 if codec_id == CodecId::Alac {

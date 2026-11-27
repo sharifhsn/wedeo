@@ -1,5 +1,7 @@
 use std::fmt;
 
+mod layout_names;
+
 use crate::buffer::Buffer;
 use crate::media::SideData;
 use crate::time::{Rational, Timestamp};
@@ -129,6 +131,10 @@ pub enum Channel {
     BottomFrontCenter = 38,
     BottomFrontLeft = 39,
     BottomFrontRight = 40,
+    SideSurroundLeft = 41,
+    SideSurroundRight = 42,
+    TopSurroundLeft = 43,
+    TopSurroundRight = 44,
     BinauralLeft = 61,
     BinauralRight = 62,
 }
@@ -166,8 +172,12 @@ impl Channel {
             Self::BottomFrontCenter => "BFC",
             Self::BottomFrontLeft => "BFL",
             Self::BottomFrontRight => "BFR",
-            Self::BinauralLeft => "BinL",
-            Self::BinauralRight => "BinR",
+            Self::SideSurroundLeft => "SSL",
+            Self::SideSurroundRight => "SSR",
+            Self::TopSurroundLeft => "TTL",
+            Self::TopSurroundRight => "TTR",
+            Self::BinauralLeft => "BIL",
+            Self::BinauralRight => "BIR",
         }
     }
 }
@@ -247,17 +257,10 @@ impl ChannelLayout {
 
     /// Construct a default FFmpeg layout for a given channel count (`1 -> mono`, `2 -> stereo`, etc.).
     pub fn default_for_count(nb_channels: u32) -> Self {
-        match nb_channels {
-            1 => Self::mono(),
-            2 => Self::stereo(),
-            3 => Self::from_wav_channel_mask(0x0b),  // 2.1
-            4 => Self::from_wav_channel_mask(0x107), // 4.0
-            5 => Self::from_wav_channel_mask(0x37),  // 5.0 (back)
-            6 => Self::surround_5_1(),
-            7 => Self::from_wav_channel_mask(0x70f), // 6.1
-            8 => Self::surround_7_1(),
-            n => Self::unspec(n),
+        if nb_channels > 8 {
+            return Self::unspec(nb_channels);
         }
+        Self::standard_for_count(nb_channels).unwrap_or_else(|| Self::unspec(nb_channels))
     }
 
     const WAV_CHANNELS: [(u32, Channel); 18] = [
@@ -320,133 +323,20 @@ impl ChannelLayout {
     /// Decode a native FFmpeg speaker mask, including speakers outside a WAVE bitmap.
     /// Unknown positions keep the count without assigning them another speaker.
     pub fn from_native_mask(mask: u64) -> Self {
-        use Channel::*;
-        let mut layout = Self::from_wav_channel_mask((mask & 0x3ffff) as u32);
-        for ch in [
-            StereoLeft,
-            StereoRight,
-            WideLeft,
-            WideRight,
-            SurroundDirectLeft,
-            SurroundDirectRight,
-            LowFrequency2,
-            TopSideLeft,
-            TopSideRight,
-            BottomFrontCenter,
-            BottomFrontLeft,
-            BottomFrontRight,
-            BinauralLeft,
-            BinauralRight,
-        ] {
-            if mask & (1u64 << ch as u8) != 0 {
-                layout.channels.push(ch);
-            }
-        }
-        if mask == 0 || layout.channels.len() != mask.count_ones() as usize {
-            Self::unspec(mask.count_ones())
+        let channels: Vec<_> = layout_names::SPEAKERS
+            .iter()
+            .map(|&(ch, _)| ch)
+            .filter(|&ch| mask & (1u64 << ch as u8) != 0)
+            .collect();
+        let count = mask.count_ones();
+        if count == 0 || channels.len() != count as usize {
+            Self::unspec(count)
         } else {
-            layout.order = ChannelOrder::Native;
-            layout.nb_channels = mask.count_ones();
-            layout
-        }
-    }
-
-    /// Return the FFmpeg canonical layout name if this matches a standard layout
-    /// (`libavutil/channel_layout.c`).
-    pub fn standard_name(&self) -> Option<&'static str> {
-        use Channel::*;
-        match self.channels.as_slice() {
-            [FrontCenter] => Some("mono"),
-            [FrontLeft, FrontRight] => Some("stereo"),
-            [FrontLeft, FrontRight, LowFrequency] => Some("2.1"),
-            [FrontLeft, FrontRight, FrontCenter] => Some("3.0"),
-            [FrontLeft, FrontRight, BackCenter] => Some("3.0(back)"),
-            [FrontLeft, FrontRight, FrontCenter, BackCenter] => Some("4.0"),
-            [FrontLeft, FrontRight, BackLeft, BackRight] => Some("quad"),
-            [FrontLeft, FrontRight, SideLeft, SideRight] => Some("quad(side)"),
-            [FrontLeft, FrontRight, FrontCenter, LowFrequency] => Some("3.1"),
-            [FrontLeft, FrontRight, FrontCenter, BackLeft, BackRight] => Some("5.0"),
-            [FrontLeft, FrontRight, FrontCenter, SideLeft, SideRight] => Some("5.0(side)"),
-            [FrontLeft, FrontRight, FrontCenter, LowFrequency, BackCenter] => Some("4.1"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                BackLeft,
-                BackRight,
-            ] => Some("5.1"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                SideLeft,
-                SideRight,
-            ] => Some("5.1(side)"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                BackCenter,
-                SideLeft,
-                SideRight,
-            ] => Some("6.0"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                BackCenter,
-                SideLeft,
-                SideRight,
-            ] => Some("6.1"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                BackLeft,
-                BackRight,
-                SideLeft,
-                SideRight,
-            ] => Some("7.0"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                BackLeft,
-                BackRight,
-                SideLeft,
-                SideRight,
-            ] => Some("7.1"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                SideLeft,
-                SideRight,
-                TopFrontLeft,
-                TopFrontRight,
-            ] => Some("5.1.2"),
-            [
-                FrontLeft,
-                FrontRight,
-                FrontCenter,
-                LowFrequency,
-                BackLeft,
-                BackRight,
-                SideLeft,
-                SideRight,
-                TopFrontLeft,
-                TopFrontRight,
-                TopBackLeft,
-                TopBackRight,
-            ] => Some("7.1.4"),
-            [StereoLeft, StereoRight] => Some("downmix"),
-            [BinauralLeft, BinauralRight] => Some("binaural"),
-            _ => None,
+            Self {
+                order: ChannelOrder::Native,
+                nb_channels: count,
+                channels,
+            }
         }
     }
 }
@@ -482,6 +372,8 @@ pub struct AudioStreamParams {
     pub sample_rate: u32,
     pub format: SampleFormat,
     pub channel_layout: ChannelLayout,
+    /// The demuxer inferred these positions from the count alone.
+    pub channel_layout_is_guess: bool,
     pub frame_size: u32,
     pub block_align: u32,
     pub bits_per_coded_sample: u32,
@@ -497,6 +389,7 @@ impl AudioStreamParams {
             sample_rate,
             format,
             channel_layout,
+            channel_layout_is_guess: false,
             frame_size: 0,
             block_align: 0,
             bits_per_coded_sample: 0,

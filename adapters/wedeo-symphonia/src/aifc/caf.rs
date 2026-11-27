@@ -79,6 +79,7 @@ impl DemuxerFactory for CafIma4 {
             return Err(invalid("invalid fixed-size CAF description"));
         }
         let mut layout = ChannelLayout::default_for_count(channels);
+        let mut inferred_layout = true;
         let rate = rate as u32;
         let mut header = ContainerHeader::new("caf");
         let mut data = None;
@@ -147,6 +148,7 @@ impl DemuxerFactory for CafIma4 {
                     let mask = source.read_u32be().map_err(io_error)?;
                     if tag == 0x10000 && mask.count_ones() == channels && mask & !0x3ffff == 0 {
                         layout = ChannelLayout::from_wav_channel_mask(mask);
+                        inferred_layout = false;
                     }
                 }
                 b"info" if (4..=1024 * 1024).contains(&len) => {
@@ -189,6 +191,7 @@ impl DemuxerFactory for CafIma4 {
         }
         let tb = Rational::new(1, rate as i32);
         let mut ap = AudioStreamParams::new(rate, format, layout);
+        ap.channel_layout_is_guess = inferred_layout;
         ap.bits_per_coded_sample = bits;
         ap.frame_size = frames;
         ap.block_align = align;

@@ -422,7 +422,9 @@ impl Mp4Demuxer {
                     continue;
                 };
                 let ch = stsd.channel_count.max(1);
-                let layout = if let Some(mask) = stsd
+                let layout = if let Some(layout) = &stsd.speaker_layout {
+                    layout.clone()
+                } else if let Some(mask) = stsd
                     .channel_mask
                     .filter(|m| m.count_ones() == u32::from(ch) && m & !0x3ffff == 0)
                 {
@@ -435,6 +437,9 @@ impl Mp4Demuxer {
                     }
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
+                ap.channel_layout_is_guess = codec_id.name().starts_with("pcm_")
+                    && stsd.speaker_layout.is_none()
+                    && stsd.channel_mask.is_none();
                 ap.bits_per_coded_sample = match &stsd.fourcc {
                     b"in24" => 24,
                     b"in32" | b"fl32" => 32,

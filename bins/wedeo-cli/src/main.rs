@@ -5,6 +5,7 @@
 //! Licensed under `LGPL-2.1-or-later`.
 
 mod audio_filters;
+mod audio_layout;
 mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;

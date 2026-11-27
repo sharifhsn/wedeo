@@ -11,10 +11,6 @@ use wedeo_core::{
     Timestamp, TransferCharacteristic, reduce, rescale,
 };
 
-/// ISO/IEC 23001-8 speaker positions in WAVE mask order (FL through TBR).
-pub(crate) const ISO_SPEAKER_BY_WAVE_BIT: [u8; 18] =
-    [0, 1, 2, 3, 8, 9, 6, 7, 10, 4, 5, 25, 17, 19, 18, 20, 22, 21];
-
 /// 3x3 identity display matrix in 16.16 / 2.30 fixed-point (`[i32; 9]`).
 pub const IDENTITY_MATRIX_I32: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
@@ -754,6 +750,7 @@ pub struct StsdEntry {
     pub depth: u16,
     pub channel_count: u16,
     pub channel_mask: Option<u32>,
+    pub speaker_layout: Option<wedeo_core::ChannelLayout>,
     pub sample_size: u16,
     pub sample_rate: u32,
     pub block_align: u32,
@@ -777,6 +774,7 @@ impl StsdEntry {
             depth: 24,
             channel_count: 0,
             channel_mask: None,
+            speaker_layout: None,
             sample_size: 16,
             sample_rate: 0,
             block_align: 0,
@@ -1134,34 +1132,9 @@ fn parse_audio_sub_boxes(
                     .map_err(|e| Error::io("mp4/stsd_audio", &e))?;
                 entry.pcm_little_endian = Some((le_flag & 0xFF) == 1);
             }
-            b"chnl" if sub_payload >= 6 => {
-                let (version, _) = read_full_box_header(io)?;
-                let structure = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
-                let config = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
-                if version == 0
-                    && structure & 1 != 0
-                    && config == 0
-                    && u64::from(entry.channel_count) <= sub_end.saturating_sub(io.tell())
-                {
-                    // A WAVE mask represents only speakers already in native order.
-                    let mut mask = 0;
-                    for _ in 0..entry.channel_count {
-                        let pos = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
-                        let Some(bit) = ISO_SPEAKER_BY_WAVE_BIT.iter().position(|&p| p == pos)
-                        else {
-                            mask = 0;
-                            break;
-                        };
-                        if (1 << bit) <= mask {
-                            mask = 0;
-                            break;
-                        }
-                        mask |= 1 << bit;
-                    }
-                    if mask != 0 {
-                        entry.channel_mask = Some(mask);
-                    }
-                }
+            b"chnl" if sub_payload <= 16 + 4 * u64::from(entry.channel_count) => {
+                let bytes = read_bytes_vec(io, sub_payload as usize)?;
+                entry.speaker_layout = crate::chnl::read(&bytes, entry.channel_count);
             }
             b"pcmC" => {
                 if sub_payload < 6 || read_full_box_header(io)? != (0, 0) {

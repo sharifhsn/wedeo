@@ -911,7 +911,10 @@ fn write_flac_entry(track: &TrackState) -> Vec<u8> {
     if !track.extradata.is_empty() {
         c.extend_from_slice(&full_box(b"dfLa", 0, 0, &track.extradata));
     }
-    if let Some(mask) = track.channel_mask
+    if let Some(mask) = track
+        .channel_layout
+        .as_ref()
+        .and_then(|l| l.wav_channel_mask())
         && Some(mask)
             != wedeo_syntax::flac::native_layout(u32::from(track.channels)).wav_channel_mask()
     {
@@ -940,7 +943,7 @@ fn write_ac3_entry(track: &TrackState) -> Vec<u8> {
     )
 }
 
-fn iso_pcm(codec: CodecId) -> Option<(&'static [u8; 4], u8, u8)> {
+pub(crate) fn iso_pcm(codec: CodecId) -> Option<(&'static [u8; 4], u8, u8)> {
     match codec {
         CodecId::PcmS16be => Some((b"ipcm", 16, 0)),
         CodecId::PcmS16le => Some((b"ipcm", 16, 1)),
@@ -972,16 +975,11 @@ fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
             c[24..28].copy_from_slice(&(base << 16).to_be_bytes());
             c.extend_from_slice(&full_box(b"srat", 0, 0, &track.sample_rate.to_be_bytes()));
         }
-        if track.channels > 1
-            && let Some(mask) = track.channel_mask
+        if let Some(layout) = &track.channel_layout
+            && (track.channels > 1 || layout.channels != [wedeo_core::Channel::FrontCenter])
+            && let Some(chnl) = crate::chnl::write(layout)
         {
-            let mut layout = vec![1, 0];
-            for (bit, &position) in boxes::ISO_SPEAKER_BY_WAVE_BIT.iter().enumerate() {
-                if mask & (1 << bit) != 0 {
-                    layout.push(position);
-                }
-            }
-            c.extend_from_slice(&full_box(b"chnl", 0, 0, &layout));
+            c.extend(chnl);
         }
         c.extend_from_slice(&full_box(b"pcmC", 0, 0, &[endian, bits]));
         return mp4_box(tag, &c);
@@ -1025,7 +1023,10 @@ fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
         }
     };
     if track.quicktime
-        && let Some(mask) = track.channel_mask
+        && let Some(mask) = track
+            .channel_layout
+            .as_ref()
+            .and_then(|l| l.wav_channel_mask())
     {
         entry.extend(write_channel_bitmap(mask));
     }

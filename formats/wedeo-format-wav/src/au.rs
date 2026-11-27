@@ -105,6 +105,7 @@ impl AuReader {
         let tb = Rational::new(1, rate as i32);
         let mut params =
             AudioStreamParams::new(rate, format, ChannelLayout::default_for_count(channels));
+        params.channel_layout_is_guess = true;
         params.block_align = align;
         params.bits_per_coded_sample = 8 * width;
         params.bit_rate = i64::from(rate) * i64::from(align) * 8;

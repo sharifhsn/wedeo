@@ -33,7 +33,7 @@ pub struct TrackState {
     pub sample_rate: u32,
     pub wav_adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pub channels: u16,
-    pub channel_mask: Option<u32>,
+    pub channel_layout: Option<wedeo_core::ChannelLayout>,
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     audio_frame_samples: u32,
@@ -323,6 +323,17 @@ impl Mp4Muxer {
                 ));
             }
 
+            if !self.quicktime
+                && atoms::iso_pcm(desc.codec_id).is_some()
+                && let Some(a) = desc.params.audio()
+                && a.channel_layout.nb_channels > 1
+                && !crate::chnl::representable(&a.channel_layout)
+            {
+                return Err(Error::unsupported(
+                    "mp4/muxer",
+                    format!("unsupported PCM channel layout {}", a.channel_layout),
+                ));
+            }
             let timescale = compute_timescale(desc);
             let (
                 media_type,
@@ -408,10 +419,7 @@ impl Mp4Muxer {
                 sar,
                 display_matrix,
                 sample_rate,
-                channel_mask: desc
-                    .params
-                    .audio()
-                    .and_then(|a| a.channel_layout.wav_channel_mask()),
+                channel_layout: desc.params.audio().map(|a| a.channel_layout.clone()),
                 channels,
                 bits_per_sample,
                 bit_rate,

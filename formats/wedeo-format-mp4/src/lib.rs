@@ -4,6 +4,7 @@
 
 mod atoms;
 pub mod boxes;
+mod chnl;
 pub mod demuxer;
 mod ec3;
 pub mod muxer;

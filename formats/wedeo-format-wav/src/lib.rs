@@ -930,6 +930,7 @@ fn parse_fmt_chunk(src: &mut BufByteSource, mut size: u64, rifx: bool) -> Result
 
     let mut codec_tag = u32::from(format_tag);
     let mut channel_layout = ChannelLayout::default_for_count(u32::from(nb_channels));
+    let mut inferred_layout = true;
     let mut extradata = Vec::new();
 
     if size >= 18 {
@@ -950,6 +951,7 @@ fn parse_fmt_chunk(src: &mut BufByteSource, mut size: u64, rifx: bool) -> Result
             let parsed_layout = ChannelLayout::from_wav_channel_mask(mask);
             if parsed_layout.nb_channels == u32::from(nb_channels) {
                 channel_layout = parsed_layout;
+                inferred_layout = false;
             }
 
             if guid[4..16] == MEDIASUBTYPE_BASE_GUID
@@ -985,6 +987,7 @@ fn parse_fmt_chunk(src: &mut BufByteSource, mut size: u64, rifx: bool) -> Result
         })?;
 
     let mut audio = AudioStreamParams::new(sample_rate, sample_format, channel_layout);
+    audio.channel_layout_is_guess = inferred_layout;
     audio.block_align = u32::from(block_align);
     audio.bits_per_coded_sample = u32::from(bits_per_coded_sample);
     audio.bit_rate = i64::from(byte_rate) * 8;

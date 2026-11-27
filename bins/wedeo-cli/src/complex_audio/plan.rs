@@ -7,15 +7,15 @@ pub(super) struct Pad {
     index: usize,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Hint {
     pub format: Option<SampleFormat>,
     pub rate: Option<u32>,
-    pub channels: Option<u32>,
+    pub layout: Option<ChannelLayout>,
 }
 
 impl Hint {
-    pub fn output(req: &TranscodeReq, ordinal: usize) -> Result<Vec<Self>> {
+    pub fn output(req: &TranscodeReq, stream: usize, ordinal: usize) -> Result<Vec<Self>> {
         let codec = req.audio_encoder(ordinal);
         if codec == Some("copy") || audio_filters::expression(&req.codec_options, ordinal).is_some()
         {
@@ -26,7 +26,7 @@ impl Hint {
         let base = Self {
             format: None,
             rate: req.audio_rate(ordinal)?,
-            channels: req.audio_channels(ordinal)?,
+            layout: req.audio_layout(stream, ordinal)?,
         };
         let Some(codec) = codec.and_then(CodecId::from_name) else {
             return Ok(vec![base]);
@@ -45,7 +45,7 @@ impl Hint {
             let format = ops::compatible_audio_encoder_format(codec, source);
             Self {
                 format: Some(format),
-                ..base
+                ..base.clone()
             }
             .merge(&mut hints);
         }
@@ -54,10 +54,12 @@ impl Hint {
     fn merge(self, choices: &mut Vec<Self>) {
         if let Some(other) = choices.iter_mut().find(|h| {
             h.format == self.format
-                && (h.channels == self.channels || h.channels.is_none() || self.channels.is_none())
+                && (h.layout == self.layout || h.layout.is_none() || self.layout.is_none())
         }) {
             other.rate = other.rate.or(self.rate);
-            other.channels = other.channels.or(self.channels);
+            if other.layout.is_none() {
+                other.layout = self.layout;
+            }
         } else {
             choices.push(self);
         }
@@ -238,7 +240,7 @@ impl Plan {
             }
             let mut choices = Vec::new();
             for hint in demands[pad.stage].iter().flatten().flatten() {
-                hint.merge(&mut choices);
+                hint.clone().merge(&mut choices);
             }
             for input in &self.stages[pad.stage].chain.as_ref().unwrap().inputs {
                 if let Input::Pad(source) = input {

@@ -42,6 +42,19 @@ target/debug/wedeo ffmpeg -i voice.wav -c:a pcm_mulaw -f au pipe:1 > voice.au
 
 Use `uvx wedeo --help` to explore the native commands or `uvx wedeo studio` to open the browser studio. The FFmpeg interface supports a subset of FFmpeg options. The prebuilt wheel runs on x86-64 Linux with glibc 2.39 or later. Source installs require Rust and NASM.
 
+### Declare the speakers in a PCM file
+
+A WAV file can carry 16 channels without identifying every speaker. When you know
+the input order is 9.1.6, declare it before `-i` to preserve the positions in AAC:
+
+```sh
+wedeo ffmpeg -ch_layout 9.1.6 -i speakers.wav -c:a aac speakers.mp4
+```
+
+After `-i`, the same option selects the output layout. For example,
+`-ch_layout stereo -c:a pcm_s16le` downmixes to stereo.
+`wedeo ffmpeg -layouts` lists the names and interleaved order.
+
 ### Produce two soundtracks from one pipe
 
 The source-built CLI can decode a WAV from stdin once and send the same samples to two filters.
