@@ -613,7 +613,10 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
     let mut c = Vec::with_capacity(4 + entry.len());
     c.extend_from_slice(&1u32.to_be_bytes());
     c.extend_from_slice(&entry);
-    full_box(b"stsd", 0, 0, &c)
+    let extended_pcm = !track.quicktime
+        && track.sample_rate > u32::from(u16::MAX)
+        && iso_pcm(track.codec_id).is_some();
+    full_box(b"stsd", u8::from(extended_pcm), 0, &c)
 }
 
 fn write_stts(track: &TrackState) -> Vec<u8> {
@@ -916,7 +919,52 @@ fn write_ac3_entry(track: &TrackState) -> Vec<u8> {
     )
 }
 
+fn iso_pcm(codec: CodecId) -> Option<(&'static [u8; 4], u8, u8)> {
+    match codec {
+        CodecId::PcmS16be => Some((b"ipcm", 16, 0)),
+        CodecId::PcmS16le => Some((b"ipcm", 16, 1)),
+        CodecId::PcmS24be => Some((b"ipcm", 24, 0)),
+        CodecId::PcmS24le => Some((b"ipcm", 24, 1)),
+        CodecId::PcmS32be => Some((b"ipcm", 32, 0)),
+        CodecId::PcmS32le => Some((b"ipcm", 32, 1)),
+        CodecId::PcmF32be => Some((b"fpcm", 32, 0)),
+        CodecId::PcmF32le => Some((b"fpcm", 32, 1)),
+        CodecId::PcmF64be => Some((b"fpcm", 64, 0)),
+        CodecId::PcmF64le => Some((b"fpcm", 64, 1)),
+        _ => None,
+    }
+}
+
 fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
+    // ISO/IEC 23003-5 carries the coded width and endian flag in pcmC.
+    // QuickTime sound descriptions use a different tag and header vocabulary.
+    if !track.quicktime
+        && let Some((tag, bits, endian)) = iso_pcm(track.codec_id)
+    {
+        let mut c = write_audio_header(track, 16);
+        if track.sample_rate > u32::from(u16::MAX) {
+            let mut base = track.sample_rate;
+            while base > u32::from(u16::MAX) {
+                base >>= 1;
+            }
+            c[8..10].copy_from_slice(&1u16.to_be_bytes());
+            c[24..28].copy_from_slice(&(base << 16).to_be_bytes());
+            c.extend_from_slice(&full_box(b"srat", 0, 0, &track.sample_rate.to_be_bytes()));
+        }
+        if track.channels > 1
+            && let Some(mask) = track.channel_mask
+        {
+            let mut layout = vec![1, 0];
+            for (bit, &position) in boxes::ISO_SPEAKER_BY_WAVE_BIT.iter().enumerate() {
+                if mask & (1 << bit) != 0 {
+                    layout.push(position);
+                }
+            }
+            c.extend_from_slice(&full_box(b"chnl", 0, 0, &layout));
+        }
+        c.extend_from_slice(&full_box(b"pcmC", 0, 0, &[endian, bits]));
+        return mp4_box(tag, &c);
+    }
     let tag = match track.codec_id {
         CodecId::PcmS16be | CodecId::PcmS24be | CodecId::PcmS32be => b"twos",
         CodecId::PcmS16le | CodecId::PcmS24le | CodecId::PcmS32le => b"sowt",

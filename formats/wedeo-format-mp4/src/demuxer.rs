@@ -422,10 +422,18 @@ impl Mp4Demuxer {
                     continue;
                 };
                 let ch = stsd.channel_count.max(1);
-                let layout = match ch {
-                    1 => ChannelLayout::mono(),
-                    2 => ChannelLayout::stereo(),
-                    n => ChannelLayout::unspec(n as u32),
+                let layout = if matches!(&stsd.fourcc, b"ipcm" | b"fpcm")
+                    && let Some(mask) = stsd
+                        .channel_mask
+                        .filter(|m| m.count_ones() == u32::from(ch))
+                {
+                    ChannelLayout::from_wav_channel_mask(mask)
+                } else {
+                    match ch {
+                        1 => ChannelLayout::mono(),
+                        2 => ChannelLayout::stereo(),
+                        n => ChannelLayout::unspec(n as u32),
+                    }
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
                 ap.bits_per_coded_sample = u32::from(stsd.sample_size);

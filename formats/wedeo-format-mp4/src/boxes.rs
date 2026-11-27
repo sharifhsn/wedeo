@@ -11,6 +11,10 @@ use wedeo_core::{
     Timestamp, TransferCharacteristic, reduce, rescale,
 };
 
+/// ISO/IEC 23001-8 speaker positions in WAVE mask order (FL through TBR).
+pub(crate) const ISO_SPEAKER_BY_WAVE_BIT: [u8; 18] =
+    [0, 1, 2, 3, 8, 9, 6, 7, 10, 4, 5, 25, 17, 19, 18, 20, 22, 21];
+
 /// 3x3 identity display matrix in 16.16 / 2.30 fixed-point (`[i32; 9]`).
 pub const IDENTITY_MATRIX_I32: [i32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
 
@@ -982,7 +986,7 @@ fn parse_audio_sample_entry(
 
     let mut block_align = 0;
     // QuickTime Sound Sample Description v1 adds 16 bytes; v2 adds 36 bytes
-    if sound_version == 1 && io.tell() + 16 <= end_pos {
+    if sound_version == 1 && !matches!(&fourcc, b"ipcm" | b"fpcm") && io.tell() + 16 <= end_pos {
         let _samples_per_pkt = io.read_u32be();
         let bytes_per_pkt = io.read_u32be().unwrap_or(0);
         block_align = io
@@ -1124,14 +1128,55 @@ fn parse_audio_sub_boxes(
                     .map_err(|e| Error::io("mp4/stsd_audio", &e))?;
                 entry.pcm_little_endian = Some((le_flag & 0xFF) == 1);
             }
-            b"pcmC" if sub_payload >= 6 => {
-                let (_version, _flags) = read_full_box_header(io)?;
-                let format_flags = io.read_u8().map_err(|e| Error::io("mp4/pcmC", &e))?;
-                let pcm_sample_size = io.read_u8().map_err(|e| Error::io("mp4/pcmC", &e))?;
-                entry.pcm_little_endian = Some((format_flags & 0x01) != 0);
-                if pcm_sample_size > 0 {
-                    entry.sample_size = u16::from(pcm_sample_size);
+            b"chnl" if sub_payload >= 6 => {
+                let (version, _) = read_full_box_header(io)?;
+                let structure = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
+                let config = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
+                if version == 0
+                    && structure & 1 != 0
+                    && config == 0
+                    && u64::from(entry.channel_count) <= sub_end.saturating_sub(io.tell())
+                {
+                    // A WAVE mask represents only speakers already in native order.
+                    let mut mask = 0;
+                    for _ in 0..entry.channel_count {
+                        let pos = io.read_u8().map_err(|e| Error::io("mp4/chnl", &e))?;
+                        let Some(bit) = ISO_SPEAKER_BY_WAVE_BIT.iter().position(|&p| p == pos)
+                        else {
+                            mask = 0;
+                            break;
+                        };
+                        if (1 << bit) <= mask {
+                            mask = 0;
+                            break;
+                        }
+                        mask |= 1 << bit;
+                    }
+                    if mask != 0 {
+                        entry.channel_mask = Some(mask);
+                    }
                 }
+            }
+            b"pcmC" => {
+                if sub_payload < 6 || read_full_box_header(io)? != (0, 0) {
+                    return Err(Error::invalid_data(
+                        "mp4/pcmC",
+                        "invalid PCM configuration header",
+                    ));
+                }
+                let format_flags = io.read_u8().map_err(|e| Error::io("mp4/pcmC", &e))?;
+                let bits = io.read_u8().map_err(|e| Error::io("mp4/pcmC", &e))?;
+                if !matches!(
+                    (&entry.fourcc, bits),
+                    (b"ipcm", 16 | 24 | 32) | (b"fpcm", 32 | 64)
+                ) {
+                    return Err(Error::invalid_data(
+                        "mp4/pcmC",
+                        "invalid sample entry or PCM width",
+                    ));
+                }
+                entry.pcm_little_endian = Some(format_flags & 1 != 0);
+                entry.sample_size = bits.into();
             }
             b"srat" if sub_payload >= 8 => {
                 let (_version, _flags) = read_full_box_header(io)?;
