@@ -408,7 +408,8 @@ impl MkvDemuxer {
                 ts.default_duration_ticks = if desc.params.video().is_some()
                     || matches!(
                         desc.codec_id,
-                        CodecId::Alac
+                        CodecId::Vorbis
+                            | CodecId::Alac
                             | CodecId::Aac
                             | CodecId::Ac3
                             | CodecId::Eac3

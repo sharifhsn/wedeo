@@ -83,7 +83,7 @@ def main():
         assert pcm(out) == pcm(ref) and packets(out) == packets(ref)
         # Object type 0xDD uses the mp4a entry and Vorbis headers. Exercise
         # both external readback and our own decoder, including a short EOS.
-        for mask, rate, n in [(4, 48000, 37), (4, 16000, 16037), (3, 44100, 44137), (0x3f, 48000, 48037)]:
+        for mask, rate, n in [(4, 48000, 37), (4, 16000, 16037), (3, 44100, 44137), (0x3f, 48000, 48037), (3, 96000, 96037)]:
             source(wav, 16, mask, n, rate)
             run(*wd, "-i", wav, "-c:a", "libvorbis", "-f", "mp4", out)
             probe_args = ["-show_packets", "-show_data_hash", "sha256", "-show_entries",
@@ -97,6 +97,9 @@ def main():
             assert max(abs(a-b) for a,b in zip(sample_array("h", got),sample_array("h", expected))) <= 1
             for fmt in ("ogg", "matroska", "mp4"):
                 run(*wd, "-i", wav, "-c:a", "libvorbis", "-f", fmt, ref)
+                file_packets = ["-show_packets", "-show_data_hash", "sha256", "-of", "json", ref]
+                assert json.loads(run(args.wedeo, "ffprobe", *file_packets)) == json.loads(
+                    run(args.oracle.with_name("ffprobe"), "-v", "error", *file_packets)), (fmt, rate, n)
                 run(*wd, "-i", ref, "-c:a", "copy", "-f", "mp4", copied)
                 assert [p["data_hash"] for p in packets(ref)] == [p["data_hash"] for p in packets(copied)]
                 assert pcm(ref) == pcm(copied), (fmt, rate, mask, n)
