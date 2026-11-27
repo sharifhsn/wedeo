@@ -197,7 +197,7 @@ fn symphonia_priority_and_registration_invariants() {
         assert_eq!(dec.descriptor().name, expected_name);
     }
 
-    // Symphonia probes OGG and FLAC cleanly.
+    // Ogg retains its Symphonia reader. Standalone FLAC uses the full-width native packet reader.
     assert_eq!(
         reg.probe_demuxer(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00", Some("ogg"))
             .unwrap()
@@ -210,7 +210,7 @@ fn symphonia_priority_and_registration_invariants() {
             .unwrap()
             .descriptor()
             .name,
-        "symphonia"
+        "flac"
     );
 }
 
@@ -788,5 +788,43 @@ fn ac3_reader_seeks_to_a_syncframe_and_resets_overlap_and_dither() {
         }
         assert_eq!(offset, expected.len());
         assert!(peak < 3.0e-6, "peak {peak}");
+    }
+}
+
+#[test]
+fn native_flac_seek_preserves_every_sample_through_eos() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = generate_base_wav(dir.path(), "src.wav", 48000, 2);
+    let flac = dir.path().join("seek.flac");
+    transcode_fixture(
+        &src,
+        &flac,
+        &["-c:a", "flac", "-frame_size", "512", "-sample_fmt", "s32"],
+    );
+    let expected = decode_ffmpeg_oracle_raw(&flac, "s32le", "pcm_s32le");
+    let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &flac).unwrap();
+    for (target, backward, first) in [
+        (513, true, 512),
+        (1, false, 512),
+        (0, true, 0),
+        (1025, false, 1536),
+    ] {
+        reader
+            .seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(target),
+                time_base: Rational::new(1, 48000),
+                backward,
+            })
+            .unwrap();
+        let mut offset = first * 8;
+        while let Some(block) = reader.next_block().unwrap() {
+            assert_eq!(block.pts.get(), Some((offset / 8) as i64));
+            assert_eq!(block.format, SampleFormat::S32);
+            let data = block.planes[0].data();
+            assert!(expected[offset..].starts_with(data));
+            offset += data.len();
+        }
+        assert_eq!(offset, expected.len());
     }
 }

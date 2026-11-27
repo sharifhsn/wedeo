@@ -749,6 +749,7 @@ pub struct StsdEntry {
     pub height: u16,
     pub depth: u16,
     pub channel_count: u16,
+    pub channel_mask: Option<u32>,
     pub sample_size: u16,
     pub sample_rate: u32,
     pub avg_bitrate: i64,
@@ -769,6 +770,7 @@ impl StsdEntry {
             height: 0,
             depth: 24,
             channel_count: 0,
+            channel_mask: None,
             sample_size: 16,
             sample_rate: 0,
             avg_bitrate: 0,
@@ -1091,6 +1093,14 @@ fn parse_audio_sub_boxes(
                     opus_head.extend_from_slice(&out_gain.to_le_bytes());
                     opus_head.extend_from_slice(&dops[10..]);
                     entry.extradata = opus_head;
+                }
+            }
+            b"chan" if sub_payload >= 16 => {
+                let chan = read_bytes_vec(io, sub_payload as usize)?;
+                if chan[..4] == [0; 4]
+                    && u32::from_be_bytes(chan[4..8].try_into().unwrap()) == 0x10000
+                {
+                    entry.channel_mask = Some(u32::from_be_bytes(chan[8..12].try_into().unwrap()));
                 }
             }
             b"dfLa" if sub_payload > 4 => {

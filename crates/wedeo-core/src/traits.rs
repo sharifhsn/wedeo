@@ -123,6 +123,11 @@ pub trait Decoder: Send {
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>>;
     /// Reset internal decoder state (e.g. after seeking).
     fn flush(&mut self);
+    /// Number of encoded frames for which this decoder successfully checked
+    /// a frame CRC since opening. Decoders without a frame check report zero.
+    fn verified_frame_crcs(&self) -> u64 {
+        0
+    }
     fn health(&self) -> &StreamHealth;
 }
 

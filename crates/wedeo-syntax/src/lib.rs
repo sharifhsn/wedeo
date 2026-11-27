@@ -12,6 +12,8 @@ pub mod ac3;
 pub mod adpcm;
 #[cfg(feature = "alac")]
 pub mod alac;
+#[cfg(feature = "flac")]
+pub mod flac;
 pub mod raw;
 #[cfg(feature = "wavpack")]
 pub mod wavpack;

@@ -20,3 +20,4 @@ gpu-wgpu = ["wedeo/gpu-wgpu"]
 
 [dependencies]
 wedeo = { workspace = true, features = ["rav1d"] }
+sha2 = "0.10.9"

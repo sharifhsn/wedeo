@@ -31,6 +31,7 @@ pub struct TrackState {
     // Audio
     pub sample_rate: u32,
     pub channels: u16,
+    pub channel_mask: Option<u32>,
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     audio_frame_samples: u32,
@@ -312,7 +313,15 @@ impl Muxer for Mp4Muxer {
                         ap.channel_layout.nb_channels as u16,
                         (ap.bits_per_coded_sample as u16).max(16),
                         ap.bit_rate,
-                        if desc.codec_id == CodecId::Alac {
+                        if desc.codec_id == CodecId::Flac {
+                            if ap.extradata.starts_with(b"fLaC") {
+                                wedeo_syntax::flac::blocks(wedeo_syntax::flac::streaminfo(
+                                    &ap.extradata,
+                                )?)?
+                            } else {
+                                wedeo_syntax::flac::blocks(&ap.extradata)?
+                            }
+                        } else if desc.codec_id == CodecId::Alac {
                             wedeo_syntax::alac::magic_cookie(&ap.extradata)?.to_vec()
                         } else {
                             ap.extradata.clone()
@@ -342,6 +351,10 @@ impl Muxer for Mp4Muxer {
                 sar,
                 display_matrix,
                 sample_rate,
+                channel_mask: desc
+                    .params
+                    .audio()
+                    .and_then(|a| a.channel_layout.wav_channel_mask()),
                 channels,
                 bits_per_sample,
                 bit_rate,
@@ -447,6 +460,14 @@ impl Muxer for Mp4Muxer {
         }
         let duration = if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
+        } else if track.codec_id == CodecId::Flac {
+            // A terminal FLAC block can be shorter than one Matroska tick.
+            rescale_q(
+                i64::from(wedeo_syntax::flac::frame_samples(pkt.data.data())?),
+                Rational::new(1, track.sample_rate as i32),
+                track_tb,
+            )
+            .max(1) as u32
         } else if samples > 0 && pkt.time_base.is_valid() {
             // Matroska SimpleBlocks often omit duration. FFmpeg's demuxer
             // expresses the inferred duration in whole input ticks first.
@@ -516,7 +537,7 @@ impl Muxer for Mp4Muxer {
         } else {
             duration
         };
-        if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3) {
+        if matches!(track.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac) {
             if let Some(previous) = track.last_audio_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
                     .ok()
@@ -553,6 +574,21 @@ impl Muxer for Mp4Muxer {
         } else {
             payload
         };
+        if track.codec_id == CodecId::Flac {
+            for side in &pkt.side_data {
+                if let wedeo_core::SideData::NewExtradata(info) = side {
+                    let final_info = wedeo_syntax::flac::streaminfo(info.data())?;
+                    if let Some(dst) = track.extradata.get_mut(4..38) {
+                        dst.copy_from_slice(final_info);
+                    } else {
+                        return Err(Error::invalid_data(
+                            "mp4/muxer",
+                            "FLAC track is missing STREAMINFO",
+                        ));
+                    }
+                }
+            }
+        }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
         if self.fragmented {
@@ -757,7 +793,7 @@ fn audio_sample_clock(
 }
 
 fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
-    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3)
+    if matches!(desc.codec_id, CodecId::Aac | CodecId::Ac3 | CodecId::Flac)
         && desc.edit_list.is_empty()
         && let Some(audio) = desc.params.audio()
         && audio.sample_rate > 0

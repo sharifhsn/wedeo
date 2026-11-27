@@ -1,9 +1,65 @@
 use std::sync::Arc;
 
-use symphonia::core::audio::{AudioBufferRef, Signal};
+use symphonia::core::{
+    audio::{AudioBuffer, AudioBufferRef, Signal},
+    sample::Sample,
+};
 use wedeo_core::{
     AudioBlock, BufferPool, ChannelLayout, Rational, Result, SampleFormat, Timestamp,
 };
+
+/// Convert directly into a pooled packed plane. Hoist the channel lookup out
+/// of the sample loop, preserving the existing last-channel fallback.
+fn interleave<S: Sample, const N: usize>(
+    src: &AudioBuffer<S>,
+    channels: usize,
+    pool: &Arc<BufferPool>,
+    bytes: impl Fn(S) -> [u8; N],
+) -> Result<wedeo_core::Buffer> {
+    let count = src
+        .frames()
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(N))
+        .ok_or_else(|| wedeo_core::Error::invalid_data("audio", "decoded PCM size overflow"))?;
+    let mut buffer = pool.acquire_reused(count);
+    let output = buffer
+        .try_data_mut()
+        .ok_or_else(|| wedeo_core::Error::internal("audio", "output buffer is not writable"))?;
+    let words = output.as_chunks_mut::<N>().0;
+    let available = src.spec().channels.count();
+    if available == 0 && count != 0 {
+        return Err(wedeo_core::Error::invalid_data(
+            "audio",
+            "no decoded channels",
+        ));
+    }
+    if count != 0 {
+        match channels {
+            1 => {
+                for (dst, &value) in words.iter_mut().zip(src.chan(0)) {
+                    *dst = bytes(value);
+                }
+            }
+            2 => {
+                let left = src.chan(0);
+                let right = src.chan(1.min(available - 1));
+                for ((dst, &l), &r) in words.as_chunks_mut::<2>().0.iter_mut().zip(left).zip(right)
+                {
+                    *dst = [bytes(l), bytes(r)];
+                }
+            }
+            _ => {
+                for ch in 0..channels {
+                    let input = src.chan(ch.min(available - 1));
+                    for (dst, &value) in words[ch..].iter_mut().step_by(channels).zip(input) {
+                        *dst = bytes(value);
+                    }
+                }
+            }
+        }
+    }
+    Ok(buffer)
+}
 
 /// Convert a symphonia `AudioBufferRef` to a wedeo `AudioBlock`.
 ///
@@ -22,115 +78,48 @@ pub fn audio_buffer_to_block(
     let nb_channels = (channel_layout.nb_channels as usize)
         .max(spec_channels)
         .max(1);
-    let avail_channels = spec_channels.max(1);
     let nb_samples = buf.frames() as u32;
-
-    let (sample_format, data) = match buf {
-        AudioBufferRef::U8(b) => {
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    out.push(b.chan(ch.min(avail_channels - 1))[s]);
-                }
-            }
-            (SampleFormat::U8, out)
-        }
-        AudioBufferRef::U16(b) => {
-            // U16 -> S16 (subtract 0x8000) to match FFmpeg behavior
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 2);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    let v = b.chan(ch.min(avail_channels - 1))[s].wrapping_sub(0x8000) as i16;
-                    out.extend_from_slice(&v.to_ne_bytes());
-                }
-            }
-            (SampleFormat::S16, out)
-        }
-        AudioBufferRef::U24(b) => {
-            // U24 -> S32: subtract 0x800000, shift left 8
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 4);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    let v = b.chan(ch.min(avail_channels - 1))[s].0;
-                    let sample = v.wrapping_sub(0x800000) << 8;
-                    out.extend_from_slice(&sample.to_ne_bytes());
-                }
-            }
-            (SampleFormat::S32, out)
-        }
-        AudioBufferRef::U32(b) => {
-            // U32 -> S32: subtract 0x80000000
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 4);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    let v = b.chan(ch.min(avail_channels - 1))[s].wrapping_sub(0x8000_0000) as i32;
-                    out.extend_from_slice(&v.to_ne_bytes());
-                }
-            }
-            (SampleFormat::S32, out)
-        }
-        AudioBufferRef::S8(b) => {
-            // S8 stored as U8 with 128 offset in wedeo (FFmpeg u8 is unsigned 8-bit)
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    let v = (b.chan(ch.min(avail_channels - 1))[s] as i16 + 128) as u8;
-                    out.push(v);
-                }
-            }
-            (SampleFormat::U8, out)
-        }
-        AudioBufferRef::S16(b) => {
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 2);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    out.extend_from_slice(&b.chan(ch.min(avail_channels - 1))[s].to_ne_bytes());
-                }
-            }
-            (SampleFormat::S16, out)
-        }
-        AudioBufferRef::S24(b) => {
-            // S24 -> S32 with 8-bit left shift, matching FFmpeg's behavior
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 4);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    let v = b.chan(ch.min(avail_channels - 1))[s].0;
-                    let sample = (v as u32) << 8;
-                    out.extend_from_slice(&sample.to_ne_bytes());
-                }
-            }
-            (SampleFormat::S32, out)
-        }
-        AudioBufferRef::S32(b) => {
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 4);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    out.extend_from_slice(&b.chan(ch.min(avail_channels - 1))[s].to_ne_bytes());
-                }
-            }
-            (SampleFormat::S32, out)
-        }
-        AudioBufferRef::F32(b) => {
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 4);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    out.extend_from_slice(&b.chan(ch.min(avail_channels - 1))[s].to_ne_bytes());
-                }
-            }
-            (SampleFormat::F32, out)
-        }
-        AudioBufferRef::F64(b) => {
-            let mut out = Vec::with_capacity(nb_samples as usize * nb_channels * 8);
-            for s in 0..nb_samples as usize {
-                for ch in 0..nb_channels {
-                    out.extend_from_slice(&b.chan(ch.min(avail_channels - 1))[s].to_ne_bytes());
-                }
-            }
-            (SampleFormat::F64, out)
-        }
+    let (sample_format, plane) = match buf {
+        AudioBufferRef::U8(b) => (SampleFormat::U8, interleave(b, nb_channels, pool, |v| [v])?),
+        AudioBufferRef::S8(b) => (
+            SampleFormat::U8,
+            interleave(b, nb_channels, pool, |v| [(v as u8) ^ 128])?,
+        ),
+        AudioBufferRef::S16(b) => (
+            SampleFormat::S16,
+            interleave(b, nb_channels, pool, i16::to_ne_bytes)?,
+        ),
+        AudioBufferRef::U16(b) => (
+            SampleFormat::S16,
+            interleave(b, nb_channels, pool, |v| (v ^ 0x8000).to_ne_bytes())?,
+        ),
+        AudioBufferRef::S24(b) => (
+            SampleFormat::S32,
+            interleave(b, nb_channels, pool, |v| (v.0 << 8).to_ne_bytes())?,
+        ),
+        AudioBufferRef::U24(b) => (
+            SampleFormat::S32,
+            interleave(b, nb_channels, pool, |v| {
+                ((v.0 << 8) ^ 0x80000000).to_ne_bytes()
+            })?,
+        ),
+        AudioBufferRef::S32(b) => (
+            SampleFormat::S32,
+            interleave(b, nb_channels, pool, i32::to_ne_bytes)?,
+        ),
+        AudioBufferRef::U32(b) => (
+            SampleFormat::S32,
+            interleave(b, nb_channels, pool, |v| (v ^ 0x80000000).to_ne_bytes())?,
+        ),
+        AudioBufferRef::F32(b) => (
+            SampleFormat::F32,
+            interleave(b, nb_channels, pool, f32::to_ne_bytes)?,
+        ),
+        AudioBufferRef::F64(b) => (
+            SampleFormat::F64,
+            interleave(b, nb_channels, pool, f64::to_ne_bytes)?,
+        ),
     };
-
-    let plane = pool.acquire_from_slice(&data);
     let mut block = AudioBlock::new(
         vec![plane],
         nb_samples,

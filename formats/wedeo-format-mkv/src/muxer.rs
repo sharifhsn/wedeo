@@ -48,8 +48,10 @@ struct MuxTrackState {
     codec_id: CodecId,
     media_type: MediaType,
     sample_rate: u32,
+    fixed_audio_samples: u32,
     codec_delay_ticks: i64,
     nal_length_size: Option<u8>,
+    flac_info_offset: Option<u64>,
 }
 
 struct PendingCluster {
@@ -252,6 +254,7 @@ impl Muxer for MkvMuxer {
             };
 
             let mut entry = Vec::new();
+            let mut flac_info_offset = None;
             write_uint_element(&mut entry, TRACK_NUMBER, track_number);
             write_uint_element(&mut entry, TRACK_UID, track_uid);
             write_uint_element(&mut entry, TRACK_TYPE, u64::from(track_type));
@@ -429,14 +432,24 @@ impl Muxer for MkvMuxer {
                             "audio track sample_rate and channels must be non-zero",
                         ));
                     }
-                    if track.codec_id == CodecId::Ac3 && a.sample_rate > 0 {
+                    let fixed_samples = match track.codec_id {
+                        CodecId::Ac3 => 1536,
+                        CodecId::Flac => a.frame_size,
+                        _ => 0,
+                    };
+                    if fixed_samples > 0 && a.sample_rate > 0 {
                         write_uint_element(
                             &mut entry,
                             DEFAULT_DURATION,
-                            1_000_000_000u64 * 1536 / u64::from(a.sample_rate),
+                            1_000_000_000 * u64::from(fixed_samples) / u64::from(a.sample_rate),
                         );
                     }
-                    if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
+                    if track.codec_id == CodecId::Flac {
+                        let private =
+                            wedeo_syntax::flac::private_data(&a.extradata, &a.channel_layout)?;
+                        write_bytes_element(&mut entry, CODEC_PRIVATE, &private);
+                        flac_info_offset = Some((entry.len() - private.len() + 8) as u64);
+                    } else if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
                     if a.initial_padding > 0 {
@@ -489,12 +502,19 @@ impl Muxer for MkvMuxer {
             };
             write_master_element(&mut tracks_body, TRACK_ENTRY, &entry);
             self.tracks.push(MuxTrackState {
+                flac_info_offset: flac_info_offset
+                    .map(|offset| offset + (tracks_body.len() - entry.len()) as u64),
                 track_id: track.id,
                 track_number,
                 track_uid,
                 codec_id: track.codec_id,
                 media_type,
                 sample_rate,
+                fixed_audio_samples: match track.codec_id {
+                    CodecId::Ac3 => 1536,
+                    CodecId::Flac => track.params.audio().map_or(0, |a| a.frame_size),
+                    _ => 0,
+                },
                 codec_delay_ticks: crate::codec_delay_ticks(track, SEGMENT_TIME_BASE),
                 nal_length_size: match &track.params {
                     StreamParams::Video(v) if v.extradata.first() == Some(&1) => {
@@ -574,6 +594,11 @@ impl Muxer for MkvMuxer {
         self.tracks_rel_offset = Some(self.sink_pos - self.segment_data_start);
         let mut tracks_el = Vec::with_capacity(12 + tracks_body.len());
         write_master_element(&mut tracks_el, TRACKS, &tracks_body);
+        for t in &mut self.tracks {
+            if let Some(offset) = &mut t.flac_info_offset {
+                *offset += self.sink_pos + (tracks_el.len() - tracks_body.len()) as u64;
+            }
+        }
         self.write_raw(&tracks_el)?;
 
         // 7. Write Chapters if present
@@ -619,6 +644,7 @@ impl Muxer for MkvMuxer {
         let codec_id = self.tracks[track_idx].codec_id;
         let media_type = self.tracks[track_idx].media_type;
         let sample_rate = self.tracks[track_idx].sample_rate;
+        let fixed_samples = self.tracks[track_idx].fixed_audio_samples;
 
         // Matroska blocks carry PTS. Fall back to DTS or 0 if PTS is unknown.
         let raw_ts = if pkt.pts.is_known() {
@@ -669,6 +695,24 @@ impl Muxer for MkvMuxer {
             });
         }
 
+        if self.sink.is_seekable()
+            && let Some(offset) = self.tracks[track_idx].flac_info_offset
+        {
+            for side in &pkt.side_data {
+                if let SideData::NewExtradata(config) = side {
+                    let info = wedeo_syntax::flac::streaminfo(config.data())?;
+                    self.sink
+                        .seek(SeekFrom::Start(offset))
+                        .map_err(|e| Error::io("mkv/muxer", &e))?;
+                    self.sink
+                        .write_all(info)
+                        .map_err(|e| Error::io("mkv/muxer", &e))?;
+                    self.sink
+                        .seek(SeekFrom::Start(self.sink_pos))
+                        .map_err(|e| Error::io("mkv/muxer", &e))?;
+                }
+            }
+        }
         let payload_cow = normalize_packet_payload(
             codec_id,
             self.tracks[track_idx].nal_length_size,
@@ -706,8 +750,8 @@ impl Muxer for MkvMuxer {
         // use BlockGroup + Block; ordinary Video/Audio use compact SimpleBlock.
         let explicit_duration = dur_ticks > 0
             && (media_type == MediaType::Subtitle
-                || (codec_id == CodecId::Ac3 && sample_rate > 0 && {
-                    let interval = 1_536_000u64;
+                || (fixed_samples > 0 && sample_rate > 0 && {
+                    let interval = 1000 * u64::from(fixed_samples);
                     !(interval / u64::from(sample_rate)..=interval.div_ceil(u64::from(sample_rate)))
                         .contains(&(dur_ticks as u64))
                 }));

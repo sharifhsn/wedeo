@@ -24,6 +24,7 @@ pub mod codec_map;
 pub mod decoder;
 pub mod demuxer;
 pub mod error;
+mod flac;
 mod ima;
 mod ima4_encoder;
 pub(crate) mod io_bridge;
@@ -42,6 +43,7 @@ use wedeo_core::Registry;
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
     ac3::register(reg);
+    flac::register(reg);
     aifc::register(reg);
     reg.register_encoder(std::sync::Arc::new(ima4_encoder::Factory));
     wavpack::register(reg);

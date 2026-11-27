@@ -353,7 +353,8 @@ impl MkvDemuxer {
             ts.time_base = self.segment_time_base;
             if ts.default_duration_ticks > 0 {
                 // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks = if desc.codec_id == CodecId::Ac3 {
+                ts.default_duration_ticks = if matches!(desc.codec_id, CodecId::Ac3 | CodecId::Flac)
+                {
                     rescale_q(
                         ts.default_duration_ticks,
                         Rational::new(1, 1_000_000_000),
@@ -721,6 +722,12 @@ impl MkvDemuxer {
                 let mut a = AudioStreamParams::new(final_rate, sample_fmt, channel_layout);
                 a.frame_size = frame_size;
                 a.bits_per_coded_sample = bit_depth;
+                if codec_id == CodecId::Flac {
+                    let (rate, _, bits) = wedeo_syntax::flac::geometry(&codec_private)?;
+                    a.sample_rate = rate;
+                    a.bits_per_coded_sample = bits;
+                    a.channel_layout = wedeo_syntax::flac::layout(&codec_private)?;
+                }
                 if codec_delay_ns > 0 {
                     let round = if codec_id == CodecId::Ac3 {
                         500_000_000
@@ -1412,7 +1419,21 @@ impl MkvDemuxer {
             let mut pkt = Packet::new(buffer, track.track_id, track.time_base);
             pkt.pts = pts;
             pkt.dts = dts;
-            pkt.duration = per_frame_dur;
+            pkt.duration = if desc.codec_id == CodecId::Flac && per_frame_dur == 0 {
+                let a = desc
+                    .params
+                    .audio()
+                    .ok_or_else(|| Error::invalid_data("mkv/demuxer", "expected FLAC audio"))?;
+                wedeo_core::rescale_q_rnd(
+                    i64::from(wedeo_syntax::flac::frame_samples(payload)?),
+                    Rational::new(1, a.sample_rate as i32),
+                    track.time_base,
+                    Rounding::Down,
+                    false,
+                )
+            } else {
+                per_frame_dur
+            };
             pkt.pos = Some(block_pos);
             if is_keyframe && i == 0 {
                 pkt.flags |= PacketFlags::KEY;

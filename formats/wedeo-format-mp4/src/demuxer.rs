@@ -357,6 +357,18 @@ impl Mp4Demuxer {
                 if codec_id == CodecId::Ac3 && !stsd.extradata.is_empty() {
                     ap = wedeo_syntax::ac3::Config::from_dac3(&stsd.extradata)?.params();
                 }
+                if codec_id == CodecId::Flac {
+                    let (rate, _, bits) = wedeo_syntax::flac::geometry(&stsd.extradata)?;
+                    ap.sample_rate = rate;
+                    ap.bits_per_coded_sample = bits;
+                    ap.channel_layout = wedeo_syntax::flac::layout(&stsd.extradata)?;
+                    if let Some(mask) = stsd.channel_mask
+                        && mask.count_ones() == ap.channel_layout.nb_channels
+                        && mask & !0x3ffff == 0
+                    {
+                        ap.channel_layout = ChannelLayout::from_wav_channel_mask(mask);
+                    }
+                }
                 if codec_id == CodecId::AdpcmImaQt {
                     ap.frame_size = 64;
                     ap.block_align = 34 * u32::from(ch);

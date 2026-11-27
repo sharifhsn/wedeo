@@ -15,13 +15,15 @@ rustdct = "0.7.1"
 aifc = "0.7.0"
 audio-codec-algorithms = "0.8.1"
 wedeo-core.workspace = true
-wedeo-syntax = { workspace = true, default-features = false, features = ["ac3", "adpcm", "alac", "wavpack"] }
+wedeo-syntax = { workspace = true, default-features = false, features = ["ac3", "flac", "adpcm", "alac", "wavpack"] }
 symphonia = { version = "0.5.5", default-features = false, features = [
     "aac", "alac", "flac", "mp1", "mp2", "mp3", "pcm", "vorbis",
     "isomp4", "mkv", "ogg", "wav", "aiff", "caf", "adpcm", "opt-simd",
 ] }
 # Pure-Rust RFC 6716 / libopus 1.x implementation (zero C deps, radix KissFFT).
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
+oxideav-flac = "=0.0.12"
+flacenc = { version = "=0.5.1", default-features = false }
 oxideav-ac3 = "=0.0.11"
 oxideav-wavpack = "=0.0.4"
 oxideav-core = "0.1"

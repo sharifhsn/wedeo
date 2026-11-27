@@ -822,6 +822,16 @@ fn write_flac_entry(track: &TrackState) -> Vec<u8> {
     if !track.extradata.is_empty() {
         c.extend_from_slice(&full_box(b"dfLa", 0, 0, &track.extradata));
     }
+    if let Some(mask) = track.channel_mask
+        && Some(mask)
+            != wedeo_syntax::flac::native_layout(u32::from(track.channels)).wav_channel_mask()
+    {
+        let mut chan = Vec::new();
+        chan.extend_from_slice(&0x10000u32.to_be_bytes());
+        chan.extend_from_slice(&mask.to_be_bytes());
+        chan.extend_from_slice(&0u32.to_be_bytes());
+        c.extend_from_slice(&full_box(b"chan", 0, 0, &chan));
+    }
     mp4_box(b"fLaC", &c)
 }
 

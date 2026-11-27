@@ -80,7 +80,7 @@ pub(crate) fn extract_sample_trim(pkt: &Packet) -> (usize, usize) {
 /// Copy non-`SampleTrim` side data entries from a packet onto a decoded `AudioBlock`.
 pub(crate) fn propagate_non_trim_side_data(pkt: &Packet, block: &mut AudioBlock) {
     for sd in &pkt.side_data {
-        if !matches!(sd, SideData::SampleTrim { .. }) {
+        if !matches!(sd, SideData::SampleTrim { .. } | SideData::NewExtradata(_)) {
             block.side_data.push(sd.clone());
         }
     }
@@ -130,6 +130,7 @@ pub struct SymphoniaDecoderWrapper {
     inner: Backend,
     adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pending_packets: VecDeque<Packet>,
+    flac_checks: Option<u64>,
     drained: bool,
     pending_skip: usize,
     sample_rate: u32,
@@ -179,7 +180,9 @@ impl SymphoniaDecoderWrapper {
         }
 
         if !audio.extradata.is_empty() {
-            let config = if track.codec_id == CodecId::Alac {
+            let config = if track.codec_id == CodecId::Flac {
+                wedeo_syntax::flac::streaminfo(&audio.extradata)?
+            } else if track.codec_id == CodecId::Alac {
                 wedeo_syntax::alac::magic_cookie(&audio.extradata)?
             } else {
                 &audio.extradata
@@ -248,6 +251,7 @@ impl SymphoniaDecoderWrapper {
             inner,
             adpcm,
             pending_packets: VecDeque::new(),
+            flac_checks: (track.codec_id == CodecId::Flac).then_some(0),
             drained: false,
             pending_skip: 0,
             sample_rate: audio.sample_rate,
@@ -299,6 +303,27 @@ impl Decoder for SymphoniaDecoderWrapper {
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         while let Some(pkt) = self.pending_packets.pop_front() {
+            if let Some(count) = self.flac_checks.as_mut() {
+                let checked = pkt
+                    .data
+                    .data()
+                    .split_last_chunk::<2>()
+                    .map(|(body, end)| (u16::from_be_bytes(*end), crate::flac::crc16(body)));
+                if !checked.is_some_and(|(stored, actual)| stored == actual) {
+                    self.health.record(HealthEvent {
+                        track: pkt.track_id,
+                        pts: pkt.pts,
+                        byte_offset: pkt.pos,
+                        kind: HealthIssue::CorruptSyntax,
+                        detail: "invalid FLAC frame CRC-16",
+                    });
+                    if self.ctx.error_policy == ErrorPolicy::Strict {
+                        return Err(Error::corrupt("flac",checked.map_or_else(||"missing FLAC frame CRC-16".into(),|(stored,actual)|format!("FLAC frame CRC-16 mismatch: stored {stored:04x}, calculated {actual:04x}"))));
+                    }
+                    continue;
+                }
+                *count += 1;
+            }
             let raw_ts = pkt.pts.get().unwrap_or(0).max(0) as u64;
             let mut raw_dur = pkt.duration.max(0) as u64;
             let mut data = pkt.data.data().to_vec();
@@ -374,6 +399,24 @@ impl Decoder for SymphoniaDecoderWrapper {
             };
 
             let spec = decoded.spec();
+            // Strict verification must not retag the decoder's sample rate or
+            // duplicate/drop channels to reconcile contradictory track metadata.
+            if self.ctx.error_policy == ErrorPolicy::Strict
+                && ((self.sample_rate != 0 && self.sample_rate != spec.rate)
+                    || (self.channel_layout.nb_channels != 0
+                        && self.channel_layout.nb_channels as usize != spec.channels.count()))
+            {
+                return Err(Error::invalid_data(
+                    COMPONENT,
+                    format!(
+                        "decoded {} Hz / {} channels conflicts with track {} Hz / {} channels",
+                        spec.rate,
+                        spec.channels.count(),
+                        self.sample_rate,
+                        self.channel_layout.nb_channels
+                    ),
+                ));
+            }
             if self.channel_layout.nb_channels == 0 && spec.channels.count() > 0 {
                 self.channel_layout =
                     crate::channel_layout::channels_to_layout(spec.channels, spec.channels.count());
@@ -486,6 +529,9 @@ impl Decoder for SymphoniaDecoderWrapper {
         self.pending_skip = 0;
     }
 
+    fn verified_frame_crcs(&self) -> u64 {
+        self.flac_checks.unwrap_or(0)
+    }
     fn health(&self) -> &StreamHealth {
         &self.health
     }
@@ -664,6 +710,12 @@ impl DecoderFactory for SymphoniaDecoderFactory {
     }
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        if track.codec_id == CodecId::Flac
+            && let Some(ap) = track.params.audio()
+            && wedeo_syntax::flac::geometry(&ap.extradata)?.2 > 24
+        {
+            return Ok(Box::new(crate::flac::decoder::FullWidth::new(track, ctx)?));
+        }
         if track.codec_id == CodecId::Ac3 {
             return Ok(Box::new(crate::ac3::Ac3Decoder::new(track, ctx)));
         }

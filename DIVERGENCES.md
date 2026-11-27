@@ -478,3 +478,34 @@ and any preceding empty edits. The multitrack regression re-encodes two AAC
 tracks with distinct starts, copies the original AVC packets, and reopens the
 AC-3 presentation. It compares both track timelines and all packet clocks
 against FFmpeg. Arbitrary playlists of multiple nonempty edits remain open.
+
+## Lossless FLAC encoding, packet copy and verification
+
+The generic CLI encodes FLAC to standalone files, Matroska and MP4/MOV. It
+accepts file or stdin input and supports standalone FLAC on stdout. For example:
+
+```sh
+wedeo ffmpeg -i source.wav -c:a flac archive.flac
+wedeo ffmpeg -i archive.flac -c copy presentation.mp4
+wedeo inspect presentation.mp4 --decoded-proof --json
+```
+
+Integer PCM with 24- or 32-bit source precision retains its low bits. Wedeo
+preserves meaningful 32-bit values by default; FFmpeg 9.1's encoder requires
+experimental compliance for 32-bit FLAC. Floating-point audio is quantized to
+integer PCM. The 16- and 24-bit encoding path uses flacenc, as in the file-fed
+presentation helper. Full-width encoding uses signed 64-bit predictor
+arithmetic, Rice residuals, and constant/verbatim alternatives. Stereo side
+channels wider than 32 bits on input use the OxideAV decoder.
+
+Seekable outputs receive final STREAMINFO with the actual sample count and
+PCM MD5. A forward-only output may leave these fields unknown. MP4 carries
+STREAMINFO in a dfLa metadata block, and Matroska carries a FLAC header in its
+codec-private data. The muxers retain a terminal syncframe even when its
+duration rounds below one Matroska tick.
+
+The opt-in decoded proof reports actual pictures or sample frames per track,
+full-width integer PCM SHA-256, and the number of successful FLAC footer
+checks. It drains through EOF. The packet listing limit affects report
+formatting. See `scripts/check_flac.py` for independent waveform, checksum,
+packet-copy, metadata, speaker-layout and stream/EOF checks.

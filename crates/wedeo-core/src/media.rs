@@ -355,13 +355,21 @@ pub struct ReplayGain {
 /// Strictly typed side data attached to packets and decoded media units.
 #[derive(Debug, Clone)]
 pub enum SideData {
+    /// Updated codec initialization data accompanying an encoded packet.
+    NewExtradata(Buffer),
     DisplayMatrix([i32; 9]),
     MasteringDisplay(MasteringDisplayMeta),
-    ContentLightLevel { max_cll: u32, max_fall: u32 },
+    ContentLightLevel {
+        max_cll: u32,
+        max_fall: u32,
+    },
     Hdr10Plus(Buffer),
     DolbyVisionRpu(Buffer),
     IccProfile(Buffer),
-    SampleTrim { skip_start: u32, skip_end: u32 },
+    SampleTrim {
+        skip_start: u32,
+        skip_end: u32,
+    },
     ReplayGain(ReplayGain),
     ClosedCaptionsA53(Buffer),
 }

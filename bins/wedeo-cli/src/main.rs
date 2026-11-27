@@ -4,6 +4,7 @@
 //!
 //! Licensed under `LGPL-2.1-or-later`.
 
+mod decoded_proof;
 mod ffmpeg_compat;
 mod json;
 mod mcp;
@@ -172,6 +173,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
     let mut input: Option<String> = None;
     let mut level = InspectLevel::Container;
     let mut verify = false;
+    let mut decoded_proof = false;
     let mut max_packets: Option<usize> = None;
     let mut json_out = false;
 
@@ -180,7 +182,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: wedeo inspect [--level container|packets|gop|nal] [--verify] [--max-packets N] [--json] <input>"
+                    "Usage: wedeo inspect [--level container|packets|gop|nal] [--verify] [--decoded-proof] [--max-packets N] [--json] <input>"
                 );
                 return Ok(());
             }
@@ -190,6 +192,10 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
                 level = InspectLevel::parse(&v)?;
             }
             "--verify" => verify = true,
+            "--decoded-proof" => {
+                decoded_proof = true;
+                json_out = true;
+            }
             "--max-packets" => {
                 let v = next_val(args, &mut i, "--max-packets")?;
                 max_packets = Some(v.parse().map_err(|_| {
@@ -222,6 +228,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
         input: path,
         level,
         verify,
+        decoded_proof,
         max_packets,
     };
     let report = run_inspect(reg, &req)?;
@@ -882,6 +889,7 @@ mod tests {
                 input: audio_only_mkv.to_string_lossy().to_string(),
                 level: InspectLevel::Container,
                 verify: true,
+                decoded_proof: false,
                 max_packets: None,
             },
         )
@@ -1014,6 +1022,7 @@ mod tests {
                 input: out_smart.to_string_lossy().to_string(),
                 level: InspectLevel::Packets,
                 verify: true,
+                decoded_proof: false,
                 max_packets: None,
             },
         )

@@ -165,16 +165,32 @@ def main():
         run(args.oracle, "-v", "error", "-i", movie, "-map", "0", *options, again_ref)
         run(*cli, "ffmpeg", "-i", movie, *options, again)
         assert timing(again) == timing(again_ref)
+        def samples(path, index):
+            return array.array("h", subprocess.check_output([args.oracle, "-v", "error", "-xerror",
+                "-i", path, "-map", f"0:a:{index}", "-f", "s16le", "-"]))
         for index in range(2):
-            def samples(path):
-                return array.array("h", subprocess.check_output([args.oracle, "-v", "error", "-xerror",
-                    "-i", path, "-map", f"0:a:{index}", "-f", "s16le", "-"]))
-            actual, expected = samples(movie), samples(reference_movie)
+            actual, expected = samples(movie,index), samples(reference_movie,index)
             assert len(actual) == len(expected) and any(expected)
             power = sum(v*v for v in expected)
             error = sum((a-b)**2 for a,b in zip(actual, expected))
             assert error < power / 1000, (index, "encoded waveform alignment")
         print("Two AAC-to-AC-3 presentations matched packet clocks and decoded frame counts, with original AVC packets")
+
+        for ext in ("mp4","mkv"):
+            flac_out = Path(tmp) / ("lossless-audio." + ext)
+            flac_ref = Path(tmp) / ("lossless-reference." + ext)
+            run(args.oracle, "-v", "error", "-i", src, "-map", "0", "-c:v", "copy", "-c:a", "flac", flac_ref)
+            run(*cli, "ffmpeg", "-i", src, "-c:v", "copy", "-c:a", "flac", flac_out)
+            assert streams(flac_out)[0] == original[0]
+            def clocks_only(path):
+                return [(stream, [(p.get("pts"), p.get("dts"), p.get("duration")) for p in packets])
+                        for stream, packets in timing(path)]
+            assert clocks_only(flac_out) == clocks_only(flac_ref), ext
+            for index in range(2):
+                ref_pcm, wd_pcm = samples(flac_ref,index), samples(flac_out,index)
+                assert len(ref_pcm) == len(wd_pcm) and any(ref_pcm)
+                assert max(abs(a-b) for a,b in zip(ref_pcm,wd_pcm)) <= 1, (ext,index)
+        print("FLAC MP4 and Matroska kept both AAC presentations and all AVC packet payloads")
 
         check_adts(cli, src, Path(tmp))
         check_alac_copy(cli, src, Path(tmp), args.oracle)
