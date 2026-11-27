@@ -317,6 +317,40 @@ impl ChannelLayout {
         }
     }
 
+    /// Decode a native FFmpeg speaker mask, including speakers outside a WAVE bitmap.
+    /// Unknown positions keep the count without assigning them another speaker.
+    pub fn from_native_mask(mask: u64) -> Self {
+        use Channel::*;
+        let mut layout = Self::from_wav_channel_mask((mask & 0x3ffff) as u32);
+        for ch in [
+            StereoLeft,
+            StereoRight,
+            WideLeft,
+            WideRight,
+            SurroundDirectLeft,
+            SurroundDirectRight,
+            LowFrequency2,
+            TopSideLeft,
+            TopSideRight,
+            BottomFrontCenter,
+            BottomFrontLeft,
+            BottomFrontRight,
+            BinauralLeft,
+            BinauralRight,
+        ] {
+            if mask & (1u64 << ch as u8) != 0 {
+                layout.channels.push(ch);
+            }
+        }
+        if mask == 0 || layout.channels.len() != mask.count_ones() as usize {
+            Self::unspec(mask.count_ones())
+        } else {
+            layout.order = ChannelOrder::Native;
+            layout.nb_channels = mask.count_ones();
+            layout
+        }
+    }
+
     /// Return the FFmpeg canonical layout name if this matches a standard layout
     /// (`libavutil/channel_layout.c`).
     pub fn standard_name(&self) -> Option<&'static str> {

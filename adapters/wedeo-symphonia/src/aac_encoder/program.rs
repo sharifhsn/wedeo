@@ -50,7 +50,7 @@ impl Program {
                 "speaker assignments require an unsupported AAC program configuration",
             )
         };
-        let mask = layout.wav_channel_mask().ok_or_else(unsupported)?;
+        let mask = layout.wav_channel_mask().unwrap_or(0);
         let mut program = Self::default();
 
         // Preserve the ordinary backend's element sequence for indexed beds
@@ -95,12 +95,14 @@ impl Program {
                 (0, true, TopFrontCenter, None),
                 (0, true, TopFrontLeft, Some(TopFrontRight)),
                 (1, false, SideLeft, Some(SideRight)),
+                (1, true, TopSideLeft, Some(TopSideRight)),
                 (1, true, TopCenter, None),
                 (2, false, BackLeft, Some(BackRight)),
                 (2, false, BackCenter, None),
                 (2, true, TopBackLeft, Some(TopBackRight)),
                 (2, true, TopBackCenter, None),
                 (3, false, LowFrequency, None),
+                (3, false, LowFrequency2, None),
             ] {
                 let Some(i) = layout.channels.iter().position(|&ch| ch == left) else {
                     continue;
@@ -141,7 +143,7 @@ impl Program {
                         add(Added::Single(i));
                         add(Added::Single(j));
                     }
-                } else if left == LowFrequency {
+                } else if matches!(left, LowFrequency | LowFrequency2) {
                     add(Added::Lfe(i));
                 } else {
                     add(Added::Single(i));

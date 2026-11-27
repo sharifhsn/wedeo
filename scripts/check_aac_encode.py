@@ -14,9 +14,10 @@ from check_ac3 import run, sample_array
 
 def signal(n, rate, channels, lfe=None):
     rng = random.Random(77)
+    bass = lfe if isinstance(lfe, dict) else {lfe:61}
     return array.array("h", (
-        round(8500 * math.sin(i * math.tau * (61 if ch == lfe else 281 + ch * 137) / rate)
-              + (0 if ch == lfe else rng.randrange(-700, 701)))
+        round(8500 * math.sin(i * math.tau * bass.get(ch, 281 + ch * 137) / rate)
+              + (0 if ch in bass else rng.randrange(-700, 701)))
         for i in range(n) for ch in range(channels)))
 
 
@@ -123,6 +124,27 @@ def main():
                 print(layout, fmt, "decoded frames",len(actual)//ch,"source SNR",round(min(quality),1),
                       "decoder SNR",round(min(agreement),1),flush=True)
 
+        # An ordinary WAVE mask cannot name these extended speakers. Start
+        # from an independently encoded PCE and compare actual ordered planes.
+        for layout,ch,bass in [("7.2.3",12,{3:61,11:89}),("9.1.6",16,{3:61})]:
+            n = 12289
+            pcm = signal(n,48000,ch,bass)
+            run(*ref,"-f","s16le","-ar","48000","-ch_layout",layout,"-i","pipe:0",
+                "-c:a","aac","-f","mp4",reference,data=pcm.tobytes() if sys.byteorder=="little" else swapped(pcm))
+            decoded = read(reference)
+            run(native,"ffmpeg","-y","-i",reference,"-c:a","pcm_s16le",extracted)
+            actual = read(extracted)
+            assert len(decoded)==len(actual)==n*ch
+            assert min(snr(decoded[c::ch],actual[c::ch]) for c in range(ch))>70
+            for fmt in ("mp4","matroska","adts"):
+                run(native,"ffmpeg","-y","-i",reference,"-c:a","aac","-f",fmt,out)
+                meta,_ = clocks(out)
+                assert meta[0]["channel_layout"]==layout
+                raw = read(out)
+                start = 1024*ch if fmt=="adts" else 0
+                actual = raw[start:start+n*ch]
+                assert min(snr(decoded[c::ch],actual[c::ch]) for c in range(ch))>12
+        print("Extended PCE decode and six re-encodes passed")
         for layout,ch in [("mono",1),("5.1(side)",6),("2.1",3),("quad",4),("7.1",8)]:
             source(13017,48000,ch,layout,2 if layout=="2.1" else 3 if ch==6 else None)
             run(*ref,"-i",wav,"-c:a","aac","-aac_pce","1","-f","mp4",reference)

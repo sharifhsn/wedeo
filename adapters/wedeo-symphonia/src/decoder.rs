@@ -152,6 +152,11 @@ pub struct SymphoniaDecoderWrapper {
     health: StreamHealth,
 }
 
+enum DecodedPcm<'a> {
+    Planes(symphonia::core::audio::AudioBufferRef<'a>),
+    Packed(AudioBlock),
+}
+
 enum Backend {
     Mp2(Box<crate::mp2::Decode>),
     Vorbis(Box<crate::vorbis_decoder::Multi>),
@@ -251,12 +256,10 @@ impl SymphoniaDecoderWrapper {
             && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&audio.extradata)
             && crate::aac_decoder::AacDecoder::handles(&asc)
         {
-            let channels = sp
-                .channels
-                .ok_or_else(|| Error::unsupported("aac", "unknown channel assignments"))?;
             Backend::Aac(Box::new(crate::aac_decoder::AacDecoder::new(
                 &audio.extradata,
-                symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
+                audio.sample_rate,
+                audio.channel_layout.clone(),
             )?))
         } else if track.codec_id == CodecId::AdpcmImaQt {
             let channels = sp
@@ -424,12 +427,14 @@ impl Decoder for SymphoniaDecoderWrapper {
 
             let extended_aac = matches!(self.inner, Backend::Aac(_));
             let decoded = match &mut self.inner {
-                Backend::Mp2(decoder) => decoder.decode(&sym_pkt),
-                Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()),
-                Backend::Aac(decoder) => decoder.decode(sym_pkt.buf()),
-                Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
-                Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
-                Backend::Symphonia(decoder) => decoder.decode(&sym_pkt),
+                Backend::Mp2(decoder) => decoder.decode(&sym_pkt).map(DecodedPcm::Planes),
+                Backend::Vorbis(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
+                Backend::Aac(decoder) => decoder
+                    .decode(sym_pkt.buf(), &self.ctx.pool)
+                    .map(DecodedPcm::Packed),
+                Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
+                Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()).map(DecodedPcm::Planes),
+                Backend::Symphonia(decoder) => decoder.decode(&sym_pkt).map(DecodedPcm::Planes),
             };
             let decoded = match decoded {
                 Ok(buf) => buf,
@@ -454,50 +459,66 @@ impl Decoder for SymphoniaDecoderWrapper {
                 }
             };
 
-            let spec = decoded.spec();
-            // Strict verification must not retag the decoder's sample rate or
-            // duplicate/drop channels to reconcile contradictory track metadata.
-            if self.ctx.error_policy == ErrorPolicy::Strict
-                && ((self.sample_rate != 0 && self.sample_rate != spec.rate)
-                    || (self.channel_layout.nb_channels != 0
-                        && self.channel_layout.nb_channels as usize != spec.channels.count()))
-            {
-                return Err(Error::invalid_data(
-                    COMPONENT,
-                    format!(
-                        "decoded {} Hz / {} channels conflicts with track {} Hz / {} channels",
-                        spec.rate,
-                        spec.channels.count(),
-                        self.sample_rate,
-                        self.channel_layout.nb_channels
-                    ),
-                ));
-            }
-            if self.channel_layout.nb_channels == 0 && spec.channels.count() > 0 {
-                self.channel_layout =
-                    crate::channel_layout::channels_to_layout(spec.channels, spec.channels.count());
-            }
-            let effective_sr = if self.sample_rate > 0 {
-                self.sample_rate
-            } else {
-                spec.rate
-            };
             let effective_tb = if pkt.time_base.is_valid() {
                 pkt.time_base
             } else {
                 self.track_time_base
             };
 
-            let mut block = audio_buffer_to_block(
-                &decoded,
-                effective_sr,
-                self.channel_layout.clone(),
-                pkt.pts,
-                pkt.duration,
-                effective_tb,
-                &self.ctx.pool,
-            )?;
-
+            let mut block = match decoded {
+                DecodedPcm::Packed(mut audio) => {
+                    crate::sample_format::set_packet_time(
+                        &mut audio,
+                        pkt.pts,
+                        pkt.duration,
+                        effective_tb,
+                    );
+                    audio
+                }
+                DecodedPcm::Planes(decoded) => {
+                    let spec = decoded.spec();
+                    // Strict verification must not retag the decoder's sample rate or
+                    // duplicate/drop channels to reconcile contradictory track metadata.
+                    if self.ctx.error_policy == ErrorPolicy::Strict
+                        && ((self.sample_rate != 0 && self.sample_rate != spec.rate)
+                            || (self.channel_layout.nb_channels != 0
+                                && self.channel_layout.nb_channels as usize
+                                    != spec.channels.count()))
+                    {
+                        return Err(Error::invalid_data(
+                            COMPONENT,
+                            format!(
+                                "decoded {} Hz / {} channels conflicts with track {} Hz / {} channels",
+                                spec.rate,
+                                spec.channels.count(),
+                                self.sample_rate,
+                                self.channel_layout.nb_channels
+                            ),
+                        ));
+                    }
+                    if self.channel_layout.nb_channels == 0 && spec.channels.count() > 0 {
+                        self.channel_layout = crate::channel_layout::channels_to_layout(
+                            spec.channels,
+                            spec.channels.count(),
+                        );
+                    }
+                    let effective_sr = if self.sample_rate > 0 {
+                        self.sample_rate
+                    } else {
+                        spec.rate
+                    };
+                    audio_buffer_to_block(
+                        &decoded,
+                        effective_sr,
+                        self.channel_layout.clone(),
+                        pkt.pts,
+                        pkt.duration,
+                        effective_tb,
+                        &self.ctx.pool,
+                    )?
+                }
+            };
+            let effective_sr = block.sample_rate;
             if self.alac_reorder && block.nb_samples != 0 {
                 // Symphonia names ALAC surrounds as side speakers. At 7/8
                 // channels its packed order also differs from alac_data.c.

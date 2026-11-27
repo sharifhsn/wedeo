@@ -85,12 +85,12 @@ pub mod aot {
 }
 
 /// Use the decoder's element routing to describe exactly the PCM ordering
-/// it emits. For layouts beyond WAVE's supported speaker bits retain the count.
+/// it emits, including elevated and second-LFE positions beyond a WAVE mask.
 fn coded_layout(map: Vec<rusty_aac::decode::layout::Tag>) -> ChannelLayout {
     let output = rusty_aac::decode::layout::OutputConfig::configure(map, false);
     let n = output.channels() as u32;
-    if output.mask & !0x3ffff == 0 && output.mask.count_ones() == n {
-        ChannelLayout::from_wav_channel_mask(output.mask as u32)
+    if output.mask.count_ones() == n {
+        ChannelLayout::from_native_mask(output.mask)
     } else {
         ChannelLayout::unspec(n)
     }

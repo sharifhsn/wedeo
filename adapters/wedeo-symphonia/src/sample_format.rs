@@ -127,17 +127,25 @@ pub fn audio_buffer_to_block(
         sample_rate,
         channel_layout,
     );
+    set_packet_time(&mut block, pts, pkt_duration, time_base);
+    Ok(block)
+}
+
+pub(crate) fn set_packet_time(
+    block: &mut AudioBlock,
+    pts: Timestamp,
+    pkt_duration: i64,
+    time_base: Rational,
+) {
     block.pts = pts;
     block.duration = if pkt_duration > 0 {
         pkt_duration
     } else {
-        nb_samples as i64
+        i64::from(block.nb_samples)
     };
     block.time_base = if time_base.is_valid() {
         time_base
     } else {
-        Rational::new(1, sample_rate.max(1) as i32)
+        Rational::new(1, block.sample_rate.max(1) as i32)
     };
-
-    Ok(block)
 }

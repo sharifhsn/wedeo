@@ -1,16 +1,16 @@
 //! AAC profiles and speaker configurations outside Symphonia’s mono/stereo LC decoder.
 use rusty_aac::{config::StreamConfig, decode::Decoder};
-use symphonia::core::{
-    audio::{AsAudioBufferRef, AudioBuffer, AudioBufferRef, Signal, SignalSpec},
-    errors::{Result, decode_error},
-};
+use std::sync::Arc;
+use symphonia::core::errors::{Result, decode_error};
+use wedeo_core::{AudioBlock, BufferPool, ChannelLayout, SampleFormat};
 use wedeo_syntax::aac::{AudioSpecificConfig, aot};
 
 pub(crate) struct AacDecoder {
     config: StreamConfig,
     explicit_mono_sbr: bool,
     decoder: Option<Decoder>,
-    pcm: AudioBuffer<f32>,
+    rate: u32,
+    layout: ChannelLayout,
 }
 impl AacDecoder {
     pub fn handles(asc: &AudioSpecificConfig) -> bool {
@@ -26,8 +26,8 @@ impl AacDecoder {
         }
     }
 
-    pub fn new(asc: &[u8], spec: SignalSpec) -> wedeo_core::Result<Self> {
-        let explicit_mono_sbr = spec.channels.count() == 1
+    pub fn new(asc: &[u8], rate: u32, layout: ChannelLayout) -> wedeo_core::Result<Self> {
+        let explicit_mono_sbr = layout.nb_channels == 1
             && wedeo_syntax::aac::parse_audio_specific_config(asc).is_ok_and(|a| {
                 a.ext_object_type == aot::SBR && a.sbr != Some(false) && a.ps == Some(false)
             });
@@ -45,13 +45,14 @@ impl AacDecoder {
             config,
             explicit_mono_sbr,
             decoder: Some(decoder),
-            pcm: AudioBuffer::new(1024, spec),
+            rate,
+            layout,
         })
     }
     pub fn reset(&mut self) {
         self.decoder = None;
     }
-    pub fn decode(&mut self, data: &[u8]) -> Result<AudioBufferRef<'_>> {
+    pub fn decode(&mut self, data: &[u8], pool: &Arc<BufferPool>) -> Result<AudioBlock> {
         if self.decoder.is_none() {
             self.decoder = Some(
                 Decoder::with_stream_config(self.config.clone())
@@ -65,7 +66,7 @@ impl AacDecoder {
             .decode(data, None)
             .map_err(|_| symphonia::core::errors::Error::DecodeError("invalid AAC access unit"))?;
         let channels = usize::from(block.channels);
-        let output_channels = self.pcm.spec().channels.count();
+        let output_channels = self.layout.nb_channels as usize;
         // rusty_aac 2.3 represents both an absent PS flag and an explicit
         // false flag as false. For the latter its extra channel must be an
         // exact duplicate before we can expose one channel losslessly.
@@ -77,7 +78,7 @@ impl AacDecoder {
                 .0
                 .iter()
                 .all(|v| v[0] == v[1]);
-        if channels != output_channels && !duplicate || block.sample_rate != self.pcm.spec().rate {
+        if channels != output_channels && !duplicate || block.sample_rate != self.rate {
             return symphonia::core::errors::unsupported_error(
                 "AAC decoded rate or speaker layout changed",
             );
@@ -86,21 +87,29 @@ impl AacDecoder {
             return decode_error("AAC decoder returned incomplete interleaved PCM");
         }
         let frames = block.samples.len() / channels;
-        if frames > self.pcm.capacity() {
-            self.pcm = AudioBuffer::new(frames as u64, *self.pcm.spec());
+        // The decoder already emits packed native-order floats. Converting via
+        // Symphonia's narrower speaker mask would lose elevated side channels.
+        let mut pcm = pool.acquire_reused(frames * output_channels * 4);
+        let dst = pcm
+            .try_data_mut()
+            .ok_or(symphonia::core::errors::Error::DecodeError(
+                "shared AAC output buffer",
+            ))?;
+        let step = if duplicate { 2 } else { 1 };
+        for (out, value) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(block.samples.iter().step_by(step))
+        {
+            *out = value.to_ne_bytes();
         }
-        self.pcm.clear();
-        self.pcm.render_reserved(Some(frames));
-        for ch in 0..output_channels {
-            for (out, input) in self
-                .pcm
-                .chan_mut(ch)
-                .iter_mut()
-                .zip(block.samples.iter().skip(ch).step_by(channels))
-            {
-                *out = *input;
-            }
-        }
-        Ok(self.pcm.as_audio_buffer_ref())
+        Ok(AudioBlock::new(
+            vec![pcm],
+            frames as u32,
+            SampleFormat::F32,
+            self.rate,
+            self.layout.clone(),
+        ))
     }
 }
