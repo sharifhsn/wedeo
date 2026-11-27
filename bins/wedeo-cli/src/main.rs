@@ -9,6 +9,7 @@ mod audio_layout;
 mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;
+mod flac_output;
 mod frame_rgb24;
 mod input_clock;
 mod json;

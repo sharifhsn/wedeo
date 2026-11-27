@@ -703,7 +703,7 @@ impl PolyphaseResampler {
     }
 
     /// Compute how many output samples can be drained right now (clamped to `max_out`).
-    fn available_out_samples(&self, max_out: usize) -> usize {
+    pub(crate) fn available_out_samples(&self, max_out: usize) -> usize {
         if !self.started || max_out == 0 {
             return 0;
         }

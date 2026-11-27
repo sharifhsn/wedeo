@@ -31,6 +31,7 @@ mod eac3;
 mod encoder_clock;
 pub mod error;
 mod flac;
+pub use flac::encoder as flac_encoder;
 mod ima;
 pub(crate) mod io_bridge;
 pub mod metadata;

@@ -2134,6 +2134,7 @@ fn build_transcode_graph(
     let mut mux_inputs: Vec<PortContract> = Vec::new();
     let mut pending_mux_edges: Vec<(NodeId, usize)> = Vec::new();
 
+    let mut flac_blocks = Vec::new();
     let mut seen_video = false;
     let mut seen_audio = false;
     let pool = BufferPool::new();
@@ -2488,7 +2489,7 @@ fn build_transcode_graph(
                 } else {
                     dst_layout
                 };
-                let dst_fmt = if matches!(out_codec_id, CodecId::Flac | CodecId::Alac)
+                let mut dst_fmt = if matches!(out_codec_id, CodecId::Flac | CodecId::Alac)
                     && ap.format.packed() == SampleFormat::S32
                     && (1..=16).contains(&ap.bits_per_coded_sample)
                 {
@@ -2502,8 +2503,60 @@ fn build_transcode_graph(
                 } else {
                     dst_layout
                 };
-                let enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
+                let mut enc_contract = AudioContract::new(dst_fmt, dst_sr, dst_layout.clone());
 
+                let mut cur_node = if src.decoded {
+                    n_demux
+                } else {
+                    let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
+                        Error::not_found(
+                            "transcode",
+                            format!("no decoder for '{}'", in_track.codec_id.name()),
+                        )
+                    })?;
+                    let mut ctx = CodecContext::new(Arc::clone(&pool));
+                    ctx.error_policy = policy;
+                    let decoder = dec_factory.open(in_track, ctx)?;
+                    let n_dec = builder.add_sample_clocked_decoder(
+                        decoder,
+                        in_pkt_contract,
+                        dec_contract.clone(),
+                    );
+                    builder.connect(n_demux, in_port, n_dec, 0)?;
+                    n_dec
+                };
+                if let Some(clip) = src.input_clip {
+                    let n = builder.add_audio_filter(
+                        "trim_audio_input",
+                        dec_contract.clone(),
+                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
+                    )?;
+                    builder.connect(cur_node, 0, n, 0)?;
+                    cur_node = n;
+                }
+                let mut filtered_format = ap.format;
+                if let Some(expr) = filter {
+                    let (node, contract) = crate::audio_filters::attach(
+                        &mut builder,
+                        cur_node,
+                        ap,
+                        std::slice::from_ref(&enc_contract),
+                        expr,
+                        req.output_audio_clip
+                            .and_then(|clip| clip.end.get())
+                            .filter(|&n| n < i64::MAX / 2)
+                            .map(|n| n as f64 / 1_000_000.),
+                        &pool,
+                    )?;
+                    cur_node = node;
+                    filtered_format = contract.format;
+                    if matches!(out_codec_id, CodecId::Flac | CodecId::Alac)
+                        && filtered_format.packed() != ap.format.packed()
+                    {
+                        dst_fmt = compatible_audio_encoder_format(out_codec_id, filtered_format);
+                        enc_contract.format = dst_fmt;
+                    }
+                }
                 let mut out_ap = AudioStreamParams::new(dst_sr, dst_fmt, dst_layout);
                 out_ap.bit_rate = requested_bitrate.unwrap_or(ap.bit_rate);
                 let aac_config;
@@ -2616,11 +2669,13 @@ fn build_transcode_graph(
                     };
                 }
 
+                let flac_config;
+                let mut enc_factory = enc_factory;
                 if out_codec_id == CodecId::Flac {
                     out_ap.bits_per_coded_sample = match dst_fmt {
                         SampleFormat::S16 => 16,
-                        _ if ap.format.packed() == SampleFormat::F32
-                            || ap.format.packed() == SampleFormat::F64
+                        _ if filtered_format.packed() == SampleFormat::F32
+                            || filtered_format.packed() == SampleFormat::F64
                             || matches!(
                                 in_track.codec_id,
                                 CodecId::PcmS24le | CodecId::PcmS24be
@@ -2631,28 +2686,26 @@ fn build_transcode_graph(
                         }
                         _ => 32,
                     };
-                    out_ap.frame_size = wedeo::syntax::flac::encoder_block_size(
-                        dst_sr,
-                        out_ap.bits_per_coded_sample,
-                        if dst_sr != ap.sample_rate {
-                            0
-                        } else if !src.decoded
-                            && filter.is_none()
-                            && src.input_clip.is_none()
-                            && req.output_audio_clip.is_none()
-                            && trim_clip.is_none()
-                            && in_track
-                                .edit_list
-                                .iter()
-                                .all(|e| e.media_time.get().unwrap_or(0) == 0)
-                        {
-                            // fftools seeds a fixed-frame encoder from the first
-                            // filtered frame. Untrimmed PCM has one block per packet.
+                    out_ap.frame_size =
+                        crate::flac_output::frame_size(&req.codec_options, out_id.0, ordinal)?;
+                    if out_ap.frame_size == 0 {
+                        let hint = if dst_sr == ap.sample_rate {
                             in_track.first_pcm_packet_samples.unwrap_or(ap.frame_size)
                         } else {
-                            ap.frame_size
-                        },
-                    );
+                            0
+                        };
+                        out_ap.frame_size = wedeo::syntax::flac::encoder_block_size(
+                            dst_sr,
+                            out_ap.bits_per_coded_sample,
+                            hint,
+                        );
+                        let choice = Arc::new(std::sync::OnceLock::new());
+                        flac_config = wedeo::codecs::symphonia::flac_encoder::Factory {
+                            first_block: Some(choice.clone()),
+                        };
+                        flac_blocks.push((out_id, choice));
+                        enc_factory = &flac_config;
+                    }
                 }
                 // The encoder emits on the output sample clock. Carrying a
                 // Matroska input's millisecond clock here rounds the MP4 edit.
@@ -2708,50 +2761,6 @@ fn build_transcode_graph(
                 }
                 let enc_pkt_contract = encoded_packet_contract(&out_fmt, out_codec_id, extradata);
 
-                let mut cur_node = if src.decoded {
-                    n_demux
-                } else {
-                    let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
-                        Error::not_found(
-                            "transcode",
-                            format!("no decoder for '{}'", in_track.codec_id.name()),
-                        )
-                    })?;
-                    let mut ctx = CodecContext::new(Arc::clone(&pool));
-                    ctx.error_policy = policy;
-                    let decoder = dec_factory.open(in_track, ctx)?;
-                    let n_dec = builder.add_sample_clocked_decoder(
-                        decoder,
-                        in_pkt_contract,
-                        dec_contract.clone(),
-                    );
-                    builder.connect(n_demux, in_port, n_dec, 0)?;
-                    n_dec
-                };
-                if let Some(clip) = src.input_clip {
-                    let n = builder.add_audio_filter(
-                        "trim_audio_input",
-                        dec_contract.clone(),
-                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
-                    )?;
-                    builder.connect(cur_node, 0, n, 0)?;
-                    cur_node = n;
-                }
-                if let Some(expr) = filter {
-                    cur_node = crate::audio_filters::attach(
-                        &mut builder,
-                        cur_node,
-                        ap,
-                        std::slice::from_ref(&enc_contract),
-                        expr,
-                        req.output_audio_clip
-                            .and_then(|clip| clip.end.get())
-                            .filter(|&n| n < i64::MAX / 2)
-                            .map(|n| n as f64 / 1_000_000.),
-                        &pool,
-                    )?
-                    .0;
-                }
                 let output_clip = if src.input_clip.is_some() || req.output_audio_clip.is_some() {
                     req.output_audio_clip
                 } else {
@@ -2836,6 +2845,7 @@ fn build_transcode_graph(
     } else {
         muxer_factory.create(sink)?
     };
+    let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
 

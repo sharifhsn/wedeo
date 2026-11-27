@@ -303,9 +303,7 @@ impl AudioOpList {
             .format(dst.format)
             .sample_rate(dst.sample_rate)
             .channels(dst.channel_layout);
-        if let Some(fs) = dst.frame_size {
-            builder = builder.reframe(fs);
-        }
+        builder.dst_frame_size = dst.frame_size;
         builder.build()
     }
 

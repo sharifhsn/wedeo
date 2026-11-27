@@ -984,6 +984,9 @@ impl CompiledAudioOps {
 
         if let Some(resampler) = &mut self.resampler {
             resampler.flush();
+            if self.reframe_size.is_none() {
+                return self.drain_resampled_frame(&[], pool, out);
+            }
         }
         while self.resampler.is_some() {
             let drained = drain_resampler_into_slab(
@@ -1220,10 +1223,57 @@ impl CompiledAudioOps {
                 chunk,
                 &mut self.slabs,
             )?;
-            self.run_slabs_on_chunk(chunk, side_data, pool, out)?;
+            if let Some(resampler) = &mut self.resampler
+                && self.reframe_size.is_none()
+            {
+                // swr_convert returns one logical frame for the input frame.
+                // Internal SIMD slabs must not change the encoder block size.
+                let in_b = self.pre_rematrix.apply(&mut self.slabs, chunk);
+                push_slab_to_resampler(resampler, &self.slabs, in_b, chunk)?;
+            } else {
+                self.run_slabs_on_chunk(chunk, side_data, pool, out)?;
+            }
             offset += chunk;
         }
+        if self.reframe_size.is_none() && self.resampler.is_some() {
+            self.drain_resampled_frame(side_data, pool, out)?;
+        }
         Ok(())
+    }
+
+    fn drain_resampled_frame(
+        &mut self,
+        side_data: &[SideData],
+        pool: &Arc<BufferPool>,
+        out: &mut Vec<AudioBlock>,
+    ) -> Result<()> {
+        loop {
+            let available = self
+                .resampler
+                .as_ref()
+                .unwrap()
+                .available_out_samples(i32::MAX as usize);
+            if available == 0 {
+                return Ok(());
+            }
+            let mut planes = self.allocate_output(available, pool);
+            let mut offset = 0;
+            while offset < available {
+                let count = drain_resampler_into_slab(
+                    self.resampler.as_mut().unwrap(),
+                    &mut self.slabs,
+                    (available - offset).min(AUDIO_SLAB_SAMPLES),
+                )?;
+                if count == 0 {
+                    return Err(Error::internal("audio_chain", "short resampler drain"));
+                }
+                let in_b = self.post_rematrix.apply(&mut self.slabs, count);
+                let clipped = self.pack_buffers(in_b, count, &mut planes, offset);
+                record_clipping(&mut self.health, self.last_pts, clipped);
+                offset += count;
+            }
+            self.emit_output(planes, available, side_data, out);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1,0 +1,178 @@
+//! Wait for each FLAC encoder's first filtered frame before writing STREAMINFO.
+use std::sync::{Arc, OnceLock};
+use wedeo::core::*;
+
+pub(crate) type BlockChoices = Vec<(TrackId, Arc<OnceLock<u32>>)>;
+
+fn option<'a>(
+    opts: &'a [(String, String)],
+    key: &str,
+    stream: u32,
+    kind: &str,
+    ordinal: usize,
+) -> Option<&'a str> {
+    let index = format!("{key}:{stream}");
+    let media = format!("{key}:{kind}");
+    let specific = format!("{media}:{ordinal}");
+    opts.iter()
+        .rev()
+        .find(|(k, _)| k == key || k == &index || k == &media || k == &specific)
+        .map(|(_, s)| s.as_str())
+}
+
+pub(crate) fn frame_size(opts: &[(String, String)], stream: u32, ordinal: usize) -> Result<u32> {
+    let Some(size) = option(opts, "frame_size", stream, "a", ordinal) else {
+        return Ok(0);
+    };
+    size.parse()
+        .ok()
+        .filter(|&n| n == 0 || (16..=65535).contains(&n))
+        .ok_or_else(|| {
+            Error::invalid_argument(
+                "flac",
+                "frame_size must be zero (automatic) or 16 through 65535",
+            )
+        })
+}
+
+struct QueueLimit {
+    packets: usize,
+    bytes: usize,
+    capacity: usize,
+    max_packets: usize,
+    threshold: usize,
+}
+impl QueueLimit {
+    fn add(&mut self, bytes: usize) -> Result<()> {
+        self.bytes = self.bytes.saturating_add(bytes);
+        // ffmpeg_sched.c applies the byte threshold when growing a stream's FIFO.
+        if self.packets == self.capacity {
+            let next = self.capacity.saturating_mul(2);
+            self.capacity = if self.bytes > self.threshold {
+                next.min(self.max_packets)
+            } else {
+                next
+            };
+            if self.capacity <= self.packets {
+                return Err(Error::invalid_data(
+                    "flac",
+                    "too many packets buffered for output stream before its header was ready",
+                ));
+            }
+        }
+        self.packets += 1;
+        Ok(())
+    }
+}
+
+pub(crate) fn muxer(
+    inner: Box<dyn Muxer>,
+    choices: BlockChoices,
+    header: &ContainerHeader,
+    opts: &[(String, String)],
+) -> Result<Box<dyn Muxer>> {
+    if choices.is_empty() {
+        return Ok(inner);
+    }
+    let mut limits = Vec::new();
+    for (i, t) in header.tracks.iter().enumerate() {
+        let kind = match t.params.media_type() {
+            MediaType::Video => "v",
+            MediaType::Audio => "a",
+            MediaType::Subtitle => "s",
+            _ => "d",
+        };
+        let ordinal = header.tracks[..i]
+            .iter()
+            .filter(|other| other.params.media_type() == t.params.media_type())
+            .count();
+        let number = |name: &str, default| -> Result<usize> {
+            option(opts, name, i as u32, kind, ordinal).map_or(Ok(default), |v| {
+                v.parse::<u32>()
+                    .ok()
+                    .filter(|&n| n <= i32::MAX as u32)
+                    .map(|n| n as usize)
+                    .ok_or_else(|| Error::invalid_argument("mux", format!("invalid {name}: {v}")))
+            })
+        };
+        limits.push((
+            t.id,
+            QueueLimit {
+                packets: 0,
+                bytes: 0,
+                capacity: 8,
+                max_packets: number("max_muxing_queue_size", 128)?,
+                threshold: number("muxing_queue_data_threshold", 50 * 1024 * 1024)?,
+            },
+        ));
+    }
+    Ok(Box::new(Writer {
+        inner,
+        choices,
+        header: None,
+        pending: Vec::new(),
+        limits,
+    }))
+}
+struct Writer {
+    inner: Box<dyn Muxer>,
+    choices: BlockChoices,
+    header: Option<ContainerHeader>,
+    pending: Vec<Packet>,
+    limits: Vec<(TrackId, QueueLimit)>,
+}
+impl Writer {
+    fn start(&mut self) -> Result<()> {
+        if let Some(mut header) = self.header.take() {
+            for (id, choice) in &self.choices {
+                let track = header
+                    .tracks
+                    .iter_mut()
+                    .find(|t| t.id == *id)
+                    .ok_or_else(|| Error::internal("flac", "missing encoder track"))?;
+                let StreamParams::Audio(a) = &mut track.params else {
+                    return Err(Error::internal("flac", "missing audio parameters"));
+                };
+                a.frame_size = choice.get().copied().unwrap_or(a.frame_size);
+                let size = (a.frame_size as u16).to_be_bytes();
+                // The native encoder supplies a bare 34-byte STREAMINFO.
+                let block_sizes = a
+                    .extradata
+                    .get_mut(..4)
+                    .ok_or_else(|| Error::invalid_data("flac", "missing STREAMINFO"))?;
+                block_sizes.copy_from_slice(&[size[0], size[1], size[0], size[1]]);
+            }
+            self.inner.write_header(&header)?;
+            for p in std::mem::take(&mut self.pending) {
+                self.inner.write_packet(&p)?;
+            }
+        }
+        Ok(())
+    }
+}
+impl Muxer for Writer {
+    fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
+        self.header = Some(header.clone());
+        Ok(())
+    }
+    fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        if self.header.is_some() {
+            if self.choices.iter().any(|(_, c)| c.get().is_none()) {
+                let (_, limit) = self
+                    .limits
+                    .iter_mut()
+                    .find(|(id, _)| *id == packet.track_id)
+                    .ok_or_else(|| Error::internal("mux", "unknown output track"))?;
+                limit.add(packet.len())?;
+                self.pending.push(packet.clone());
+                return Ok(());
+            }
+            self.start()?;
+        }
+        self.inner.write_packet(packet)
+    }
+    fn finalize(mut self: Box<Self>) -> Result<()> {
+        self.start()?;
+        self.inner.finalize()
+    }
+}

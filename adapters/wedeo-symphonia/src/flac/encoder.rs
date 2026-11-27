@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 
 use flacenc::{
     bitsink::ByteSink,
@@ -12,7 +13,12 @@ use oxideav_flac::{
 };
 use wedeo_core::*;
 
-pub(super) struct Factory;
+#[derive(Default)]
+pub struct Factory {
+    /// Shared with the muxer so a forward-only header uses the same fixed
+    /// block size as this encoder, even when other tracks arrive first.
+    pub first_block: Option<Arc<OnceLock<u32>>>,
+}
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         &EncoderDescriptor {
@@ -50,9 +56,11 @@ impl EncoderFactory for Factory {
         {
             return Err(super::bad("invalid FLAC signal geometry"));
         }
-        let block =
-            wedeo_syntax::flac::encoder_block_size(a.sample_rate, u32::from(bits), a.frame_size)
-                as usize;
+        let block = if (16..=65535).contains(&a.frame_size) {
+            a.frame_size
+        } else {
+            wedeo_syntax::flac::encoder_block_size(a.sample_rate, u32::from(bits), 0)
+        } as usize;
         let info = StreamInfo {
             min_block_size: block as u16,
             max_block_size: block as u16,
@@ -64,27 +72,12 @@ impl EncoderFactory for Factory {
             bits_per_sample: bits,
             md5: [0; 16],
         };
-        let fast = if bits <= 24 && (32..=32767).contains(&block) {
-            let config = flacenc::config::Encoder::default()
-                .into_verified()
-                .map_err(|_| super::bad("invalid default FLAC configuration"))?;
-            let params = flacenc::component::StreamInfo::new(
-                a.sample_rate as usize,
-                ch as usize,
-                bits as usize,
-            )
-            .map_err(flac_error)?;
-            let fb =
-                flacenc::source::FrameBuf::with_size(ch as usize, block).map_err(flac_error)?;
-            Some(Fast { config, params, fb })
-        } else {
-            None
-        };
         let extradata = write_streaminfo(&info).map_err(super::backend_error)?;
         Ok(Box::new(FlacEncoder {
             format: a.format,
             extradata,
-            fast,
+            fast: None,
+            first_block: self.first_block.clone(),
             info,
             id: t.id,
             block,
@@ -107,7 +100,28 @@ struct Fast {
     params: flacenc::component::StreamInfo,
     fb: flacenc::source::FrameBuf,
 }
+impl Fast {
+    fn new(info: &StreamInfo, block: usize) -> Result<Option<Self>> {
+        if info.sample_rate > 96_000 || info.bits_per_sample > 24 || !(32..=32767).contains(&block)
+        {
+            return Ok(None);
+        }
+        let config = flacenc::config::Encoder::default()
+            .into_verified()
+            .map_err(|_| super::bad("invalid default FLAC configuration"))?;
+        let params = flacenc::component::StreamInfo::new(
+            info.sample_rate as usize,
+            usize::from(info.channels),
+            usize::from(info.bits_per_sample),
+        )
+        .map_err(flac_error)?;
+        let fb = flacenc::source::FrameBuf::with_size(usize::from(info.channels), block)
+            .map_err(flac_error)?;
+        Ok(Some(Fast { config, params, fb }))
+    }
+}
 struct FlacEncoder {
+    first_block: Option<Arc<OnceLock<u32>>>,
     format: SampleFormat,
     extradata: Vec<u8>,
     fast: Option<Fast>,
@@ -133,16 +147,39 @@ impl FlacEncoder {
         if self.sent + count as u64 >= 1u64 << 36 || self.number >= 1 << 31 {
             return Err(super::bad("FLAC stream length exceeds its coded range"));
         }
+        if self.number == 0 {
+            self.fast = Fast::new(&self.info, self.block)?;
+        }
         let data = if let Some(f) = &mut self.fast {
             f.fb.fill_interleaved(&self.buffer).map_err(flac_error)?;
             let frame =
                 flacenc::encode_fixed_size_frame(&f.config, &f.fb, self.number as usize, &f.params)
                     .map_err(flac_error)?;
-            let mut out = ByteSink::new();
-            frame.write(&mut out).map_err(flac_error)?;
-            out.into_inner()
+            // Like flacenc.c, compare against storing the coded PCM before
+            // serializing potentially long unary residuals.
+            let bits = usize::from(self.info.bits_per_sample);
+            let verbatim_bytes = (self.buffer.len() * bits).div_ceil(8) + ch + 18;
+            if frame.count_bits().div_ceil(8) > verbatim_bytes {
+                super::wide::encode(
+                    &self.buffer,
+                    ch,
+                    self.info.bits_per_sample,
+                    self.info.sample_rate,
+                    self.number,
+                )?
+            } else {
+                let mut out = ByteSink::new();
+                frame.write(&mut out).map_err(flac_error)?;
+                out.into_inner()
+            }
         } else {
-            super::wide::encode(&self.buffer, ch, self.info.bits_per_sample, self.number)?
+            super::wide::encode(
+                &self.buffer,
+                ch,
+                self.info.bits_per_sample,
+                self.info.sample_rate,
+                self.number,
+            )?
         };
         let width = usize::from(self.info.bits_per_sample) / 8;
         let mut pcm = Vec::with_capacity(self.buffer.len() * width);
@@ -186,6 +223,9 @@ impl Encoder for FlacEncoder {
             };
         }
         let Some(unit) = unit else {
+            if let Some(choice) = self.first_block.take() {
+                choice.get_or_init(|| self.block as u32);
+            }
             self.emit()?;
             self.info.total_samples = self.sent;
             self.info.md5 = std::mem::take(&mut self.md5).finalize();
@@ -216,6 +256,27 @@ impl Encoder for FlacEncoder {
             .get(..size)
             .ok_or_else(|| super::bad("truncated PCM"))?;
         if !data.is_empty() {
+            if let Some(choice) = self.first_block.take() {
+                let chosen = *choice.get_or_init(|| {
+                    let first = if (16..=65535).contains(&a.nb_samples) {
+                        a.nb_samples
+                    } else {
+                        self.block as u32
+                    };
+                    // FFmpeg's raw parser abandons sparse frame sync markers.
+                    // Keep even incompressible blocks readable after stream copy.
+                    let bytes_per_frame = u32::from(self.info.channels)
+                        * u32::from(self.info.bits_per_sample).div_ceil(8);
+                    first.min(128 * 1024 / bytes_per_frame)
+                });
+                if !(16..=65535).contains(&chosen) {
+                    return Err(super::bad("invalid FLAC block size"));
+                }
+                self.block = chosen as usize;
+                self.info.min_block_size = chosen as u16;
+                self.info.max_block_size = chosen as u16;
+                self.extradata = write_streaminfo(&self.info).map_err(super::backend_error)?;
+            }
             self.clock.submit(a)?;
         }
         while !data.is_empty() {

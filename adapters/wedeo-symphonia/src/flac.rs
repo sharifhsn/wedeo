@@ -1,7 +1,7 @@
 //! FLAC access units use a bare STREAMINFO internally. Muxers wrap it for
 //! their container; the encoder publishes the final sample count and MD5 at EOS.
 pub(crate) mod decoder;
-mod encoder;
+pub mod encoder;
 mod reader;
 mod wide;
 use std::{io::SeekFrom, sync::Arc};
@@ -209,6 +209,6 @@ impl Muxer for Writer {
 }
 pub(super) fn register(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(reader::Factory));
-    reg.register_encoder(Arc::new(encoder::Factory));
+    reg.register_encoder(Arc::new(encoder::Factory::default()));
     reg.register_muxer(Arc::new(Factory));
 }

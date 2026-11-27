@@ -3,11 +3,46 @@
 use oxideav_core::bits::BitWriter;
 use wedeo_core::Result;
 
-pub(super) fn encode(pcm: &[i32], channels: usize, bits: u8, number: u32) -> Result<Vec<u8>> {
+fn rate_code(rate: u32) -> (u8, u16) {
+    const RATES: [u32; 11] = [
+        88200, 176400, 192000, 8000, 16000, 22050, 24000, 32000, 44100, 48000, 96000,
+    ];
+    if let Some(i) = RATES.iter().position(|&r| r == rate) {
+        (1 + i as u8, 0)
+    } else if rate.is_multiple_of(1000) && rate < 255000 {
+        (12, (rate / 1000) as u16)
+    } else if rate.is_multiple_of(10) && rate < 655350 {
+        (14, (rate / 10) as u16)
+    } else if rate < 65535 {
+        (13, rate as u16)
+    } else {
+        (0, 0)
+    }
+}
+
+pub(super) fn encode(
+    pcm: &[i32],
+    channels: usize,
+    bits: u8,
+    rate: u32,
+    number: u32,
+) -> Result<Vec<u8>> {
     let n = pcm.len() / channels;
     let size_code = if n <= 256 { 6 } else { 7 };
-    // Resolve sample rate and precision from STREAMINFO.
-    let mut frame = vec![0xff, 0xf8, size_code << 4, ((channels - 1) as u8) << 4];
+    // The raw parser uses the frame's rate when assigning packet durations.
+    let (rate_code, extra) = rate_code(rate);
+    let precision = match bits {
+        16 => 4,
+        24 => 6,
+        32 => 7,
+        _ => 0,
+    };
+    let mut frame = vec![
+        0xff,
+        0xf8,
+        size_code << 4 | rate_code,
+        (((channels - 1) as u8) << 4) | precision << 1,
+    ];
     if number < 128 {
         frame.push(number as u8);
     } else {
@@ -22,6 +57,11 @@ pub(super) fn encode(pcm: &[i32], channels: usize, bits: u8, number: u32) -> Res
         frame.push((n - 1) as u8);
     } else {
         frame.extend_from_slice(&((n - 1) as u16).to_be_bytes());
+    }
+    match rate_code {
+        12 => frame.push(extra as u8),
+        13 | 14 => frame.extend_from_slice(&extra.to_be_bytes()),
+        _ => {}
     }
     frame.push(oxideav_flac::crc::crc8(&frame));
     let mut body = BitWriter::new();
