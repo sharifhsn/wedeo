@@ -81,8 +81,9 @@ fn rescale_duration(duration_ts: u64, media_timescale: u32, movie_timescale: u32
     if media_timescale == 0 {
         return 0;
     }
-    let ts = u64::from(media_timescale);
-    (duration_ts.saturating_mul(u64::from(movie_timescale)) + ts / 2) / ts
+    let ts = u128::from(media_timescale);
+    let ticks = (u128::from(duration_ts) * u128::from(movie_timescale) + ts / 2) / ts;
+    u64::try_from(ticks).unwrap_or(u64::MAX)
 }
 
 /// Build the complete `moov` box for all tracks (classic or fragmented with `mvex`).
@@ -564,6 +565,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
         CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9 => write_visual_entry(track),
         CodecId::Aac => write_mp4a_entry(track),
         CodecId::Alac => write_alac_entry(track),
+        CodecId::AdpcmImaQt => write_ima4_entry(track),
         CodecId::Opus => write_opus_entry(track),
         CodecId::Flac => write_flac_entry(track),
         CodecId::Ac3 => write_ac3_entry(track),
@@ -725,6 +727,44 @@ fn write_pasp(sar: Rational) -> Vec<u8> {
     c.extend_from_slice(&(sar.num.max(1) as u32).to_be_bytes());
     c.extend_from_slice(&(sar.den.max(1) as u32).to_be_bytes());
     mp4_box(b"pasp", &c)
+}
+
+// QuickTime stores rates above 65535 Hz in a version-two sound description.
+fn write_ima4_entry(track: &TrackState) -> Vec<u8> {
+    let mut entry = write_audio_header(track, 16);
+    entry[20..22].copy_from_slice(&(-2i16).to_be_bytes()); // variable-rate compression ID
+    if track.sample_rate <= u32::from(u16::MAX) {
+        entry[8..10].copy_from_slice(&1u16.to_be_bytes());
+        for field in [64u32, 34, 34 * u32::from(track.channels), 2] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+    } else {
+        entry[8..10].copy_from_slice(&2u16.to_be_bytes());
+        entry[16..18].copy_from_slice(&3u16.to_be_bytes());
+        entry[24..28].copy_from_slice(&0x10000u32.to_be_bytes());
+        entry.extend_from_slice(&72u32.to_be_bytes());
+        entry.extend_from_slice(&f64::from(track.sample_rate).to_be_bytes());
+        for field in [
+            u32::from(track.channels),
+            0x7f000000,
+            4,
+            0,
+            34 * u32::from(track.channels),
+            64,
+        ] {
+            entry.extend_from_slice(&field.to_be_bytes());
+        }
+    }
+    let mut layout = Vec::new();
+    let tag = if track.channels == 1 {
+        0x640001u32
+    } else {
+        0x650002
+    };
+    layout.extend_from_slice(&tag.to_be_bytes());
+    layout.extend_from_slice(&[0; 8]);
+    entry.extend_from_slice(&full_box(b"chan", 0, 0, &layout));
+    mp4_box(b"ima4", &entry)
 }
 
 fn write_audio_header(track: &TrackState, sample_size: u16) -> Vec<u8> {

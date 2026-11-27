@@ -3143,7 +3143,7 @@ fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract {
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
-        "wav" | "au" | "wv" => mt == MediaType::Audio,
+        "wav" | "au" | "wv" | "aiff" | "aifc" => mt == MediaType::Audio,
         "ivf" => mt == MediaType::Video,
         "mp4" | "mov" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
@@ -3182,6 +3182,9 @@ fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLay
 }
 
 fn compatible_audio_encoder_format(codec: CodecId, src: SampleFormat) -> SampleFormat {
+    if codec == CodecId::AdpcmImaQt {
+        return SampleFormat::S16;
+    }
     if codec == CodecId::WavPack {
         return match src.packed() {
             SampleFormat::F64 => SampleFormat::F32,

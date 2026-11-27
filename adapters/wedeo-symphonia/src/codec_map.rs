@@ -29,6 +29,7 @@ pub fn symphonia_to_wedeo(ct: CodecType) -> CodecId {
         CODEC_TYPE_PCM_MULAW => CodecId::PcmMulaw,
         // ADPCM
         CODEC_TYPE_ADPCM_MS => CodecId::AdpcmMs,
+        CODEC_TYPE_ADPCM_IMA_QT => CodecId::AdpcmImaQt,
         CODEC_TYPE_ADPCM_IMA_WAV => CodecId::AdpcmImaWav,
         // Lossy audio
         CODEC_TYPE_MP1 => CodecId::Mp1,
@@ -71,6 +72,7 @@ pub fn wedeo_to_symphonia(id: CodecId) -> CodecType {
         CodecId::PcmAlaw => CODEC_TYPE_PCM_ALAW,
         CodecId::PcmMulaw => CODEC_TYPE_PCM_MULAW,
         CodecId::AdpcmMs => CODEC_TYPE_ADPCM_MS,
+        CodecId::AdpcmImaQt => CODEC_TYPE_ADPCM_IMA_QT,
         CodecId::AdpcmImaWav => CODEC_TYPE_ADPCM_IMA_WAV,
         CodecId::Mp1 => CODEC_TYPE_MP1,
         CodecId::Mp2 => CODEC_TYPE_MP2,
@@ -88,7 +90,7 @@ pub fn wedeo_to_symphonia(id: CodecId) -> CodecType {
 /// Infer default bits per coded sample from a `CodecId` when not explicitly set.
 pub fn default_bits_for_codec(id: CodecId) -> u32 {
     match id {
-        CodecId::AdpcmImaWav | CodecId::AdpcmMs => 4,
+        CodecId::AdpcmImaWav | CodecId::AdpcmImaQt | CodecId::AdpcmMs => 4,
         CodecId::PcmS8 | CodecId::PcmU8 | CodecId::PcmAlaw | CodecId::PcmMulaw => 8,
         CodecId::PcmS16le | CodecId::PcmS16be | CodecId::PcmU16le | CodecId::PcmU16be => 16,
         CodecId::PcmS24le | CodecId::PcmS24be | CodecId::PcmU24le | CodecId::PcmU24be => 24,
@@ -132,6 +134,7 @@ mod tests {
             CodecId::PcmMulaw,
             CodecId::AdpcmMs,
             CodecId::AdpcmImaWav,
+            CodecId::AdpcmImaQt,
             CodecId::Mp1,
             CodecId::Mp2,
             CodecId::Mp3,

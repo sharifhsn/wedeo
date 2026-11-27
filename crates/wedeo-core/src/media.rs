@@ -73,6 +73,7 @@ pub enum CodecId {
     PcmAlaw,
     // ADPCM & Compressed Audio
     AdpcmImaWav,
+    AdpcmImaQt,
     AdpcmMs,
     Mp1,
     Mp2,
@@ -131,6 +132,7 @@ impl CodecId {
             Self::PcmF64be => "pcm_f64be",
             Self::PcmMulaw => "pcm_mulaw",
             Self::PcmAlaw => "pcm_alaw",
+            Self::AdpcmImaQt => "adpcm_ima_qt",
             Self::AdpcmImaWav => "adpcm_ima_wav",
             Self::AdpcmMs => "adpcm_ms",
             Self::Mp1 => "mp1",
@@ -189,6 +191,7 @@ impl CodecId {
             "pcm_f64be" => Self::PcmF64be,
             "pcm_mulaw" => Self::PcmMulaw,
             "pcm_alaw" => Self::PcmAlaw,
+            "adpcm_ima_qt" => Self::AdpcmImaQt,
             "adpcm_ima_wav" => Self::AdpcmImaWav,
             "adpcm_ms" => Self::AdpcmMs,
             "mp1" => Self::Mp1,
@@ -249,6 +252,7 @@ impl CodecId {
             | Self::PcmF64be
             | Self::PcmMulaw
             | Self::PcmAlaw
+            | Self::AdpcmImaQt
             | Self::AdpcmImaWav
             | Self::AdpcmMs
             | Self::Mp1

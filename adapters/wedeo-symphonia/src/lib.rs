@@ -17,12 +17,14 @@
 
 #![forbid(unsafe_code)]
 
+mod aifc;
 pub mod channel_layout;
 pub mod codec_map;
 pub mod decoder;
 pub mod demuxer;
 pub mod error;
 mod ima;
+mod ima4_encoder;
 pub(crate) mod io_bridge;
 pub mod metadata;
 mod ogg_end;
@@ -38,6 +40,8 @@ use wedeo_core::Registry;
 /// **Important:** Call this function **after** native format and codec registrations so
 /// that native implementations take precedence over Symphonia fallbacks.
 pub fn register_symphonia(reg: &mut Registry) {
+    aifc::register(reg);
+    reg.register_encoder(std::sync::Arc::new(ima4_encoder::Factory));
     wavpack::register(reg);
     demuxer::register_demuxer(reg);
     decoder::register_decoders(reg);

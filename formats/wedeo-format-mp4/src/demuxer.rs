@@ -354,6 +354,11 @@ impl Mp4Demuxer {
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
                 ap.bits_per_coded_sample = u32::from(stsd.sample_size);
+                if codec_id == CodecId::AdpcmImaQt {
+                    ap.frame_size = 64;
+                    ap.block_align = 34 * u32::from(ch);
+                    ap.bits_per_coded_sample = 4;
+                }
                 if codec_id == CodecId::Aac
                     && let Ok(asc) = wedeo_syntax::aac::parse_audio_specific_config(&stsd.extradata)
                 {
@@ -928,6 +933,7 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
             Some(0xA5) => Some((CodecId::Ac3, SampleFormat::F32Planar)),
             _ => Some((CodecId::Aac, SampleFormat::F32Planar)),
         },
+        b"ima4" => Some((CodecId::AdpcmImaQt, SampleFormat::S16)),
         b"alac" => Some((CodecId::Alac, SampleFormat::S32Planar)),
         b"Opus" => Some((CodecId::Opus, SampleFormat::F32)),
         b"fLaC" => Some((CodecId::Flac, SampleFormat::S32)),

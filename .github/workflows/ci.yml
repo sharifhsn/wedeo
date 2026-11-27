@@ -52,6 +52,7 @@ jobs:
           python3 scripts/check_audio_conversion.py --wedeo target/debug/wedeo
           python3 scripts/check_au.py --wedeo target/debug/wedeo
           python3 scripts/check_wavpack.py --wedeo target/debug/wedeo
+          python3 scripts/check_ima4.py --wedeo target/debug/wedeo
       - name: Upload test results
         if: always()
         uses: actions/upload-artifact@v4

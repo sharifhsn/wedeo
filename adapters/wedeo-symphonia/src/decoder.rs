@@ -131,11 +131,13 @@ pub struct SymphoniaDecoderWrapper {
     adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pending_packets: VecDeque<Packet>,
     drained: bool,
+    pending_skip: usize,
     sample_rate: u32,
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
     aac_media_start: Option<i64>,
+    ima4_media_range: Option<(i64, i64)>,
     ctx: CodecContext,
     health: StreamHealth,
 }
@@ -143,6 +145,7 @@ pub struct SymphoniaDecoderWrapper {
 enum Backend {
     Symphonia(Box<dyn symphonia::core::codecs::Decoder>),
     Ima(crate::ima::ImaWav),
+    ImaQt(crate::ima::ImaQt),
 }
 
 impl SymphoniaDecoderWrapper {
@@ -206,7 +209,15 @@ impl SymphoniaDecoderWrapper {
 
         let opts = SymphoniaDecoderOptions::default();
         let registry = symphonia::default::get_codecs();
-        let inner = if let Some(block) = adpcm
+        let inner = if track.codec_id == CodecId::AdpcmImaQt {
+            let channels = sp
+                .channels
+                .filter(|c| (1..=2).contains(&c.count()))
+                .ok_or_else(|| Error::unsupported(COMPONENT, "IMA4 requires mono or stereo"))?;
+            Backend::ImaQt(crate::ima::ImaQt::new(
+                symphonia::core::audio::SignalSpec::new(audio.sample_rate, channels),
+            ))
+        } else if let Some(block) = adpcm
             && track.codec_id == CodecId::AdpcmImaWav
         {
             let channels = sp
@@ -238,10 +249,29 @@ impl SymphoniaDecoderWrapper {
             adpcm,
             pending_packets: VecDeque::new(),
             drained: false,
+            pending_skip: 0,
             sample_rate: audio.sample_rate,
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
             track_time_base,
+            ima4_media_range: match track.edit_list.as_slice() {
+                [edit]
+                    if track.codec_id == CodecId::AdpcmImaQt
+                        && edit.rate == Rational::new(1, 1) =>
+                {
+                    edit.media_time.get().map(|t| {
+                        (
+                            rescale_q(t, edit.time_base, track_time_base),
+                            rescale_q(
+                                t.saturating_add(edit.duration),
+                                edit.time_base,
+                                track_time_base,
+                            ),
+                        )
+                    })
+                }
+                _ => None,
+            },
             aac_media_start: if track.codec_id == CodecId::Aac {
                 single_edit_start(track, track_time_base)
             } else {
@@ -319,6 +349,7 @@ impl Decoder for SymphoniaDecoderWrapper {
             );
 
             let decoded = match &mut self.inner {
+                Backend::ImaQt(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Ima(decoder) => decoder.decode(sym_pkt.buf()),
                 Backend::Symphonia(decoder) => decoder.decode(&sym_pkt),
             };
@@ -368,7 +399,31 @@ impl Decoder for SymphoniaDecoderWrapper {
                 &self.ctx.pool,
             )?;
 
-            let (mut trim_start, trim_end) = extract_sample_trim(&pkt);
+            let (mut trim_start, mut trim_end) = extract_sample_trim(&pkt);
+            if let (Some((start, end)), Some(pts)) = (self.ima4_media_range, pkt.pts.get()) {
+                let sample_tb = Rational::new(1, effective_sr as i32);
+                let start = rescale_q(start, self.track_time_base, effective_tb);
+                let end = rescale_q(end, self.track_time_base, effective_tb);
+                let before = rescale_q(start.saturating_sub(pts), effective_tb, sample_tb);
+                let keep = rescale_q(end.saturating_sub(pts), effective_tb, sample_tb);
+                trim_start = trim_start.max(before.clamp(0, i64::from(block.nb_samples)) as usize);
+                trim_end = trim_end.max(
+                    i64::from(block.nb_samples)
+                        .saturating_sub(keep)
+                        .clamp(0, i64::from(block.nb_samples)) as usize,
+                );
+                block.pts = Timestamp::new(pts.saturating_sub(start));
+            }
+            trim_start = trim_start.saturating_add(self.pending_skip);
+            self.pending_skip = trim_start.saturating_sub(block.nb_samples as usize);
+            if matches!(self.inner, Backend::ImaQt(_)) && trim_start != 0 {
+                let ticks = rescale_q(
+                    trim_start.min(block.nb_samples as usize) as i64,
+                    Rational::new(1, effective_sr as i32),
+                    effective_tb,
+                );
+                block.pts = block.pts.checked_add(ticks).unwrap_or(Timestamp::NONE);
+            }
             let trim_end = trim_end.saturating_add(pad_frames);
             // Decode AAC preroll to populate the overlap buffer before applying a
             // single normal-rate MOV edit. Packet copy retains coded media time.
@@ -414,11 +469,15 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        if let Backend::ImaQt(decoder) = &mut self.inner {
+            decoder.reset();
+        }
         if let Backend::Symphonia(decoder) = &mut self.inner {
             decoder.reset();
         }
         self.pending_packets.clear();
         self.drained = false;
+        self.pending_skip = 0;
     }
 
     fn health(&self) -> &StreamHealth {
@@ -474,6 +533,7 @@ static SYMPHONIA_DECODER_DESCRIPTORS: &[DecoderDescriptor] = &[
     ),
     audio_desc(CodecId::Vorbis, "vorbis_symphonia", "Vorbis [symphonia]"),
     // ADPCM codecs
+    audio_desc(CodecId::AdpcmImaQt, "adpcm_ima_qt", "QuickTime IMA ADPCM"),
     audio_desc(
         CodecId::AdpcmImaWav,
         "adpcm_ima_wav_symphonia",

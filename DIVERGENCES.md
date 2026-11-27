@@ -398,3 +398,28 @@ binary32 are covered. The coded blocks carry their custom sample rate so
 independent decoders can start at a later block.
 
 DSD and paired hybrid correction files (.wvc) are outside this lossless path.
+
+## QuickTime IMA4 audio
+
+Wedeo decodes mono and stereo IMA4 in AIFF-C, fixed-packet CAF and QuickTime
+MOV. It can encode signed PCM or copy existing IMA4 packets to a seekable
+AIFF-C or MOV file. For example:
+
+```sh
+wedeo ffmpeg -i input.caf -c:a pcm_s16le decoded.wav
+wedeo ffmpeg -i input.wav -c:a adpcm_ima_qt recording.aifc
+wedeo ffmpeg -i recording.aifc -c copy recording.mov
+```
+
+Each 34-byte channel block produces 64 samples. AIFF-C exposes the complete
+last block, including padding when the input ends between boundaries. MOV can
+express the shorter presentation with an edit list. Wedeo keeps coded packet
+duration and presentation duration separately for this case. The movie clock
+uses the common denominator of the track time bases, with FFmpeg 9.1's minimum
+and overflow fallback of 1,000 ticks per second.
+
+The runtime gate in `scripts/check_ima4.py` compares complete AIFF-C encodes,
+MOV sample clocks and actual decoded audio against the pinned FFmpeg build.
+It includes raw packet copies, CAF priming across block boundaries, short
+endings, seekable and streamed inputs, and invalid step indices. Producing CAF,
+fragmented IMA4 MOV, and arbitrary multisegment edits remain outside this gate.

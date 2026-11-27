@@ -97,3 +97,50 @@ impl ImaWav {
         Ok(self.pcm.as_audio_buffer_ref())
     }
 }
+
+/// Apple IMA4 carries the low seven predictor bits between adjacent blocks.
+/// One 34-byte block produces 64 signed samples for a single channel.
+pub(crate) struct ImaQt {
+    states: Vec<audio_codec_algorithms::AdpcmImaState>,
+    pcm: AudioBuffer<i16>,
+}
+
+impl ImaQt {
+    pub fn new(spec: SignalSpec) -> Self {
+        Self {
+            states: vec![audio_codec_algorithms::AdpcmImaState::new(); spec.channels.count()],
+            pcm: AudioBuffer::new(64, spec),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.states
+            .fill(audio_codec_algorithms::AdpcmImaState::new());
+    }
+
+    pub fn decode(&mut self, encoded: &[u8]) -> Result<AudioBufferRef<'_>> {
+        let group = self.states.len() * 34;
+        if encoded.is_empty() || !encoded.len().is_multiple_of(group) {
+            return decode_error("ima4: incomplete channel block group");
+        }
+        // The backend clamps an invalid step index. FFmpeg rejects it.
+        if encoded.as_chunks::<34>().0.iter().any(|b| b[1] & 127 > 88) {
+            return decode_error("ima4: invalid step index");
+        }
+        let frames = encoded.len() / group * 64;
+        if frames > self.pcm.capacity() {
+            self.pcm = AudioBuffer::new(frames as u64, *self.pcm.spec());
+        }
+        self.pcm.clear();
+        self.pcm.render_reserved(Some(frames));
+        for (i, block) in encoded.chunks_exact(group).enumerate() {
+            for (ch, data) in block.as_chunks::<34>().0.iter().enumerate() {
+                let samples = (&mut self.pcm.chan_mut(ch)[i * 64..][..64])
+                    .try_into()
+                    .unwrap();
+                audio_codec_algorithms::decode_adpcm_ima_ima4(data, &mut self.states[ch], samples);
+            }
+        }
+        Ok(self.pcm.as_audio_buffer_ref())
+    }
+}

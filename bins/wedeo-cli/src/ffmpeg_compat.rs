@@ -59,7 +59,7 @@ pub fn strip_file_proto(path: &str) -> String {
 fn normalize_format_alias(fmt: &str) -> String {
     match fmt.to_ascii_lowercase().as_str() {
         "webm" | "mkv" => "matroska".to_string(),
-        "ipod" | "m4a" | "m4v" | "mov" | "3gp" => "mp4".to_string(),
+        "ipod" | "m4a" | "m4v" | "3gp" => "mp4".to_string(),
         other => other.to_string(),
     }
 }

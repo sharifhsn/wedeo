@@ -74,6 +74,40 @@ def check_alac_copy(cli, source, directory, oracle):
     print(f"ALAC: CAF to MP4 and a second MP4 copy preserved all packets, clocks and {len(expected)} decoded bytes")
 
 
+def check_movie_timescales(cli, directory, ff):
+    # FFmpeg 9.1 chooses a common input tick, falling back to 1000 if
+    # its denominator would overflow. Exercise both branches and real PCM.
+    import wave
+    for codec, rates in [("pcm_s16le", (22050,)), ("aac", (44100,)),
+                         ("alac", (44100, 48000)), ("alac", (47999, 48001))]:
+        inputs, mappings = [], []
+        for index, rate in enumerate(rates):
+            path = directory / f"clock-{index}.wav"
+            with wave.open(str(path), "wb") as output:
+                output.setparams((1, 2, rate, 0, "NONE", ""))
+                output.writeframes(b"".join(((53*n + index) % 25997).to_bytes(2, "little") for n in range(1087)))
+            inputs.extend(["-i", path])
+            mappings.extend(["-map", f"{index}:a"])
+        ext = ".mov" if codec == "pcm_s16le" else ".mp4"
+        source, reference, copied = [directory / (stem + ext) for stem in ("source-clock", "ref-clock", "wd-clock")]
+        run("ffmpeg", "-v", "error", "-y", *inputs, *mappings, "-c:a", codec, "-movie_timescale", str(rates[0]), source)
+        run(ff, "-v", "error", "-y", "-i", source, "-map", "0", "-c", "copy", reference)
+        run(*cli, "ffmpeg", "-y", "-i", source, "-c", "copy", copied)
+        def movie_tick(path):
+            data = path.read_bytes()
+            offset = data.index(b"mvhd")
+            pos = offset + (24 if data[offset + 4] else 16)
+            return int.from_bytes(data[pos:pos + 4], "big")
+        assert movie_tick(copied) == movie_tick(reference), (codec, rates)
+        for index in range(len(rates)):
+            def decode(path):
+                return subprocess.check_output([ff, "-v", "error", "-xerror", "-i", path,
+                                                "-map", f"0:a:{index}", "-f", "s32le", "-"])
+            expected = decode(reference)
+            assert len(expected) == 1087 * 4 and decode(copied) == expected, (codec, rates, index)
+    print("Single-track, common and overflow movie timescales matched FFmpeg with complete decoded audio")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", help="local CLI executable (default: uvx wedeo)")
@@ -110,6 +144,7 @@ def main():
 
         check_adts(cli, src, Path(tmp))
         check_alac_copy(cli, src, Path(tmp), args.oracle)
+        check_movie_timescales(cli, Path(tmp), args.oracle)
 
         # Reverse direction exposes MP4 timing tables that look populated
         # but make an independent reader return empty AAC packets.

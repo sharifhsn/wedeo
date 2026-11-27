@@ -693,3 +693,55 @@ fn symphonia_aiff_and_seek_roundtrips() {
         }
     }
 }
+
+#[test]
+fn ima4_seek_resets_implicit_predictor_bits_and_drains_the_suffix() {
+    fn write_stream(path: &Path, blocks: &[u8]) {
+        // Every four-bit code is 1 with step index zero. Each block adds
+        // 64 to the predictor, including low bits omitted from the header.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"AIFCFVER\0\0\0\x04\xa2\x80\x51\x40COMM\0\0\0\x18\0\x01");
+        data.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
+        data.extend_from_slice(b"\0\x04\x40\x0e\xac\x44\0\0\0\0\0\0ima4\0\0SSND");
+        data.extend_from_slice(&(8 + blocks.len() as u32 * 34).to_be_bytes());
+        data.extend_from_slice(&[0; 8]);
+        for &header in blocks {
+            data.extend_from_slice(&[header, 0]);
+            data.extend_from_slice(&[0x11; 32]);
+        }
+        let mut form = b"FORM".to_vec();
+        form.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        form.extend(data);
+        std::fs::write(path, form).unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let full = dir.path().join("full.aifc");
+    let suffix = dir.path().join("suffix.aifc");
+    write_stream(&full, &[0, 0, 1, 1]);
+    write_stream(&suffix, &[0, 1, 1]);
+    let linear = decode_ffmpeg_oracle_raw(&full, "s16le", "pcm_s16le");
+    let fresh = decode_ffmpeg_oracle_raw(&suffix, "s16le", "pcm_s16le");
+    assert_ne!(&linear[128..], fresh);
+    let mut reader = wedeo::audio::AudioReader::open(&default_registry(), &full).unwrap();
+    for (tick, backward, start, expected) in [
+        (0, true, 0, &linear),
+        (65, true, 64, &fresh),
+        (1, false, 64, &fresh),
+        (0, true, 0, &linear),
+    ] {
+        reader
+            .seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(tick),
+                time_base: Rational::new(1, 44100),
+                backward,
+            })
+            .unwrap();
+        let mut got = Vec::new();
+        while let Some(block) = reader.next_block().unwrap() {
+            assert_eq!(block.pts.get(), Some(start + got.len() as i64 / 2));
+            got.extend_from_slice(block.planes[0].data());
+        }
+        assert_eq!(&got, expected);
+    }
+}

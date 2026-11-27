@@ -34,8 +34,9 @@ pub struct TrackState {
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     aac_frame_samples: u32,
-    first_aac_dts: Option<i64>,
+    first_audio_dts: Option<i64>,
     last_aac_dts: Option<i64>,
+    trailing_media_ticks: i64,
 
     pub extradata: Vec<u8>,
 
@@ -73,6 +74,7 @@ pub struct FragmentTrackData {
 
 /// Native ISOBMFF / MP4 / M4A muxer owning a `Box<dyn ByteSink>`.
 pub struct Mp4Muxer {
+    quicktime: bool,
     sink: Box<dyn ByteSink>,
     tracks: Vec<TrackState>,
     metadata: Vec<(String, String)>,
@@ -93,6 +95,7 @@ impl Mp4Muxer {
     pub fn new(sink: Box<dyn ByteSink>) -> Self {
         Self {
             sink,
+            quicktime: false,
             tracks: Vec::new(),
             metadata: Vec::new(),
             chapters: Vec::new(),
@@ -210,6 +213,18 @@ impl Muxer for Mp4Muxer {
         }
 
         self.fragmented = !self.sink.is_seekable();
+        // movenc chooses a common movie tick from the output stream time
+        // bases. A fixed millisecond edit can remove real audio samples.
+        let common = header.tracks.iter().try_fold(1u64, |common, track| {
+            let den = if track.time_base.is_valid() {
+                track.time_base.den as u64
+            } else {
+                u64::from(compute_timescale(track))
+            };
+            let lcm = (common / wedeo_core::time::gcd(common, den)) * den;
+            (lcm < i32::MAX as u64).then_some(lcm)
+        });
+        self.movie_timescale = common.unwrap_or(1000).max(1000) as u32;
         self.metadata = header
             .metadata
             .iter()
@@ -221,7 +236,24 @@ impl Muxer for Mp4Muxer {
         let mut has_audio = false;
 
         for (i, desc) in header.tracks.iter().enumerate() {
-            if !is_supported_codec(desc.codec_id) {
+            let ima4 = desc.codec_id == CodecId::AdpcmImaQt;
+            if ima4 && self.fragmented {
+                return Err(Error::not_seekable(
+                    "mov/muxer",
+                    "IMA4 needs a final presentation edit on a seekable output",
+                ));
+            }
+            if ima4
+                && !desc.params.audio().is_some_and(|a| {
+                    (1..=2).contains(&a.channel_layout.nb_channels) && a.sample_rate != 0
+                })
+            {
+                return Err(Error::invalid_data(
+                    "mov/muxer",
+                    "invalid IMA4 audio geometry",
+                ));
+            }
+            if !(is_supported_codec(desc.codec_id) || self.quicktime && ima4) {
                 return Err(Error::unsupported(
                     "mp4/muxer",
                     format!("unsupported codec: {}", desc.codec_id.name()),
@@ -310,8 +342,9 @@ impl Muxer for Mp4Muxer {
                     .audio()
                     .filter(|a| desc.codec_id == CodecId::Aac && a.sample_rate == timescale)
                     .map_or(0, |a| a.frame_size),
-                first_aac_dts: None,
+                first_audio_dts: None,
                 last_aac_dts: None,
+                trailing_media_ticks: 0,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
                 sample_durations: Vec::new(),
@@ -332,7 +365,11 @@ impl Muxer for Mp4Muxer {
             });
         }
 
-        let ftyp = atoms::write_ftyp(has_video, has_audio, self.fragmented);
+        let ftyp = if self.quicktime {
+            atoms::mp4_box(b"ftyp", b"qt  \0\0\x02\0qt  ")
+        } else {
+            atoms::write_ftyp(has_video, has_audio, self.fragmented)
+        };
         self.ftyp_len = ftyp.len() as u64;
         self.sink
             .write_all(&ftyp)
@@ -410,6 +447,39 @@ impl Muxer for Mp4Muxer {
         } else {
             1
         };
+        let duration = if track.codec_id == CodecId::AdpcmImaQt {
+            // The media table covers whole coded blocks. A presentation edit
+            // removes priming and the padding at the end of the final block.
+            let align = usize::from(track.channels) * 34;
+            if pkt.is_empty() || !pkt.len().is_multiple_of(align) {
+                return Err(Error::invalid_data("mov/muxer", "invalid IMA4 packet size"));
+            }
+            let groups = (pkt.len() / align) as i64;
+            let coded = rescale_q(
+                groups * 64,
+                Rational::new(1, track.sample_rate as i32),
+                track_tb,
+            );
+            track.first_audio_dts.get_or_insert(dts);
+            track.trailing_media_ticks = if pkt.duration > 0 {
+                (coded - i64::from(duration)).max(0)
+            } else {
+                0
+            };
+            for side in &pkt.side_data {
+                if let wedeo_core::SideData::SampleTrim { skip_end, .. } = side {
+                    track.trailing_media_ticks = track.trailing_media_ticks.max(rescale_q(
+                        i64::from(*skip_end),
+                        Rational::new(1, track.sample_rate as i32),
+                        track_tb,
+                    ));
+                }
+            }
+            u32::try_from(coded)
+                .map_err(|_| Error::invalid_data("mov/muxer", "IMA4 packet duration too large"))?
+        } else {
+            duration
+        };
         if track.codec_id == CodecId::Aac {
             if let Some(previous) = track.last_aac_dts {
                 let delta = u32::try_from(dts.saturating_sub(previous))
@@ -426,7 +496,7 @@ impl Muxer for Mp4Muxer {
                     }
                 }
             }
-            track.first_aac_dts.get_or_insert(dts);
+            track.first_audio_dts.get_or_insert(dts);
             track.last_aac_dts = Some(dts);
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
@@ -484,8 +554,8 @@ impl Muxer for Mp4Muxer {
         }
 
         for track in &mut self.tracks {
-            if let Some(start) = track.first_aac_dts
-                && start != 0
+            if let Some(start) = track.first_audio_dts
+                && (start != 0 || track.trailing_media_ticks > 0)
                 && track.edit_list.is_empty()
             {
                 let media_tb = Rational::new(1, track.timescale as i32);
@@ -502,7 +572,10 @@ impl Muxer for Mp4Muxer {
                 let skip = start.saturating_neg().max(0);
                 track.edit_list.push(EditSegment {
                     media_time: wedeo_core::Timestamp::new(skip),
-                    duration: (track.duration_ts as i64).saturating_sub(skip).max(0),
+                    duration: (track.duration_ts as i64)
+                        .saturating_sub(skip)
+                        .saturating_sub(track.trailing_media_ticks)
+                        .max(0),
                     time_base: media_tb,
                     rate: Rational::new(1, 1),
                 });
@@ -656,7 +729,7 @@ impl MuxerFactory for Mp4MuxerFactory {
         static DESC: MuxerDescriptor = MuxerDescriptor {
             name: "mp4",
             long_name: "MP4 / MOV / M4A (ISOBMFF)",
-            extensions: &["mp4", "m4a", "m4v", "mov"],
+            extensions: &["mp4", "m4a", "m4v"],
             mime_types: &["video/mp4", "audio/mp4"],
             default_video: CodecId::H264,
             default_audio: CodecId::Aac,
@@ -666,5 +739,24 @@ impl MuxerFactory for Mp4MuxerFactory {
 
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
         Ok(Box::new(Mp4Muxer::new(sink)))
+    }
+}
+
+pub struct MovMuxerFactory;
+impl MuxerFactory for MovMuxerFactory {
+    fn descriptor(&self) -> &MuxerDescriptor {
+        &MuxerDescriptor {
+            name: "mov",
+            long_name: "QuickTime movie",
+            extensions: &["mov"],
+            mime_types: &["video/quicktime"],
+            default_video: CodecId::H264,
+            default_audio: CodecId::Aac,
+        }
+    }
+    fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
+        let mut muxer = Mp4Muxer::new(sink);
+        muxer.quicktime = true;
+        Ok(Box::new(muxer))
     }
 }

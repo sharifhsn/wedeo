@@ -11,6 +11,8 @@ description = "Segregated Symphonia fallback audio adapter for wedeo"
 workspace = true
 
 [dependencies]
+aifc = "0.7.0"
+audio-codec-algorithms = "0.8.1"
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, default-features = false, features = ["adpcm", "alac", "wavpack"] }
 symphonia = { version = "0.5.5", default-features = false, features = [

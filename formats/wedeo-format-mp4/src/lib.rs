@@ -15,4 +15,5 @@ use wedeo_core::Registry;
 pub fn register_mp4(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(demuxer::Mp4DemuxerFactory));
     reg.register_muxer(Arc::new(muxer::Mp4MuxerFactory));
+    reg.register_muxer(Arc::new(muxer::MovMuxerFactory));
 }
