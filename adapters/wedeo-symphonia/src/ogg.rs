@@ -131,7 +131,7 @@ impl Muxer for Writer {
                     let (first, rest, rate) =
                         super::ogg_flac::headers(a, metadata(&h.metadata, t), &art)?;
                     art.clear();
-                    let state = super::ogg_flac::Stream::new(&a.extradata, rest.len() as u16, t)?;
+                    let state = super::ogg_flac::Stream::new(&a.extradata, rest.len() as u16)?;
                     (Clock::Flac(state), rate, first, rest)
                 }
                 CodecId::Vorbis if !self.opus_only => {

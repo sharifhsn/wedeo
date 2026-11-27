@@ -9,6 +9,7 @@ import tempfile
 
 from check_ac3 import run
 from check_alac import source
+from check_mov_sequences import edit_movie
 
 
 def checksum(page):
@@ -92,6 +93,29 @@ def main():
                                     input=data, capture_output=True, timeout=15)
             assert result.returncode and b"crc" in result.stderr.lower(), result.stderr
 
+        # A presentation offset changes granules but leaves complete frames
+        # eligible for bit-exact copy. A physical in-frame edit has different semantics.
+        master = root / "edited.mp4"
+        edit_source = root / "edit-source.wav"
+        source(edit_source, 32, 3, 24576, 48000)
+        edit_pcm = run(*ff, "-i", edit_source, "-f", "s32le", "-")
+        frame_bytes = 2 * 4
+        run(*ff, "-i", edit_source, "-c:a", "flac", "-strict", "experimental",
+            "-bits_per_raw_sample", "32", "-frame_size", "1024", "-movie_timescale", "48000",
+            "-use_editlist", "1", master)
+        original = master.read_bytes()
+        run(*wd, "-itsoffset", "-31ms", "-i", master, "-c:a", "copy", "-f", "ogg", copy)
+        assert run(*ff, "-i", copy, "-f", "s32le", "-") == edit_pcm
+        master.write_bytes(edit_movie(original, [(4096, 4096), (4096, 4096)]))
+        run(*wd, "-i", master, "-c:a", "copy", "-f", "ogg", copy)
+        assert run(*ff, "-i", copy, "-f", "s32le", "-") == edit_pcm[4096*frame_bytes:8192*frame_bytes]*2
+        master.write_bytes(edit_movie(original, [(257, 4096)]))
+        partial = subprocess.run([*wd, "-i", master, "-c:a", "copy", "-f", "ogg", copy],
+                                 capture_output=True, timeout=20)
+        assert partial.returncode and b"partial FLAC frame" in partial.stderr
+        run(*wd, "-i", master, "-c:a", "flac", "-strict", "experimental",
+            "-bits_per_raw_sample", "32", "-f", "ogg", copy)
+        assert run(*ff, "-i", copy, "-f", "s32le", "-") == edit_pcm[257*frame_bytes:(257+4096)*frame_bytes]
         # Mark an output stream after mapping, including an override and deletion.
         run(*wd, "-i", movie, "-c", "copy", "-metadata:s:a", "language=deu",
             "-metadata:s:0", "language=fra", "-metadata:s:a:0", "title=", copy)

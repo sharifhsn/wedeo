@@ -8,17 +8,13 @@ pub(super) struct Stream {
     pub info: super::flac::OutputInfo,
     pub header_count: u16,
     pub bos: Option<u64>,
-    media_start: Option<i64>,
-    edit_tb: Rational,
 }
 impl Stream {
-    pub fn new(extra: &[u8], header_count: u16, track: &TrackDescriptor) -> Result<Self> {
+    pub fn new(extra: &[u8], header_count: u16) -> Result<Self> {
         Ok(Self {
             info: super::flac::OutputInfo::new(extra)?,
             header_count,
             bos: None,
-            media_start: track.single_media_edit().map(|(_, e)| e.media_time.raw()),
-            edit_tb: track.time_base,
         })
     }
     /// FLAC frames are independently decodable. Preroll can be omitted
@@ -26,18 +22,6 @@ impl Stream {
     pub fn present(&self, p: &Packet) -> Result<bool> {
         if p.flags.contains(PacketFlags::DISCARD) {
             return Ok(false);
-        }
-        if let (Some(start), Some(pts)) = (self.media_start, p.pts.get()) {
-            let in_point = rescale_q(start, self.edit_tb, p.time_base);
-            if pts < in_point && pts.saturating_add(p.duration) <= in_point {
-                return Ok(false);
-            }
-            if pts < in_point {
-                return Err(Error::unsupported(
-                    "ogg/flac",
-                    "edit starts inside a FLAC frame; encode with -c:a flac",
-                ));
-            }
         }
         if p.side_data.iter().any(|s|matches!(s,SideData::SampleTrim{skip_start,skip_end} if *skip_start!=0||*skip_end!=0)){
             return Err(Error::unsupported("ogg/flac","partial FLAC frame trim requires encoding with -c:a flac"));

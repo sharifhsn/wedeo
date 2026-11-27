@@ -1287,6 +1287,30 @@ impl Mp4Demuxer {
                     }
                 }
             }
+            // Keep the physical in-point separate from later CLI clock shifts.
+            // Containers without an edit list can copy discarded whole frames
+            // selectively; a crossing FLAC frame must be decoded to trim it.
+            if !self.probe_order
+                && self.header.tracks[track_idx].codec_id == CodecId::Flac
+                && let Some((_, e)) = self.header.tracks[track_idx].single_media_edit()
+                && pts_val < e.media_time.raw()
+            {
+                let a = self.header.tracks[track_idx].params.audio().unwrap();
+                let skip = rescale_q(
+                    e.media_time.raw() - pts_val,
+                    pkt.time_base,
+                    Rational::new(1, a.sample_rate as i32),
+                );
+                let frames = wedeo_syntax::flac::frame_samples(pkt.data.data())?;
+                if skip >= i64::from(frames) {
+                    pkt.flags.insert(PacketFlags::DISCARD);
+                } else if skip > 0 {
+                    pkt.side_data.push(SideData::SampleTrim {
+                        skip_start: skip as u32,
+                        skip_end: 0,
+                    });
+                }
+            }
             if self.probe_order {
                 let desc = &self.header.tracks[track_idx];
                 if let Some((_, edit)) = desc.single_media_edit() {
