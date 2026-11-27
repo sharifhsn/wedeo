@@ -724,7 +724,14 @@ impl Muxer for MkvMuxer {
             .get()
             .unwrap_or(0)
             .saturating_add(self.tracks[track_idx].codec_delay_ticks);
-        let dur_ticks = if pkt.duration > 0 {
+        let dur_ticks = if codec_id == CodecId::Alac && fixed_samples > 0 {
+            let n = wedeo_syntax::alac::packet_frames(pkt.data.data(), fixed_samples)?;
+            rescale_q(
+                i64::from(n),
+                Rational::new(1, sample_rate as i32),
+                SEGMENT_TIME_BASE,
+            )
+        } else if pkt.duration > 0 {
             rescale_q(pkt.duration, duration_tb, SEGMENT_TIME_BASE)
         } else {
             0

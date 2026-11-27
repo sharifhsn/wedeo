@@ -487,17 +487,6 @@ impl Demuxer for SymphoniaDemuxer {
                     };
                     pkt.dts = pkt.pts;
                     pkt.duration = sym_pkt.dur() as i64;
-                    let track = &self.header.tracks[track_idx];
-                    if track.codec_id == CodecId::Alac
-                        && let Some(a) = track.params.audio()
-                        && a.frame_size > 0
-                    {
-                        // A CAF packet table can advertise a full 4096-sample
-                        // packet even when the actual last access unit is short.
-                        let coded =
-                            wedeo_syntax::alac::packet_frames(pkt.data.data(), a.frame_size)?;
-                        pkt.duration = i64::from(coded);
-                    }
                     pkt.flags = PacketFlags::KEY;
 
                     if let Some(clock) = &mut track_state.ogg_opus {

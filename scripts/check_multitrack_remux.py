@@ -57,7 +57,7 @@ def check_adts(cli, source, directory):
 
 def check_alac_copy(cli, source, directory, oracle):
     caf = directory / "source.caf"
-    reference = directory / "reference-alac.mp4"
+    reference = directory / "copied-alac-reference.mp4"
     run("ffmpeg", "-v", "error", "-i", source, "-map", "0:a:0", "-c:a", "alac", caf)
     run(oracle, "-v", "error", "-i", caf, "-c", "copy", reference)
     expected = subprocess.check_output([oracle, "-v", "error", "-xerror", "-i", reference, "-f", "s32le", "-"])
