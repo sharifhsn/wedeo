@@ -95,8 +95,7 @@ pub fn write_moov(
     chapters: &[Chapter],
 ) -> Vec<u8> {
     let duration_in_movie = |t: &TrackState| {
-        if (fragmented || t.sample_count == 0)
-            && (tracks.len() != 1 || t.indexed_aac_gapless.is_none())
+        if (fragmented || t.sample_count == 0) && (tracks.len() != 1 || t.indexed_gapless.is_none())
         {
             return 0;
         }
@@ -129,12 +128,8 @@ pub fn write_moov(
         moov_content.extend_from_slice(&trak);
         // The freeform tag applies to the immediately preceding soundtrack in
         // the MOV reader. Keep the original track order and a single movie udta.
-        if track.indexed_aac_gapless.is_some() {
-            moov_content.extend_from_slice(&write_udta(
-                metadata,
-                chapters,
-                track.indexed_aac_gapless,
-            ));
+        if track.indexed_gapless.is_some() {
+            moov_content.extend_from_slice(&write_udta(metadata, chapters, track.indexed_gapless));
         }
     }
 
@@ -143,7 +138,7 @@ pub fn write_moov(
     }
 
     if (!metadata.is_empty() || !chapters.is_empty())
-        && tracks.iter().all(|t| t.indexed_aac_gapless.is_none())
+        && tracks.iter().all(|t| t.indexed_gapless.is_none())
     {
         let udta = write_udta(metadata, chapters, None);
         if !udta.is_empty() {
@@ -158,7 +153,7 @@ pub fn write_moov(
 fn write_udta(
     metadata: &[(String, String)],
     chapters: &[Chapter],
-    gap: Option<wedeo_core::AacGapless>,
+    gap: Option<wedeo_core::AudioGapless>,
 ) -> Vec<u8> {
     let mut udta_content = Vec::new();
     let meta = write_itunes_meta(metadata, gap);
@@ -216,7 +211,7 @@ fn write_nero_chpl(chapters: &[Chapter]) -> Vec<u8> {
 /// Build standard iTunes/MP4 `meta` -> `hdlr("mdir")` + `ilst` box.
 fn write_itunes_meta(
     metadata: &[(String, String)],
-    gap: Option<wedeo_core::AacGapless>,
+    gap: Option<wedeo_core::AudioGapless>,
 ) -> Vec<u8> {
     let mut ilst_content = Vec::new();
     for (k, v) in metadata {
@@ -506,10 +501,7 @@ fn write_mdia(track: &TrackState, fragmented: bool) -> Vec<u8> {
 
 fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     let dur = if fragmented {
-        track
-            .indexed_aac_gapless
-            .and_then(|g| g.coded())
-            .unwrap_or(0)
+        track.indexed_gapless.and_then(|g| g.coded()).unwrap_or(0)
     } else {
         track.duration_ts
     };

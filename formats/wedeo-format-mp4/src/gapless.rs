@@ -1,13 +1,23 @@
-//! AAC presentation bounds from MOV sample tables, edit lists and iTunes gapless metadata.
+//! Audio presentation bounds from MOV sample tables, edit lists and iTunes gapless metadata.
 use super::SampleEntry;
 use wedeo_core::{
-    AacGapless, CodecId, Error, Packet, PacketFlags, Rational, Result, SideData, Timestamp,
-    TrackDescriptor, rescale_q,
+    AudioGapless, CodecId, EditSegment, Error, Packet, PacketFlags, Rational, Result, SideData,
+    Timestamp, TrackDescriptor, rescale_q,
 };
 
-pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AacGapless> {
+pub(crate) fn valid_padding(codec: CodecId, frame: u32, padding: u32) -> bool {
+    match codec {
+        CodecId::Aac => padding < frame,
+        // Layer III can end in a partly used frame plus a padding-only flush frame.
+        CodecId::Mp3 => padding < frame.saturating_mul(2),
+        CodecId::Mp2 => padding < frame,
+        _ => false,
+    }
+}
+
+pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AudioGapless> {
     let a = track.params.audio()?;
-    if track.codec_id != CodecId::Aac
+    if !matches!(track.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
         || track.time_base != Rational::new(1, a.sample_rate as i32)
         || a.frame_size == 0
     {
@@ -15,14 +25,14 @@ pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AacGaples
     }
     let mut fields = value.split_ascii_whitespace();
     u32::from_str_radix(fields.next()?, 16).ok()?;
-    let gap = AacGapless {
+    let gap = AudioGapless {
         priming: u32::from_str_radix(fields.next()?, 16).ok()?,
         padding: u32::from_str_radix(fields.next()?, 16).ok()?,
         presentation: u64::from_str_radix(fields.next()?, 16).ok()?,
     };
     let coded = gap.coded()?;
     if gap.priming >= 16384
-        || gap.padding >= a.frame_size
+        || !valid_padding(track.codec_id, a.frame_size, gap.padding)
         || gap.presentation == 0
         || i64::try_from(coded).ok()? != track.duration
         || !coded.is_multiple_of(u64::from(a.frame_size))
@@ -32,7 +42,41 @@ pub(super) fn declared(value: &str, track: &TrackDescriptor) -> Option<AacGaples
     Some(gap)
 }
 
-pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Option<AacGapless> {
+pub(super) fn apply_declared(desc: &mut TrackDescriptor, value: &str) {
+    let Some(gap) = declared(value, desc) else {
+        return;
+    };
+    let time_base = desc.time_base;
+    let start = i64::from(gap.priming);
+    if desc.edit_list.is_empty() {
+        desc.start_time = Timestamp::new(start);
+        // With tag-only gapless signaling, packet timestamps start at
+        // zero and the first audible sample is at the priming offset.
+        if start > 0 {
+            desc.edit_list.push(EditSegment {
+                media_time: Timestamp::NONE,
+                duration: start,
+                time_base,
+                rate: Rational::new(1, 1),
+            });
+        }
+        desc.edit_list.push(EditSegment {
+            media_time: Timestamp::new(start),
+            duration: gap.presentation as i64,
+            time_base,
+            rate: Rational::new(1, 1),
+        });
+    }
+    if let Some((delay, edit)) = desc.single_media_edit()
+        && delay == start
+        && edit.media_time.get() == Some(start)
+        && edit.duration == gap.presentation as i64
+    {
+        desc.set_indexed_gapless(Some(gap));
+    }
+}
+
+pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Option<AudioGapless> {
     let audio = track.params.audio()?;
     let (delay, priming, span) = if track.edit_list.is_empty() {
         (0, 0, track.duration)
@@ -41,7 +85,7 @@ pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Optio
         (delay, edit.media_time.get()?, edit.duration)
     };
     let media_rate = u32::try_from(track.time_base.den).ok()?;
-    if track.codec_id != CodecId::Aac
+    if !matches!(track.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
         || delay != 0
         || span <= 0
         || track.time_base.num != 1
@@ -64,26 +108,43 @@ pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Optio
         return None;
     }
     let (last, rest) = samples.split_last()?;
-    let uniform = samples.iter().enumerate().all(|(i, s)| {
-        s.cts_offset == 0 && i64::try_from(i).ok().and_then(|i| i.checked_mul(frame)) == Some(s.dts)
-    });
-    if !uniform
-        || rest.iter().any(|s| i64::from(s.duration) != frame)
-        || !(1..=frame).contains(&i64::from(last.duration))
-    {
-        return None;
-    }
+    let coded_last = i64::try_from(rest.len()).ok()?.checked_mul(frame)?;
     let end = last
         .dts
         .checked_add(i64::from(last.duration))?
         .min(priming.checked_add(span)?);
-    let padding = last.dts.checked_add(frame)?.checked_sub(end)?;
-    if end <= priming || !(1..frame).contains(&padding) {
+    // A wholly discarded MP3 flush packet can start early on the encoder
+    // clock. Every audible packet must still start on the coded sample grid.
+    let flush_overlap = track.codec_id == CodecId::Mp3 && end <= last.dts;
+    if last.cts_offset != 0
+        || !(1..=frame).contains(&i64::from(last.duration))
+        || (!flush_overlap && last.dts != coded_last)
+        || !(0..frame).contains(&coded_last.checked_sub(last.dts)?)
+    {
         return None;
     }
-    Some(AacGapless {
+    for (i, s) in rest.iter().enumerate() {
+        let start = i64::try_from(i).ok()?.checked_mul(frame)?;
+        let duration = if flush_overlap && i + 1 == rest.len() {
+            last.dts.checked_sub(start)?
+        } else {
+            frame
+        };
+        if s.cts_offset != 0 || s.dts != start || i64::from(s.duration) != duration {
+            return None;
+        }
+    }
+    let padding = coded_last.checked_add(frame)?.checked_sub(end)?;
+    let padding = u32::try_from(padding.checked_mul(scale)?).ok()?;
+    if end <= priming
+        || !valid_padding(track.codec_id, audio.frame_size, padding)
+        || (padding == 0 && (track.codec_id == CodecId::Aac || priming == 0))
+    {
+        return None;
+    }
+    Some(AudioGapless {
         priming: priming_samples as u32,
-        padding: u32::try_from(padding.checked_mul(scale)?).ok()?,
+        padding,
         presentation: (end - priming).checked_mul(scale)? as u64,
     })
 }
@@ -92,7 +153,9 @@ pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Optio
 // window that crosses the explicit edit end. Its trun can be more precise
 // than the original edit's movie timescale.
 pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bool) {
-    if desc.codec_id != CodecId::Aac || (report && desc.indexed_aac_gapless.is_none()) {
+    if !matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
+        || (report && desc.indexed_gapless().is_none())
+    {
         return;
     }
     let Some((_, edit)) = desc.single_media_edit() else {
@@ -111,7 +174,12 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
         .saturating_sub(pkt.pts.raw());
     let tb = Rational::new(1, audio.sample_rate as i32);
     let coded = i64::from(audio.frame_size);
-    if remaining > 0 && rescale_q(remaining, pkt.time_base, tb) < coded {
+    if remaining <= 0 && matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+        pkt.side_data.push(SideData::SampleTrim {
+            skip_start: 0,
+            skip_end: audio.frame_size,
+        });
+    } else if remaining > 0 && rescale_q(remaining, pkt.time_base, tb) < coded {
         let keep = if pkt.duration > 0 {
             remaining.min(pkt.duration)
         } else {
@@ -163,7 +231,7 @@ pub(super) fn zero_span(
 }
 
 pub(super) fn check_extent(
-    gap: AacGapless,
+    gap: AudioGapless,
     desc: &TrackDescriptor,
     samples: &[SampleEntry],
 ) -> Result<()> {
@@ -176,6 +244,7 @@ pub(super) fn check_extent(
     }
     for (i, s) in samples.iter().enumerate() {
         if s.size == 0
+            || s.duration == 0
             || s.cts_offset != 0
             || i64::try_from(i)
                 .ok()

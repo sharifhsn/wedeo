@@ -60,7 +60,7 @@ pub struct TrackState {
     pub cts_offsets: Vec<i32>,
     pub has_cts: bool,
     pub duration_ts: u64,
-    pub indexed_aac_gapless: Option<wedeo_core::AacGapless>,
+    pub indexed_gapless: Option<wedeo_core::AudioGapless>,
     fragment_delay: i64,
 
     // Fragmented MP4 tracking
@@ -303,7 +303,7 @@ impl Mp4Muxer {
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if (self.fragmented && track.indexed_aac_gapless.is_some())
+            let den = if (self.fragmented && track.indexed_gapless().is_some())
                 || matches!(
                     track.codec_id,
                     CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
@@ -517,7 +517,7 @@ impl Mp4Muxer {
                 cts_offsets: Vec::new(),
                 has_cts: false,
                 duration_ts: 0,
-                indexed_aac_gapless: None,
+                indexed_gapless: None,
                 fragment_delay: 0,
                 next_dts: 0,
             });
@@ -575,7 +575,7 @@ impl Mp4Muxer {
         if audio.next().is_some() {
             return;
         }
-        let Some(gap) = desc.indexed_aac_gapless else {
+        let Some(gap) = desc.indexed_gapless() else {
             return;
         };
         let (delay, mut edit) = if desc.edit_list.is_empty() {
@@ -605,14 +605,13 @@ impl Mp4Muxer {
             .rescale(edit.time_base, sample_tb, Rounding::NearInf);
         edit.duration = rescale_q(edit.duration, edit.time_base, sample_tb);
         edit.time_base = sample_tb;
-        if desc.codec_id != CodecId::Aac
-            || !(0..=priming).contains(&delay)
+        if !(0..=priming).contains(&delay)
             || edit.media_time.get() != Some(priming)
             || presented <= 0
             || edit.duration < presented
             || gap.priming >= 16384
-            || gap.padding == 0
-            || gap.padding >= frame
+            || (desc.codec_id == CodecId::Aac && gap.padding == 0)
+            || !super::demuxer::gapless::valid_padding(desc.codec_id, frame, gap.padding)
             || !gap
                 .coded()
                 .is_some_and(|n| n <= i64::MAX as u64 && n.is_multiple_of(u64::from(frame)))
@@ -634,7 +633,7 @@ impl Mp4Muxer {
         };
         for (i, track) in self.tracks.iter_mut().enumerate() {
             if i == index {
-                track.indexed_aac_gapless = Some(gap);
+                track.indexed_gapless = Some(gap);
                 track.edit_list.clear();
                 if priming > 0 {
                     track.edit_list.push(empty(priming));
@@ -926,6 +925,18 @@ impl Mp4Muxer {
         } else {
             duration
         };
+        if let Some(gap) = track.indexed_gapless
+            && track.codec_id == CodecId::Mp3
+            && gap.coded()
+                == track
+                    .duration_ts
+                    .checked_add(u64::from(track.audio_frame_samples))
+            && gap.padding >= track.audio_frame_samples
+            && let Ok(expected) = i64::try_from(track.duration_ts)
+            && (0..samples).contains(&expected.saturating_sub(dts))
+        {
+            dts = expected;
+        }
         let timed_video = track.media_type == MediaType::Video && input_dts.is_some();
         if timed_video {
             let end = dts
@@ -1011,7 +1022,7 @@ impl Mp4Muxer {
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
-        let duration = if let Some(gap) = self.tracks[track_idx].indexed_aac_gapless {
+        let duration = if let Some(gap) = self.tracks[track_idx].indexed_gapless {
             let t = &mut self.tracks[track_idx];
             let frame = t.audio_frame_samples;
             let d = u64::try_from(dts).ok();
@@ -1023,7 +1034,7 @@ impl Mp4Muxer {
             {
                 return Err(Error::invalid_data(
                     "mp4/gapless",
-                    "packet differs from complete AAC copy index",
+                    "packet differs from complete audio copy index",
                 ));
             }
             t.duration_ts += u64::from(frame);
@@ -1107,12 +1118,12 @@ impl Mp4Muxer {
 
         if self.fragmented {
             for t in &self.tracks {
-                if let Some(gap) = t.indexed_aac_gapless
+                if let Some(gap) = t.indexed_gapless
                     && Some(t.duration_ts) != gap.coded()
                 {
                     return Err(Error::invalid_data(
                         "mp4/gapless",
-                        "incomplete indexed AAC copy",
+                        "incomplete indexed audio copy",
                     ));
                 }
             }

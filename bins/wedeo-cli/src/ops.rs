@@ -3699,7 +3699,7 @@ fn retain_gapless_copy<'a>(
         shifted |= c.offset_us != 0;
     }
     for track in &mut header.tracks {
-        if let Some(g) = track.indexed_aac_gapless {
+        if let Some(g) = track.indexed_gapless() {
             let already_aligned = track.single_media_edit().is_some_and(|(delay, _)| {
                 track.params.audio().is_some_and(|a| {
                     rescale_q(
@@ -3710,7 +3710,7 @@ fn retain_gapless_copy<'a>(
                 })
             }) || g.priming == 0;
             if !complete || shifted || (keep_origin && !already_aligned) {
-                track.indexed_aac_gapless = None;
+                track.set_indexed_gapless(None);
             }
         }
     }

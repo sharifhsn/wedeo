@@ -45,7 +45,7 @@ impl ProbeClock {
                     i64::from(a.block_align) * i64::from(a.sample_rate),
                 ))
             })
-        } else if t.indexed_aac_gapless.is_some() {
+        } else if t.indexed_gapless().is_some() {
             Some(t.duration)
         } else if let Some((d, e)) = edit {
             Some(t.duration.min(d.saturating_add(e.duration)))
@@ -72,7 +72,13 @@ impl ProbeClock {
             output,
             duration,
             shift: delay.saturating_sub(media_start),
-            media_start,
+            // The MOV reader supplies Layer II/III skip side data itself.
+            // An empty initialization segment does not trigger mov_fix_index.
+            media_start: if format == "mp4" && matches!(t.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+                0
+            } else {
+                media_start
+            },
             cursor: 0,
             raw,
             first: true,

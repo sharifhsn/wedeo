@@ -761,16 +761,18 @@ bitflags! {
     }
 }
 
-/// Gapless counts for a complete contiguous AAC copy, taken from its sample
+/// Gapless counts for a complete contiguous audio copy, taken from its sample
 /// index or an explicit gapless declaration consistent with the media duration.
 /// Clear this when clipping, filtering, or encoding the indexed packets.
 #[derive(Debug, Clone, Copy)]
-pub struct AacGapless {
+pub struct AudioGapless {
     pub priming: u32,
     pub padding: u32,
     pub presentation: u64,
 }
-impl AacGapless {
+pub type AacGapless = AudioGapless;
+
+impl AudioGapless {
     pub fn coded(self) -> Option<u64> {
         self.presentation
             .checked_add(u64::from(self.priming))?
@@ -790,6 +792,7 @@ pub struct TrackDescriptor {
     /// Complete interleaved sample frames in the first PCM packet, when known.
     pub first_pcm_packet_samples: Option<u32>,
     pub indexed_aac_gapless: Option<AacGapless>,
+    pub indexed_mpeg_audio_gapless: Option<AudioGapless>,
     pub duration: i64,
     pub nb_frames: Option<u64>,
     pub language: Option<String>,
@@ -800,6 +803,21 @@ pub struct TrackDescriptor {
 }
 
 impl TrackDescriptor {
+    pub fn indexed_gapless(&self) -> Option<AudioGapless> {
+        match self.codec_id {
+            CodecId::Aac => self.indexed_aac_gapless,
+            CodecId::Mp2 | CodecId::Mp3 => self.indexed_mpeg_audio_gapless,
+            _ => None,
+        }
+    }
+    pub fn set_indexed_gapless(&mut self, value: Option<AudioGapless>) {
+        match self.codec_id {
+            CodecId::Aac => self.indexed_aac_gapless = value,
+            CodecId::Mp2 | CodecId::Mp3 => self.indexed_mpeg_audio_gapless = value,
+            _ => {}
+        }
+    }
+
     /// Record packet geometry independently of a codec's fixed frame size.
     pub fn observe_first_pcm_packet(&mut self, bytes: u64) {
         if let Some(width) = self.codec_id.pcm_coded_bytes()
@@ -858,6 +876,7 @@ impl TrackDescriptor {
             start_time: Timestamp::NONE,
             first_pcm_packet_samples: None,
             indexed_aac_gapless: None,
+            indexed_mpeg_audio_gapless: None,
             nb_frames: None,
             language: None,
             disposition: TrackDisposition::empty(),

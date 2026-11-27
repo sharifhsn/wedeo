@@ -67,6 +67,7 @@ jobs:
           python3 scripts/check_mpegts_audio.py --wedeo target/debug/wedeo
           python3 scripts/check_mpegts_write.py --wedeo target/debug/wedeo
           python3 scripts/check_fragmented_aac.py --wedeo target/debug/wedeo
+          python3 scripts/check_mpeg_audio_fragments.py --wedeo target/debug/wedeo
           python3 scripts/check_aac_profiles.py --wedeo target/debug/wedeo
           python3 scripts/check_alac.py --wedeo target/debug/wedeo
           python3 scripts/check_flac.py --wedeo target/debug/wedeo
