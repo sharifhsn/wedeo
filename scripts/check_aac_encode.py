@@ -76,10 +76,12 @@ def main():
                  (48000,6,"5.1(side)"),(44100,3,"3.0(back)"),(48000,4,"quad"),(48000,4,"quad(side)"),
                  (48000,6,"6.0"),(48000,6,"hexagonal"),(48000,7,"6.1"),
                  (48000,7,"6.1(back)"),(48000,7,"7.0"),(48000,7,"7.0(front)"),
-                 (48000,8,"7.1"),(48000,8,"7.1(wide)"),(48000,8,"7.1(wide-side)")]
+                 (48000,8,"7.1"),(48000,8,"7.1(wide)"),(48000,8,"7.1(wide-side)"),(48000,3,"2.1"),(48000,4,"3.1"),
+                 (48000,5,"4.1"),(48000,6,"6.0(front)"),(48000,7,"6.1(front)"),(48000,8,"octagonal")]
         for rate,ch,layout in cases:
             n = rate//4 + 37
-            pcm = source(n,rate,ch,layout,3 if layout.startswith(("5.1","6.1","7.1")) else None)
+            lfe = 2 if layout in ("2.1","6.1(front)") else 3 if ".1" in layout else None
+            pcm = source(n,rate,ch,layout,lfe)
             for fmt in ("mp4","matroska","adts"):
                 opts = ["-i",wav,"-c:a","aac","-f",fmt]
                 run(native,"ffmpeg","-y",*opts,out)
@@ -98,7 +100,8 @@ def main():
                 # aacenc.c declares side-surround pairs as back pairs in its PCE.
                 assert native_clocks[0][0].pop("channel_layout") == layout
                 reference_layout = ref_clocks[0][0].pop("channel_layout")
-                aliases = {"6.0":"hexagonal", "6.1":"6.1(back)", "7.1(wide-side)":"7.1(wide)",
+                aliases = {"6.0(front)":"6 channels (FL+FR+BL+BR+FLC+FRC)",
+                           "6.1(front)":"7 channels (FL+FR+LFE+BL+BR+FLC+FRC)", "6.0":"hexagonal", "6.1":"6.1(back)", "7.1(wide-side)":"7.1(wide)",
                            "7.0(front)":"7 channels (FL+FR+FC+BL+BR+FLC+FRC)"}
                 assert reference_layout in (layout, aliases.get(layout,layout.removesuffix("(side)"))), (layout,fmt,reference_layout)
                 assert native_clocks == ref_clocks, (layout,fmt,native_clocks,ref_clocks)
@@ -131,9 +134,9 @@ def main():
             assert min(scores)>75, (layout,scores)
             print(layout, "ADTS copy bytes", len(got), "decoder SNR",round(min(scores),1),flush=True)
 
-        for layout, ch in [("mono", 1), ("7.0", 7), ("7.1", 8)]:
+        for layout, ch in [("mono", 1), ("2.1", 3), ("7.0", 7), ("7.1", 8)]:
             for n in (1,1023,1024,1025,2048,2049):
-                source(n,48000,ch,layout,3 if ch == 8 else None)
+                source(n,48000,ch,layout,2 if ch == 3 else 3 if ch == 8 else None)
                 for fmt in ("adts","matroska","mp4"):
                     opts = ["-i",wav,"-c:a","aac","-f",fmt]
                     run(native,"ffmpeg","-y",*opts,out)
@@ -143,7 +146,7 @@ def main():
                     demux = "aac" if fmt == "adts" else None
                     expected = len(read(reference, demux))
                     assert len(read(out, demux)) == len(read(extracted)) == expected, (layout,n,fmt,expected)
-        print("54 EOS/priming controls passed")
+        print("72 EOS/priming controls passed")
         # Identical PCM has a sample clock in WAV and a millisecond clock in
         # Matroska. Both encoded movies must end on the exact last sample.
         carrier = d/"pcm.mkv"
@@ -187,6 +190,33 @@ def main():
                 ref_scores = [snr(pcm[c::2],ref_pcm[c::2]) for c in range(2)]
                 assert max(r-s for r,s in zip(ref_scores,scores)) < 2.5, (bitrate, ref_scores, scores)
         print("Three requested bitrates produced independently decodable stereo audio")
+        # Guard the shared surround budget with a full second of distinct tones.
+        pcm = source(48037,48000,8,"7.1",3)
+        scores = []
+        for encoder in ([native,"ffmpeg","-y"],ref):
+            run(*encoder,"-i",wav,"-c:a","aac","-b:a","384000","-f","mp4",out)
+            actual = read(out)
+            scores.append(min(snr(pcm[c::8],actual[c::8]) for c in range(8)))
+        assert scores[0] > 22 and scores[1] - scores[0] < 2.5, scores
+
+        # Exercise the low-frequency element separately from stereo cross-talk.
+        # A 61 Hz tone must survive. A 2 kHz tone must be removed by the LFE filter.
+        for frequency in (61,2000):
+            n = 12037
+            pcm = array.array("h",(round(10000*math.sin(i*math.tau*frequency/48000)) if c==2 else 0
+                                   for i in range(n) for c in range(3)))
+            run(*ref,"-f","s16le","-ar","48000","-ch_layout","2.1","-i","pipe:0",wav,
+                data=pcm.tobytes() if sys.byteorder == "little" else swapped(pcm))
+            for encoder in ([native,"ffmpeg","-y"],ref):
+                run(*encoder,"-i",wav,"-c:a","aac","-f","mp4",out)
+                actual = read(out)
+                assert len(actual)==len(pcm) and not any(actual[0::3]) and not any(actual[1::3])
+                steady = actual[2048*3+2:(n-2048)*3:3]
+                if frequency==61:
+                    assert snr(pcm[2048*3+2:(n-2048)*3:3],steady)>24
+                else:
+                    assert max(map(abs,steady)) < 30
+        print("Isolated LFE passband, stopband and surround quality comparisons passed")
         # Scope private AAC options to output audio ordinals, with the last
         # matching option winning. Inspect the bitstream map after remuxing.
         source(12037,48000,2,"stereo")
@@ -213,7 +243,7 @@ def main():
         for profile in ("aac_he","aac_main","bogus"):
             rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-profile:a",profile,"-f","mp4",out],
                      b"unsupported AAC encoder profile")
-        source(10009,48000,3,"2.1",2)
+        source(10009,48000,6,"3.1.2",3)
         rejected([native,"ffmpeg","-y","-i",wav,"-c:a","aac","-f","mp4",out],
                  b"unsupported AAC program configuration")
         source(10007,48000,1,"mono")

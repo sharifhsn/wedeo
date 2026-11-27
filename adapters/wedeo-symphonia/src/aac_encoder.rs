@@ -1,6 +1,7 @@
 //! Streaming AAC-LC encoder. Packet timestamps include the MDCT overlap (aacenc.c).
+mod lfe;
 mod program;
-use program::Config;
+use program::{Added, Config};
 use rusty_aac::{AacEncoder, AacEncoderConfig, AacTuning};
 use wedeo_core::*;
 
@@ -103,7 +104,7 @@ impl EncoderFactory for Factory {
         let rate = a.sample_rate;
         let config = Config::new(rate, &a.channel_layout, a.bit_rate, self.force_pce)?;
         Ok(Box::new(Stream {
-            backend: Elements::new(&config, self.pns),
+            backend: Elements::new(&config, self.pns, channels as usize, rate),
             pns: self.pns,
             channels: channels as u16,
             rate,
@@ -132,118 +133,183 @@ fn streaming_encoder(bitrate_bps: u32, pns: bool) -> AacEncoder {
     encoder
 }
 
-// Encode the bed and optional SCE/CPE on the same overlap and sample clock.
+// All elements use the same 1024-sample hop. A bed remains on the ordinary
+// streaming encoder; each added element owns its channel state and overlap.
+enum Coder {
+    Full(Box<AacEncoder>),
+    Lfe(lfe::Lfe),
+}
+
+struct Lane {
+    coder: Coder,
+    range: std::ops::Range<usize>,
+    pcm: Vec<f32>,
+}
+
 struct Elements {
     bed: AacEncoder,
-    extra: Option<AacEncoder>,
+    bed_channels: Vec<usize>,
     bed_pcm: Vec<f32>,
-    extra_pcm: Vec<f32>,
+    lanes: Vec<Lane>,
 }
-
 impl Elements {
-    fn new(config: &Config, pns: bool) -> Self {
+    fn new(config: &Config, pns: bool, channels: usize, rate: u32) -> Self {
+        let mut budget = config.bitrate;
+        let lanes: Vec<_> = config
+            .added
+            .iter()
+            .map(|&(part, share)| {
+                budget -= share;
+                let coder = match part {
+                    Added::Lfe(_) => Coder::Lfe(lfe::Lfe::new(rate, share)),
+                    _ => Coder::Full(Box::new(streaming_encoder(share.max(1), pns))),
+                };
+                Lane {
+                    coder,
+                    range: part.range(),
+                    pcm: Vec::new(),
+                }
+            })
+            .collect();
+        let bed_channels = (0..channels)
+            .filter(|c| !lanes.iter().any(|lane| lane.range.contains(c)))
+            .collect();
         Self {
-            bed: streaming_encoder(config.bitrate - config.extra_rate, pns),
-            extra: (!config.extra.is_empty())
-                .then(|| streaming_encoder(config.extra_rate.max(1), pns)),
+            bed: streaming_encoder(budget.max(1), pns),
+            bed_channels,
             bed_pcm: Vec::new(),
-            extra_pcm: Vec::new(),
+            lanes,
         }
     }
-
-    fn push(&mut self, bytes: &[u8], channels: u16, rate: u32, config: &Config) -> Result<()> {
+    fn push(&mut self, bytes: &[u8], channels: u16, rate: u32) -> Result<()> {
         let samples = bytes.as_chunks::<4>().0;
-        let append = |dst: &mut Vec<f32>, src: &[[u8; 4]]| {
-            dst.extend(src.iter().copied().map(f32::from_ne_bytes));
-        };
-        let encode = |enc: &mut AacEncoder, pcm: &[f32], n| {
-            enc.push_pcm(pcm, n, rate)
-                .map_err(|e| Error::invalid_data("aac", e.to_string()))
-        };
         self.bed_pcm.clear();
-        if let Some(enc) = &mut self.extra {
-            self.extra_pcm.clear();
-            for frame in samples.chunks_exact(usize::from(channels)) {
-                append(&mut self.bed_pcm, &frame[..config.extra.start]);
-                append(&mut self.extra_pcm, &frame[config.extra.clone()]);
-                append(&mut self.bed_pcm, &frame[config.extra.end..]);
-            }
-            let added = config.extra.len() as u16;
-            encode(&mut self.bed, &self.bed_pcm, channels - added)?;
-            encode(enc, &self.extra_pcm, added)
+        for lane in &mut self.lanes {
+            lane.pcm.clear();
+        }
+        if self.lanes.is_empty() {
+            self.bed_pcm
+                .extend(samples.iter().copied().map(f32::from_ne_bytes));
         } else {
-            append(&mut self.bed_pcm, samples);
-            encode(&mut self.bed, &self.bed_pcm, channels)
+            for frame in samples.chunks_exact(usize::from(channels)) {
+                self.bed_pcm.extend(
+                    self.bed_channels
+                        .iter()
+                        .map(|&i| f32::from_ne_bytes(frame[i])),
+                );
+                for lane in &mut self.lanes {
+                    lane.pcm.extend(
+                        frame[lane.range.clone()]
+                            .iter()
+                            .copied()
+                            .map(f32::from_ne_bytes),
+                    );
+                }
+            }
+        }
+        self.bed
+            .push_pcm(&self.bed_pcm, self.bed_channels.len() as u16, rate)
+            .map_err(|e| Error::invalid_data("aac", e.to_string()))?;
+        for lane in &mut self.lanes {
+            match &mut lane.coder {
+                Coder::Full(enc) => enc
+                    .push_pcm(&lane.pcm, lane.range.len() as u16, rate)
+                    .map_err(|e| Error::invalid_data("aac", e.to_string()))?,
+                Coder::Lfe(enc) => enc.push(&lane.pcm),
+            }
+        }
+        Ok(())
+    }
+    fn finish(&mut self) {
+        self.bed.finish();
+        for lane in &mut self.lanes {
+            match &mut lane.coder {
+                Coder::Full(enc) => enc.finish(),
+                Coder::Lfe(enc) => enc.finish(),
+            }
         }
     }
-
-    fn next(&mut self, config: &Config) -> Result<RecvStatus<rusty_aac::encode::EncodedPacket>> {
-        let pull = |enc: &mut AacEncoder| match enc.next_packet() {
-            Ok(p) => Ok(RecvStatus::Ready(p)),
-            Err(rusty_aac::Error::Again) => Ok(RecvStatus::NeedMore),
-            Err(rusty_aac::Error::Eof) => Ok(RecvStatus::Eof),
-            Err(e) => Err(Error::invalid_data("aac", e.to_string())),
-        };
-        let bed = pull(&mut self.bed)?;
-        let Some(extra) = &mut self.extra else {
-            return Ok(bed);
-        };
-        match (bed, pull(extra)?) {
-            (RecvStatus::Ready(mut a), RecvStatus::Ready(b))
-                if a.pts == b.pts && a.duration == b.duration =>
-            {
-                a.data = append_element(&a.data, &b.data, config.extra.len() == 2)?;
-                Ok(RecvStatus::Ready(a))
+    fn next(&mut self) -> Result<RecvStatus<rusty_aac::encode::EncodedPacket>> {
+        let mut bed = match self.bed.next_packet() {
+            Ok(p) => p,
+            Err(rusty_aac::Error::Again) => return Ok(RecvStatus::NeedMore),
+            Err(rusty_aac::Error::Eof) => {
+                for lane in &mut self.lanes {
+                    let drained = match &mut lane.coder {
+                        Coder::Full(enc) => matches!(enc.next_packet(), Err(rusty_aac::Error::Eof)),
+                        Coder::Lfe(enc) => enc.is_drained(),
+                    };
+                    if !drained {
+                        return Err(Error::internal("aac", "undrained channel element at EOF"));
+                    }
+                }
+                return Ok(RecvStatus::Eof);
             }
-            (RecvStatus::NeedMore, RecvStatus::NeedMore) => Ok(RecvStatus::NeedMore),
-            (RecvStatus::Eof, RecvStatus::Eof) => Ok(RecvStatus::Eof),
-            _ => Err(Error::internal(
+            Err(e) => return Err(Error::invalid_data("aac", e.to_string())),
+        };
+        if !self.lanes.is_empty() {
+            let mut out = rusty_aac::encode::BitWriter::new();
+            copy_elements(&mut out, &bed.data, None)?;
+            for (i, lane) in self.lanes.iter_mut().enumerate() {
+                let tag = 4 + i as u8;
+                match &mut lane.coder {
+                    Coder::Lfe(enc) => enc.element(tag, &mut out)?,
+                    Coder::Full(enc) => {
+                        let other = enc
+                            .next_packet()
+                            .map_err(|e| Error::internal("aac", e.to_string()))?;
+                        if other.pts != bed.pts || other.duration != bed.duration {
+                            return Err(Error::internal(
+                                "aac",
+                                "element encoders lost frame synchronization",
+                            ));
+                        }
+                        copy_elements(&mut out, &other.data, Some((lane.range.len() == 2, tag)))?;
+                    }
+                }
+            }
+            out.write(7, 3);
+            bed.data = out.into_bytes();
+        }
+        Ok(RecvStatus::Ready(bed))
+    }
+}
+
+fn copy_elements(
+    out: &mut rusty_aac::encode::BitWriter,
+    data: &[u8],
+    retag: Option<(bool, u8)>,
+) -> Result<()> {
+    let last = data
+        .last()
+        .copied()
+        .filter(|&b| b != 0)
+        .ok_or_else(|| Error::internal("aac", "missing element terminator"))?;
+    let mut bits = (data.len() * 8)
+        .checked_sub(last.trailing_zeros() as usize + 3)
+        .ok_or_else(|| Error::internal("aac", "short element terminator"))?;
+    let mut input = BitReader::new(data);
+    if let Some((paired, tag)) = retag {
+        let id = if paired { 0x10 } else { 0 };
+        if bits < 7 || input.read_bits(7)? != id {
+            return Err(Error::internal(
                 "aac",
-                "element encoders lost frame synchronization",
-            )),
+                "unexpected additional channel element or tag",
+            ));
         }
+        out.write(id | u32::from(tag), 7);
+        bits -= 7;
     }
-}
-
-// Only accepts the local encoder's element sequence followed by ID_END and
-// zero byte alignment. Both payloads become one raw_data_block with one END.
-fn append_element(bed: &[u8], extra: &[u8], paired: bool) -> Result<Vec<u8>> {
-    let mut out = BitWriter::new();
-    for (data, retag) in [(bed, false), (extra, true)] {
-        let last = data
-            .last()
-            .copied()
-            .filter(|&b| b != 0)
-            .ok_or_else(|| Error::internal("aac", "missing element terminator"))?;
-        let payload = (data.len() * 8)
-            .checked_sub(last.trailing_zeros() as usize + 3)
-            .ok_or_else(|| Error::internal("aac", "short element terminator"))?;
-        let mut input = BitReader::new(data);
-        let mut bits = payload;
-        if retag {
-            let id = if paired { 0x10 } else { 0 };
-            if bits < 7 || input.read_bits(7)? != id {
-                return Err(Error::internal(
-                    "aac",
-                    "unexpected additional channel element or tag",
-                ));
-            }
-            out.write_bits(id | 4, 7);
-            bits -= 7;
-        }
-        while bits > 0 {
-            let n = bits.min(32) as u32;
-            out.write_bits(input.read_bits(n)?, n);
-            bits -= n as usize;
-        }
-        if input.read_bits(3)? != 7 {
-            return Err(Error::internal("aac", "invalid element terminator"));
-        }
+    while bits > 0 {
+        let n = bits.min(32) as u32;
+        out.write(input.read_bits(n)?, n);
+        bits -= n as usize;
     }
-    out.write_bits(7, 3);
-    Ok(out.finish())
+    if input.read_bits(3)? != 7 {
+        return Err(Error::internal("aac", "invalid element terminator"));
+    }
+    Ok(())
 }
-
 struct Stream {
     backend: Elements,
     pns: bool,
@@ -288,22 +354,18 @@ impl Encoder for Stream {
                 .get(..n)
                 .ok_or_else(|| Error::invalid_data("aac", "truncated PCM"))?;
             if !bytes.is_empty() {
-                self.backend
-                    .push(bytes, self.channels, self.rate, &self.config)?;
+                self.backend.push(bytes, self.channels, self.rate)?;
                 self.clock.submit(a)?;
                 self.drain = true;
             }
         } else if !self.eos {
-            self.backend.bed.finish();
-            if let Some(extra) = &mut self.backend.extra {
-                extra.finish();
-            }
+            self.backend.finish();
             self.eos = true;
         }
         Ok(SendStatus::Accepted)
     }
     fn receive_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        let coded = match self.backend.next(&self.config)? {
+        let coded = match self.backend.next()? {
             RecvStatus::Ready(p) => p,
             RecvStatus::NeedMore => {
                 self.drain = false;
@@ -334,7 +396,12 @@ impl Encoder for Stream {
         Ok(RecvStatus::Ready(p))
     }
     fn flush(&mut self) {
-        self.backend = Elements::new(&self.config, self.pns);
+        self.backend = Elements::new(
+            &self.config,
+            self.pns,
+            usize::from(self.channels),
+            self.rate,
+        );
         self.clock = Default::default();
         self.eos = false;
         self.drain = false;

@@ -1,72 +1,126 @@
 //! AAC-LC spatial element assignment and default element bitrate budgets.
 use super::*;
-use std::ops::Range;
 
+#[derive(Clone, Copy)]
+pub(super) enum Added {
+    Single(usize),
+    Pair(usize),
+    Lfe(usize),
+}
+
+impl Added {
+    pub fn range(self) -> std::ops::Range<usize> {
+        let (start, width) = match self {
+            Self::Single(i) | Self::Lfe(i) => (i, 1),
+            Self::Pair(i) => (i, 2),
+        };
+        start..start + width
+    }
+    fn weight(self) -> u32 {
+        match self {
+            Self::Single(_) => 69000,
+            Self::Pair(_) => 128000,
+            Self::Lfe(_) => 16000,
+        }
+    }
+}
+
+#[derive(Default)]
 struct Program {
-    front: &'static [u8],
-    side: &'static [u8],
-    back: &'static [u8],
-    lfe: &'static [u8],
-    /// Contiguous input speakers assigned to an additional SCE or CPE.
-    additional: Range<usize>,
+    front: Vec<u8>,
+    side: Vec<u8>,
+    back: Vec<u8>,
+    lfe: Vec<u8>,
+    additional: Vec<Added>,
 }
 
 impl Program {
     fn layout(layout: &ChannelLayout, force_pce: bool) -> Result<Option<Self>> {
+        use Channel::*;
         let channels = layout.nb_channels;
-        if !force_pce
-            && (1..=6).contains(&channels)
+        let indexed = (1..=6).contains(&channels)
             && layout.channels
-                == wedeo_syntax::aac::channel_layout_from_config(channels as u8).channels
-        {
+                == wedeo_syntax::aac::channel_layout_from_config(channels as u8).channels;
+        if indexed && !force_pce {
             return Ok(None);
         }
-        // A pair uses bit 4. Tags 0..3 belong to the bed; tag 4 is the
-        // additional element. Entries in each group follow AAC speaker order.
-        let (front, side, back, lfe, additional): (&[u8], &[u8], &[u8], &[u8], _) =
-            match layout.wav_channel_mask() {
-                Some(0x04) => (&[0], &[], &[], &[], 0..0),
-                Some(0x03) => (&[0x10], &[], &[], &[], 0..0),
-                Some(0x07) => (&[0, 0x11], &[], &[], &[], 0..0),
-                Some(0x107) => (&[0, 0x11], &[], &[2], &[], 0..0),
-                Some(0x37) => (&[0, 0x11], &[], &[0x12], &[], 0..0),
-                Some(0x3f) => (&[0, 0x11], &[], &[0x12], &[3], 0..0),
-                Some(0x103) => (&[0x11], &[], &[0], &[], 0..0), // 3.0(back)
-                Some(0x33) => (&[0x10], &[], &[0x14], &[], 2..4), // quad
-                Some(0x603) => (&[0x10], &[0x14], &[], &[], 2..4), // quad(side)
-                Some(0x607) => (&[0, 0x11], &[0x12], &[], &[], 0..0), // 5.0(side)
-                Some(0x60f) => (&[0, 0x11], &[0x12], &[], &[3], 0..0), // 5.1(side)
-                Some(0x707) => (&[0, 0x11], &[0x12], &[4], &[], 3..4), // 6.0
-                Some(0x137) => (&[0, 0x11], &[], &[0x12, 4], &[], 5..6), // hexagonal
-                Some(0x70f) => (&[0, 0x11], &[0x12], &[4], &[3], 4..5), // 6.1
-                Some(0x13f) => (&[0, 0x11], &[], &[0x12, 4], &[3], 6..7), // 6.1(back)
-                Some(0x637) => (&[0, 0x11], &[0x14], &[0x12], &[], 5..7), // 7.0
-                Some(0x6c7) => (&[0, 0x14, 0x11], &[0x12], &[], &[], 3..5), // 7.0(front)
-                Some(0x63f) => (&[0, 0x11], &[0x14], &[0x12], &[3], 6..8), // 7.1
-                Some(0xff) => (&[0, 0x14, 0x11], &[], &[0x12], &[3], 6..8), // 7.1(wide)
-                Some(0x6cf) => (&[0, 0x14, 0x11], &[0x12], &[], &[3], 4..6), // 7.1(wide-side)
-                _ => {
-                    return Err(Error::unsupported(
-                        "aac",
-                        "speaker assignments require an unsupported AAC program configuration",
-                    ));
+        let unsupported = || {
+            Error::unsupported(
+                "aac",
+                "speaker assignments require an unsupported AAC program configuration",
+            )
+        };
+        let mask = layout.wav_channel_mask().ok_or_else(unsupported)?;
+        let mut program = Self::default();
+
+        // Preserve the ordinary backend's element sequence for indexed beds
+        // and the previously supported alternate assignments of those elements.
+        if indexed || matches!(mask, 0x103 | 0x607 | 0x60f) {
+            match channels {
+                1 => program.front.push(0),
+                2 => program.front.push(0x10),
+                3 if mask == 0x103 => {
+                    program.front.push(0x11);
+                    program.back.push(0);
                 }
+                _ => {
+                    program.front.extend([0, 0x11]);
+                    if channels == 4 {
+                        program.back.push(2);
+                    }
+                    if channels >= 5 {
+                        if mask & 0x600 != 0 {
+                            program.side.push(0x12);
+                        } else {
+                            program.back.push(0x12);
+                        }
+                    }
+                    if channels == 6 {
+                        program.lfe.push(3);
+                    }
+                }
+            }
+        } else {
+            // FL/FR form the bed CPE. Give the other speakers their own
+            // elements, retaining contiguous source pairs in WAVE order.
+            let [FrontLeft, FrontRight, others @ ..] = layout.channels.as_slice() else {
+                return Err(unsupported());
             };
-        Ok(Some(Self {
-            front,
-            side,
-            back,
-            lfe,
-            additional,
-        }))
+            let mut i = 0;
+            while i < others.len() {
+                let src = i + 2;
+                let tag = 4 + program.additional.len() as u8;
+                let (element, group) = match others[i..] {
+                    [FrontCenter, ..] => (Added::Single(src), &mut program.front),
+                    [FrontLeftOfCenter, FrontRightOfCenter, ..] => {
+                        (Added::Pair(src), &mut program.front)
+                    }
+                    [SideLeft, SideRight, ..] => (Added::Pair(src), &mut program.side),
+                    [BackLeft, BackRight, ..] => (Added::Pair(src), &mut program.back),
+                    [BackCenter, ..] => (Added::Single(src), &mut program.back),
+                    [LowFrequency, ..] => (Added::Lfe(src), &mut program.lfe),
+                    _ => return Err(unsupported()),
+                };
+                group.push(if matches!(element, Added::Pair(_)) {
+                    tag | 0x10
+                } else {
+                    tag
+                });
+                i += element.range().len();
+                program.additional.push(element);
+            }
+            // AAC front order is center, inner pair (if present), outer pair.
+            program.front.push(0x10);
+        }
+        Ok(Some(program))
     }
 
     fn budget(&self) -> u32 {
         let full_range: u32 = self
             .front
             .iter()
-            .chain(self.side)
-            .chain(self.back)
+            .chain(&self.side)
+            .chain(&self.back)
             .map(|&tag| if tag & 0x10 != 0 { 128000 } else { 69000 })
             .sum();
         full_range + self.lfe.len() as u32 * 16000
@@ -82,15 +136,15 @@ impl Program {
         b.write_bits(0, 4); // program tag
         b.write_bits(1, 2); // AAC-LC profile
         b.write_bits(u32::from(index), 4);
-        for group in [self.front, self.side, self.back] {
+        for group in [&self.front, &self.side, &self.back] {
             b.write_bits(group.len() as u32, 4);
         }
         b.write_bits(self.lfe.len() as u32, 2);
         b.write_bits(0, 10); // data, coupling and mixdown flags
-        for &tag in self.front.iter().chain(self.side).chain(self.back) {
+        for &tag in self.front.iter().chain(&self.side).chain(&self.back) {
             b.write_bits(u32::from(tag), 5);
         }
-        for &tag in self.lfe {
+        for &tag in &self.lfe {
             b.write_bits(u32::from(tag), 4);
         }
         b.write_bits(0, ((8 - b.bit_len() % 8) % 8) as u32);
@@ -102,8 +156,7 @@ impl Program {
 pub(super) struct Config {
     pub header: Vec<u8>,
     pub bitrate: u32,
-    pub extra_rate: u32,
-    pub extra: Range<usize>,
+    pub added: Vec<(Added, u32)>,
 }
 
 impl Config {
@@ -115,19 +168,30 @@ impl Config {
             requested
         };
         let bitrate = wedeo_syntax::aac::encoder_bitrate(rate, layout.nb_channels, requested)?;
-        let (mut header, extra_rate, extra) = if let Some(p) = program {
-            let weight = match p.additional.len() {
-                1 => 69000,
-                2 => 128000,
-                _ => 0,
-            };
-            let share = u64::from(bitrate) * weight / u64::from(p.budget());
-            (p.config(rate)?, share as u32, p.additional)
+        let (mut header, added) = if let Some(p) = program {
+            let budget = u64::from(p.budget());
+            let added = p
+                .additional
+                .iter()
+                .map(|&part| {
+                    let rate = u64::from(bitrate) * u64::from(part.weight()) / budget;
+                    (part, rate as u32)
+                })
+                .collect();
+            let header = p.config(rate)?;
+            let decoded =
+                wedeo_syntax::aac::parse_audio_specific_config(&header)?.output_layout(&header)?;
+            if decoded.channels != layout.channels {
+                return Err(Error::unsupported(
+                    "aac",
+                    "speaker assignments require an unsupported AAC program configuration",
+                ));
+            }
+            (header, added)
         } else {
             (
                 rusty_aac::audio_specific_config_bytes(rate, layout.nb_channels as u16),
-                0,
-                0..0,
+                Vec::new(),
             )
         };
         // Explicit sbrPresentFlag=0, as in put_audio_specific_config in aacenc.c.
@@ -135,8 +199,7 @@ impl Config {
         Ok(Self {
             header,
             bitrate,
-            extra_rate,
-            extra,
+            added,
         })
     }
 }
