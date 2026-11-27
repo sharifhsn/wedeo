@@ -78,6 +78,15 @@ def main():
                     boxed = d / "copy.mka"
                     run(*wd, "-i", out, "-c", "copy", boxed)
                     assert run(*wd, "-i", boxed, "-c", "copy", "-f", "eac3", "pipe:1") == coded
+        # These one-frame elementary files also resemble AV1 when only a
+        # few bytes are considered. Probe stdin with no extension hint.
+        for count, bps, frames in [(1, 192000, 1536), (255, 2500000, 512), (256, 2500000, 512)]:
+            samples = signal(count, 48000, 1)
+            run(*ff, "-f", "s16le", "-ar", "48000", "-ac", "1", "-i", "pipe:0", "-c:a", "pcm_s16le",
+                wav, data=samples.tobytes() if sys.byteorder == "little" else swapped(samples))
+            one = run(*wd, "-i", wav, "-c:a", "eac3", "-b:a", str(bps), "-f", "eac3", "pipe:1")
+            run(*wd, "-i", "pipe:0", "-c:a", "pcm_f32le", decoded, data=one)
+            assert len(pcm(decoded)) == frames*4
         fixture = Path(__file__).resolve().parents[1] / "tests/wedeo-oracle/data/eac3_71_tones.eac3"
         original = fixture.read_bytes()
         expected = pcm(fixture, True)

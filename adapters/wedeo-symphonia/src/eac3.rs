@@ -62,6 +62,13 @@ impl DemuxerFactory for Format {
             .is_some_and(|p| EnhancedHeader::parse(p).is_ok())
         {
             100
+        } else if b.len() == h.bytes {
+            // An isolated enhanced syncframe can also resemble low-overhead
+            // AV1 OBUs. The complete frame and its footer identify the audio.
+            let verified = h
+                .canonical(b)
+                .is_ok_and(|raw| oxideav_ac3::crc::verify_eac3_syncframe(&raw, h.bytes).all_ok());
+            if verified { 100 } else { 96 }
         } else if b.len() >= h.bytes || ext == Some("eac3") {
             75
         } else {
