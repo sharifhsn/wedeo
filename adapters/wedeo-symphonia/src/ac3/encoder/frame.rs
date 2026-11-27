@@ -186,12 +186,16 @@ impl FrameEncoder {
             anchors.push(self.blocks);
             for range in anchors.windows(2) {
                 let (start, stop) = (range[0], range[1]);
-                let stride = if lfe || stop - start >= 4 {
+                // FFmpeg exp_strategy_reuse_tab (ac3enc.c). Shorter Annex E
+                // frames have room for finer exponents even without reuse.
+                let stride = if lfe {
                     1
-                } else if stop - start == 1 {
-                    4
                 } else {
-                    2
+                    match (self.blocks, stop - start) {
+                        (6, 1) => 4,
+                        (6, 2 | 3) | (3, 1 | 2) => 2,
+                        _ => 1,
+                    }
                 };
                 let mut exp = row[start].exp;
                 for other in &row[start + 1..stop] {

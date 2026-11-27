@@ -12,6 +12,12 @@ pub(crate) trait FrameInfo: Sized + Send {
     fn bitrate(&self) -> u32;
     fn params(&self) -> AudioStreamParams;
     fn same_signal(&self, other: &Self) -> bool;
+    fn dependent(&self) -> bool {
+        false
+    }
+    fn unit_params(&self, _: &Packet) -> Result<AudioStreamParams> {
+        Ok(self.params())
+    }
 }
 impl FrameInfo for wedeo_syntax::ac3::Header {
     const CODEC: CodecId = CodecId::Ac3;
@@ -122,10 +128,54 @@ fn read_frame<H: FrameInfo>(
     p.flags |= PacketFlags::KEY;
     Ok(Some((h, p)))
 }
+fn read_unit<H: FrameInfo>(
+    src: &mut BufByteSource,
+    pending: &mut Option<(H, Packet)>,
+    meta: Option<&mut Metadata>,
+) -> Result<Option<(H, Packet)>> {
+    let part = if let Some(v) = pending.take() {
+        Some(v)
+    } else {
+        read_frame::<H>(src, meta)?
+    };
+    let Some((h, mut first)) = part else {
+        return Ok(None);
+    };
+    if H::CODEC != CodecId::Eac3 {
+        return Ok(Some((h, first)));
+    }
+    if h.dependent() {
+        return Err(Error::invalid_data("eac3", "orphan dependent substream"));
+    }
+    let mut joined = Vec::new();
+    let mut count = 0;
+    while let Some((next, p)) = read_frame::<H>(src, None)? {
+        if !next.dependent() {
+            *pending = Some((next, p));
+            break;
+        }
+        if next.rate() != h.rate() || next.samples() != h.samples() || count == 8 {
+            return Err(Error::invalid_data(
+                "eac3",
+                "inconsistent dependent substream",
+            ));
+        }
+        if joined.is_empty() {
+            joined.extend_from_slice(first.data.data());
+        }
+        joined.extend_from_slice(p.data.data());
+        count += 1;
+    }
+    if !joined.is_empty() {
+        first.data = Buffer::from_slice(&joined);
+    }
+    Ok(Some((h, first)))
+}
 pub(crate) struct Reader<H: FrameInfo> {
     source: BufByteSource,
     header: ContainerHeader,
     config: H,
+    lookahead: Option<(H, Packet)>,
     first: Option<Packet>,
     index: Vec<(i64, u64)>,
     next_dts: i64,
@@ -136,7 +186,8 @@ impl<H: FrameInfo> Reader<H> {
     pub(crate) fn open(source: Box<dyn ByteSource>) -> Result<Self> {
         let mut source = BufByteSource::new(source);
         let mut metadata = Metadata::new();
-        let (h, first) = read_frame::<H>(&mut source, Some(&mut metadata))?
+        let mut lookahead = None;
+        let (h, first) = read_unit::<H>(&mut source, &mut lookahead, Some(&mut metadata))?
             .ok_or_else(|| Error::invalid_data(H::CODEC.name(), "empty audio source"))?;
         let mut header = ContainerHeader::new(H::CODEC.name());
         header.metadata = metadata;
@@ -144,7 +195,7 @@ impl<H: FrameInfo> Reader<H> {
             TrackId(0),
             H::CODEC,
             H::CLOCK,
-            StreamParams::Audio(h.params()),
+            StreamParams::Audio(h.unit_params(&first)?),
         );
         header.start_time = Timestamp::new(0);
         let start = first.pos.unwrap_or(0);
@@ -156,7 +207,10 @@ impl<H: FrameInfo> Reader<H> {
             track.duration = wedeo_core::time::rescale(
                 size,
                 8 * i64::from(H::CLOCK.den),
-                i64::from(h.bitrate()),
+                track
+                    .params
+                    .audio()
+                    .map_or(i64::from(h.bitrate()), |a| a.bit_rate.max(1)),
             );
             header.duration = Some(rescale_q(track.duration, H::CLOCK, TIME_BASE_Q));
         }
@@ -165,6 +219,7 @@ impl<H: FrameInfo> Reader<H> {
             source,
             header,
             config: h,
+            lookahead,
             first: Some(first),
             index: vec![(0, start)],
             next_dts: 0,
@@ -176,7 +231,7 @@ impl<H: FrameInfo> Reader<H> {
         let mut pkt = if let Some(pkt) = self.first.take() {
             pkt
         } else {
-            let Some((h, p)) = read_frame::<H>(&mut self.source, None)? else {
+            let Some((h, p)) = read_unit::<H>(&mut self.source, &mut self.lookahead, None)? else {
                 return Ok(None);
             };
             if !h.same_signal(&self.config) {
@@ -260,6 +315,7 @@ impl<H: FrameInfo> Demuxer for Reader<H> {
             .map_err(|e| Error::io(H::CODEC.name(), &e))?;
         self.next_dts = start;
         self.first = None;
+        self.lookahead = None;
         while let Some(pkt) = self.next_packet()? {
             let pts = pkt.pts.raw();
             if pts >= seek_tick || (target.backward && pts + pkt.duration > seek_tick) {

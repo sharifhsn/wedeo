@@ -254,9 +254,12 @@ impl Muxer for MkvMuxer {
                 _ => 0,
             };
             let media_type = track.params.media_type();
-            let edit = matches!(track.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2)
-                .then(|| track.single_media_edit())
-                .flatten();
+            let edit = matches!(
+                track.codec_id,
+                CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3
+            )
+            .then(|| track.single_media_edit())
+            .flatten();
             let padding = track.params.audio().map_or(0, |a| {
                 edit.map_or(a.initial_padding, |(_, seg)| {
                     rescale_q(
@@ -485,7 +488,9 @@ impl Muxer for MkvMuxer {
                             CODEC_PRIVATE,
                             wedeo_syntax::alac::magic_cookie(&a.extradata)?,
                         );
-                    } else if !a.extradata.is_empty() && track.codec_id != CodecId::Ac3 {
+                    } else if !a.extradata.is_empty()
+                        && !matches!(track.codec_id, CodecId::Ac3 | CodecId::Eac3)
+                    {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &a.extradata);
                     }
                     if padding > 0 {
@@ -996,7 +1001,7 @@ fn normalize_packet_payload(
     data: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
     if codec_id == CodecId::Eac3 {
-        return wedeo_syntax::ac3::EnhancedHeader::parse(data)?.canonical(data);
+        return wedeo_syntax::ac3::EnhancedHeader::parse(data)?.canonical_unit(data);
     }
     if codec_id == CodecId::Ac3 {
         return wedeo_syntax::ac3::Header::parse(data)?.canonical(data);

@@ -15,6 +15,8 @@ fn io_error(err: io::Error) -> Error {
 }
 pub(crate) struct Ac3Decoder {
     enhanced: bool,
+    dependent_states: Vec<oxideav_ac3::audblk::Ac3State>,
+    negotiated: Option<(u32, ChannelLayout)>,
     edit: Option<(i64, EditSegment)>,
     state: Box<oxideav_ac3::audblk::Ac3State>,
     noise: noise::Dither,
@@ -26,6 +28,11 @@ pub(crate) struct Ac3Decoder {
 impl Ac3Decoder {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Self {
         Self {
+            negotiated: track
+                .params
+                .audio()
+                .map(|a| (a.sample_rate, a.channel_layout.clone())),
+            dependent_states: Vec::new(),
             enhanced: track.codec_id == CodecId::Eac3,
             edit: track.single_media_edit(),
             state: Box::default(),
@@ -36,26 +43,83 @@ impl Ac3Decoder {
             health: StreamHealth::new(),
         }
     }
-    fn decode(&mut self, p: &Packet) -> Result<AudioBlock> {
-        let data = p.data.data();
-        let (decoded, layout, rate, n, mode, lfe) = if self.enhanced {
-            let h = wedeo_syntax::ac3::EnhancedHeader::parse(data)?;
-            if data.len() != h.bytes || h.stream_type == 1 || h.substream != 0 {
-                return Err(Error::unsupported(
-                    "eac3",
-                    "expected independent substream zero",
-                ));
-            }
-            let raw = h.canonical(data)?;
-            if !oxideav_ac3::crc::verify_eac3_syncframe(&raw, raw.len()).all_ok() {
+    fn plane(&self, pcm: &[f32], channels: usize, src: usize) -> Result<Buffer> {
+        let mut plane = self.ctx.pool.acquire_reused(4 * (pcm.len() / channels));
+        let bytes = plane
+            .try_data_mut()
+            .ok_or_else(|| Error::internal("ac3", "unwritable output"))?;
+        for (dest, frame) in bytes
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(pcm.chunks_exact(channels))
+        {
+            *dest = frame[src].to_ne_bytes();
+        }
+        Ok(plane)
+    }
+    fn enhanced_planes(&mut self, data: &[u8]) -> Result<(Vec<Buffer>, ChannelLayout, u32, usize)> {
+        use wedeo_syntax::ac3::EnhancedHeader;
+        let first = EnhancedHeader::parse(data)?;
+        let canonical = first.canonical_unit(data)?;
+        let mut rest = canonical.as_ref();
+        let n = first.blocks * 256;
+        // Validate all CRCs before advancing any of the substream histories.
+        while !rest.is_empty() {
+            let h = EnhancedHeader::parse(rest)?;
+            let (raw, tail) = rest.split_at(h.bytes);
+            if !oxideav_ac3::crc::verify_eac3_syncframe(raw, raw.len()).all_ok() {
                 return Err(Error::corrupt("eac3", "syncframe CRC mismatch"));
             }
-            let layout = h.params().channel_layout;
-            let n = h.blocks * 256;
-            let mut pcm = vec![0.; n * layout.nb_channels as usize];
-            blocks::decode_enhanced(&mut self.state, &mut self.noise, &raw, &mut pcm)
-                .map_err(|e| Error::invalid_data("eac3", e.to_string()))?;
-            (pcm, layout, h.rate, n, h.mode, h.lfe)
+            rest = tail;
+        }
+        let mut planes = std::collections::BTreeMap::new();
+        let mut rest = canonical.as_ref();
+        let mut part = 0;
+        while !rest.is_empty() {
+            let h = EnhancedHeader::parse(rest)?;
+            let (raw, tail) = rest.split_at(h.bytes);
+            let speakers = h.speaker_bits(raw)?;
+            let ch = speakers.len();
+            let state = if part == 0 {
+                self.state.as_mut()
+            } else {
+                if self.dependent_states.len() < part {
+                    self.dependent_states.push(Default::default());
+                }
+                &mut self.dependent_states[part - 1]
+            };
+            let mut pcm = vec![0.; n * ch];
+            blocks::decode_enhanced(state, &mut self.noise, raw, &mut pcm).map_err(
+                |e| match e {
+                    oxideav_core::Error::Unsupported(msg) => Error::unsupported("eac3", msg),
+                    other => Error::invalid_data("eac3", other.to_string()),
+                },
+            )?;
+            for (i, speaker) in speakers.into_iter().enumerate() {
+                planes.insert(speaker, self.plane(&pcm, ch, i)?);
+            }
+            rest = tail;
+            part += 1;
+        }
+        let mask = planes.keys().fold(0, |mask, bit| mask | bit);
+        let layout = ChannelLayout::from_wav_channel_mask(mask);
+        if self
+            .negotiated
+            .as_ref()
+            .is_some_and(|(rate, expected)| *rate != first.rate || expected != &layout)
+        {
+            return Err(Error::unsupported(
+                "eac3",
+                "signal changed after track negotiation",
+            ));
+        }
+        Ok((planes.into_values().collect(), layout, first.rate, n))
+    }
+    fn decode(&mut self, p: &Packet) -> Result<AudioBlock> {
+        let data = p.data.data();
+        let (planes, layout, rate, n) = if self.enhanced {
+            self.enhanced_planes(data)?
         } else {
             let h = Header::parse(data)?;
             if data.len() != h.bytes {
@@ -81,26 +145,13 @@ impl Ac3Decoder {
                 &mut decoded,
             )
             .map_err(|e| Error::invalid_data("ac3", e.to_string()))?;
-            (decoded, layout, h.config.rate(), 1536, bsi.acmod, bsi.lfeon)
-        };
-        let ch = layout.nb_channels as usize;
-        let map = oxideav_ac3::wave_order::wave_to_bitstream_map(mode, lfe);
-        let mut planes = Vec::with_capacity(ch);
-        for &src in &map[..ch] {
-            let mut plane = self.ctx.pool.acquire_reused(n * 4);
-            let bytes = plane
-                .try_data_mut()
-                .ok_or_else(|| Error::internal("ac3", "unwritable output"))?;
-            for (sample, frame) in bytes
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(decoded.chunks_exact(ch))
-            {
-                *sample = frame[src as usize].to_ne_bytes();
+            let mut planes = Vec::with_capacity(ch);
+            let map = oxideav_ac3::wave_order::wave_to_bitstream_map(bsi.acmod, bsi.lfeon);
+            for &src in &map[..ch] {
+                planes.push(self.plane(&decoded, ch, usize::from(src))?);
             }
-            planes.push(plane);
-        }
+            (planes, layout, h.config.rate(), 1536)
+        };
         let mut out = AudioBlock::new(planes, n as u32, SampleFormat::F32Planar, rate, layout);
         out.pts = p.pts;
         out.time_base = p.time_base;
@@ -169,6 +220,7 @@ impl Decoder for Ac3Decoder {
                 Ok(_) => {}
                 Err(e) => {
                     *self.state = Default::default();
+                    self.dependent_states.clear();
                     self.noise = noise::Dither::default();
                     self.health.record(HealthEvent {
                         track: p.track_id,
@@ -193,6 +245,7 @@ impl Decoder for Ac3Decoder {
     }
     fn flush(&mut self) {
         *self.state = Default::default();
+        self.dependent_states.clear();
         self.noise = noise::Dither::default();
         self.eos = false;
         self.pending = None;

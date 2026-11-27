@@ -5,6 +5,7 @@
 mod atoms;
 pub mod boxes;
 pub mod demuxer;
+mod ec3;
 pub mod muxer;
 
 use std::sync::Arc;

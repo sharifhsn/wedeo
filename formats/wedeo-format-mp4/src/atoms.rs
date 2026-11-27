@@ -607,7 +607,7 @@ fn write_stsd(track: &TrackState) -> Vec<u8> {
         CodecId::AdpcmImaQt | CodecId::AdpcmMs | CodecId::AdpcmImaWav => write_adpcm_entry(track),
         CodecId::Opus => write_opus_entry(track),
         CodecId::Flac => write_flac_entry(track),
-        CodecId::Ac3 => write_ac3_entry(track),
+        CodecId::Ac3 | CodecId::Eac3 => write_ac3_entry(track),
         _ => write_pcm_audio_entry(track),
     };
     let mut c = Vec::with_capacity(4 + entry.len());
@@ -899,9 +899,21 @@ fn write_flac_entry(track: &TrackState) -> Vec<u8> {
 fn write_ac3_entry(track: &TrackState) -> Vec<u8> {
     let mut c = write_audio_header(track, 16);
     if !track.extradata.is_empty() {
-        c.extend_from_slice(&mp4_box(b"dac3", &track.extradata));
+        let tag = if track.codec_id == CodecId::Eac3 {
+            b"dec3"
+        } else {
+            b"dac3"
+        };
+        c.extend_from_slice(&mp4_box(tag, &track.extradata));
     }
-    mp4_box(b"ac-3", &c)
+    mp4_box(
+        if track.codec_id == CodecId::Eac3 {
+            b"ec-3"
+        } else {
+            b"ac-3"
+        },
+        &c,
+    )
 }
 
 fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {

@@ -138,7 +138,8 @@ impl MkvDemuxer {
                         waiting.swap_remove(i);
                     } else if matches!(track.codec_id, CodecId::Ac3 | CodecId::Eac3) {
                         let config = if track.codec_id == CodecId::Eac3 {
-                            wedeo_syntax::ac3::EnhancedHeader::parse(packet.data.data())?.params()
+                            wedeo_syntax::ac3::EnhancedHeader::parse(packet.data.data())?
+                                .params_for_unit(packet.data.data())?
                         } else {
                             wedeo_syntax::ac3::Header::parse(packet.data.data())?
                                 .config

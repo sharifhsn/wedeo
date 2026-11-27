@@ -67,7 +67,15 @@ impl EncoderFactory for Factory {
             id: t.id,
             cfg,
             config: if enhanced {
-                Vec::new()
+                wedeo_syntax::ac3::EnhancedHeader::config_box(
+                    a.sample_rate,
+                    16,
+                    cfg.mode,
+                    cfg.lfe,
+                    bitrate / 1000,
+                    0,
+                    0,
+                )
             } else {
                 cfg.dac3().to_vec()
             },

@@ -808,10 +808,9 @@ pub fn parse_stsd(io: &mut BufByteSource, payload_size: u64) -> Result<StsdEntry
             parse_visual_sample_entry(io, fourcc, entry_payload)?
         }
         b"ms\x00\x02" | b"ms\x00\x11" | b"mp4a" | b".mp2" | b".mp3" | b"ima4" | b"alac"
-        | b"Opus" | b"fLaC" | b"ac-3" | b"sowt" | b"twos" | b"in24" | b"in32" | b"fl32"
-        | b"fl64" | b"raw " | b"NONE" | b"ulaw" | b"alaw" | b"ipcm" | b"fpcm" | b"lpcm" => {
-            parse_audio_sample_entry(io, fourcc, entry_payload)?
-        }
+        | b"Opus" | b"fLaC" | b"ac-3" | b"ec-3" | b"sowt" | b"twos" | b"in24" | b"in32"
+        | b"fl32" | b"fl64" | b"raw " | b"NONE" | b"ulaw" | b"alaw" | b"ipcm" | b"fpcm"
+        | b"lpcm" => parse_audio_sample_entry(io, fourcc, entry_payload)?,
         b"tx3g" | b"wvtt" | b"stpp" | b"c608" => {
             let mut e = StsdEntry::empty(fourcc);
             if entry_payload > 0 {
@@ -1116,7 +1115,7 @@ fn parse_audio_sub_boxes(
                 // Skip 4-byte FullBox version/flags; if first metadata block is STREAMINFO (34 bytes), keep it
                 entry.extradata = dfla[4..].to_vec();
             }
-            b"dac3" => {
+            b"dac3" | b"dec3" => {
                 entry.extradata = read_bytes_vec(io, sub_payload as usize)?;
             }
             b"enda" if sub_payload >= 2 => {

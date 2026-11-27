@@ -261,6 +261,7 @@ struct Mp4TrackState {
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
 pub struct Mp4Demuxer {
     replay: VecDeque<Packet>,
+    ec3_units: VecDeque<Packet>,
     io: BufByteSource,
     header: ContainerHeader,
     tracks: Vec<Mp4TrackState>,
@@ -428,6 +429,12 @@ impl Mp4Demuxer {
                 };
                 let mut ap = AudioStreamParams::new(stsd.sample_rate, sample_format, layout);
                 ap.bits_per_coded_sample = u32::from(stsd.sample_size);
+                if codec_id == CodecId::Eac3 && !stsd.extradata.is_empty() {
+                    ap = wedeo_syntax::ac3::EnhancedHeader::params_from_dec3(
+                        &stsd.extradata,
+                        stsd.sample_rate,
+                    )?;
+                }
                 if codec_id == CodecId::Ac3 && !stsd.extradata.is_empty() {
                     ap = wedeo_syntax::ac3::Config::from_dac3(&stsd.extradata)?.params();
                 }
@@ -600,6 +607,7 @@ impl Mp4Demuxer {
 
         let mut demuxer = Self {
             replay: VecDeque::new(),
+            ec3_units: VecDeque::new(),
             io,
             header,
             tracks,
@@ -1109,10 +1117,23 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        if let Some(p) = self.replay.pop_front() {
+        if let Some(p) = self.ec3_units.pop_front() {
             return Ok(RecvStatus::Ready(p));
         }
-        self.read_indexed_packet(usize::MAX)
+        let p = if let Some(p) = self.replay.pop_front() {
+            p
+        } else {
+            match self.read_indexed_packet(usize::MAX)? {
+                RecvStatus::Ready(p) => p,
+                other => return Ok(other),
+            }
+        };
+        let desc = &self.header.tracks[p.track_id.0 as usize];
+        if desc.codec_id != CodecId::Eac3 {
+            return Ok(RecvStatus::Ready(p));
+        }
+        self.ec3_units = crate::ec3::split(desc, p)?;
+        Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }
 
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
@@ -1196,6 +1217,7 @@ impl Demuxer for Mp4Demuxer {
         }
 
         self.replay.clear();
+        self.ec3_units.clear();
         self.eof = false;
         Ok(())
     }
@@ -1278,6 +1300,7 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
         b".mp3" => Some((CodecId::Mp3, SampleFormat::F32)),
         b"mp4a" => match stsd.esds_object_type {
             Some(0x69 | 0x6B) => Some((CodecId::Mp3, SampleFormat::F32Planar)),
+            Some(0xA6) => Some((CodecId::Eac3, SampleFormat::F32Planar)),
             Some(0xA5) => Some((CodecId::Ac3, SampleFormat::F32Planar)),
             _ => Some((CodecId::Aac, SampleFormat::F32Planar)),
         },
@@ -1287,6 +1310,7 @@ fn map_audio_codec(stsd: &StsdEntry) -> Option<(CodecId, SampleFormat)> {
         b"alac" => Some((CodecId::Alac, SampleFormat::S32Planar)),
         b"Opus" => Some((CodecId::Opus, SampleFormat::F32)),
         b"fLaC" => Some((CodecId::Flac, SampleFormat::S32)),
+        b"ec-3" => Some((CodecId::Eac3, SampleFormat::F32Planar)),
         b"ac-3" => Some((CodecId::Ac3, SampleFormat::F32Planar)),
         b"sowt" => match stsd.sample_size {
             8 => Some((CodecId::PcmS8, SampleFormat::U8)),

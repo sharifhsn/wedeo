@@ -11,7 +11,7 @@ impl FrameInfo for EnhancedHeader {
     }
     fn parse(b: &[u8]) -> Result<Self> {
         let h = Self::parse(b)?;
-        if h.stream_type == 1 || h.substream != 0 {
+        if h.stream_type != 1 && h.substream != 0 {
             return Err(Error::unsupported(
                 "eac3",
                 "dependent or alternate elementary substream",
@@ -30,6 +30,12 @@ impl FrameInfo for EnhancedHeader {
     }
     fn params(&self) -> AudioStreamParams {
         (*self).params()
+    }
+    fn dependent(&self) -> bool {
+        self.stream_type == 1
+    }
+    fn unit_params(&self, p: &Packet) -> Result<AudioStreamParams> {
+        self.params_for_unit(p.data.data())
     }
     fn same_signal(&self, h: &Self) -> bool {
         self.rate == h.rate && self.mode == h.mode && self.lfe == h.lfe
@@ -95,7 +101,7 @@ impl Muxer for Writer {
     }
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
         let h = EnhancedHeader::parse(p.data.data())?;
-        if self.1 != Some(p.track_id) || p.len() != h.bytes {
+        if self.1 != Some(p.track_id) || p.len() != h.unit_bytes(p.data.data())? {
             return Err(Error::invalid_data("eac3", "expected complete syncframe"));
         }
         self.0

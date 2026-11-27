@@ -17,13 +17,14 @@ vp9 = []
 av1 = []
 aac = ["dep:rusty_aac"]
 adpcm = []
-ac3 = []
+ac3 = ["dep:oxideav-ac3"]
 flac = []
 alac = []
 wavpack = ["dep:oxideav-wavpack"]
 hevc = []
 
 [dependencies]
+oxideav-ac3 = { version = "=0.0.11", optional = true }
 wedeo-core.workspace = true
 rusty_aac = { version = "=2.3.0", optional = true }
 oxideav-wavpack = { version = "=0.0.4", optional = true }

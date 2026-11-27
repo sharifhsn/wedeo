@@ -719,3 +719,20 @@ decoding uses the OxideAV Annex E BSI and frame parsers, with Wedeo's shared
 AC-3 dither, exponent reconstruction, coupling and float synthesis.
 `scripts/check_eac3.py` compares both encoders with independent full
 decoders and verifies packet clocks, integer rounding boundaries and CRC.
+
+Classic MP4 and QuickTime MOV use `ec-3` sample entries with `dec3`
+configuration. Fractional syncframes form six-block physical samples; a
+partial final group is retained. When remuxing Matroska, Wedeo takes each
+group's coded duration from its headers before applying the final edit.
+Copying back to elementary E-AC-3 retains every physical syncframe.
+
+An independent substream and its dependent substreams share one clock.
+Wedeo applies each dependent channel map to named speaker positions.
+On the synthetic 7.1 fixture, the 5.1 base contains 1103 Hz and 1240 Hz
+side speakers and the dependent substream adds an 829 Hz and 966 Hz rear
+pair. FFmpeg n9.1's combined decode produced digital silence at side-left
+and a duplicate of rear-left at side-right. Native readback kept all eight
+tones after raw, Matroska, MP4 and MOV copies. A one-sample independent
+input has a separate reference difference: both writers produce identical
+packet clocks, but FFmpeg can expose extra PCM when start and tail trimming
+affect the same syncframe. Wedeo applies both edits.

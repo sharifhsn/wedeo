@@ -1,0 +1,137 @@
+//! EC3 samples in ISO BMFF hold a six-block conversion group. Keep the
+//! individual synchronization frames intact, including the last short group.
+use wedeo_core::{Buffer, Error, Packet, Rational, Result, SideData, TrackDescriptor, rescale_q};
+use wedeo_syntax::ac3::EnhancedHeader;
+
+#[derive(Debug)]
+pub(crate) struct Group {
+    first: Packet,
+    payload: Vec<u8>,
+    blocks: usize,
+    rate: u32,
+    end_trim: u32,
+}
+impl Group {
+    pub fn push(
+        slot: &mut Option<Self>,
+        p: &Packet,
+        h: EnhancedHeader,
+        bytes: &[u8],
+    ) -> Result<Option<Packet>> {
+        let g = slot.get_or_insert_with(|| Group {
+            first: p.clone(),
+            payload: Vec::new(),
+            blocks: 0,
+            rate: h.rate,
+            end_trim: 0,
+        });
+        if g.blocks + h.blocks > 6 || g.rate != h.rate || g.end_trim > 0 {
+            return Err(Error::invalid_data(
+                "mp4/ec3",
+                "inconsistent conversion group",
+            ));
+        }
+        g.blocks += h.blocks;
+        g.payload.extend_from_slice(bytes);
+        g.end_trim = p
+            .side_data
+            .iter()
+            .filter_map(|s| match s {
+                SideData::SampleTrim { skip_end, .. } => Some(*skip_end),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        if g.end_trim > h.blocks as u32 * 256 {
+            return Err(Error::invalid_data("mp4/ec3", "end trim exceeds syncframe"));
+        }
+        if g.blocks == 6 {
+            Ok(slot.take().map(Self::finish))
+        } else {
+            Ok(None)
+        }
+    }
+    pub fn finish(self) -> Packet {
+        let mut p = self.first;
+        let start = p
+            .side_data
+            .iter()
+            .filter_map(|s| match s {
+                SideData::SampleTrim { skip_start, .. } => Some(*skip_start),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        p.side_data
+            .retain(|s| !matches!(s, SideData::SampleTrim { .. }));
+        if start > 0 || self.end_trim > 0 {
+            p.side_data.push(SideData::SampleTrim {
+                skip_start: start,
+                skip_end: self.end_trim,
+            });
+        }
+        p.duration = rescale_q(
+            self.blocks as i64 * 256,
+            Rational::new(1, self.rate as i32),
+            p.time_base,
+        );
+        p.data = Buffer::from_slice(&self.payload);
+        p
+    }
+}
+
+pub(crate) fn split(
+    desc: &TrackDescriptor,
+    p: Packet,
+) -> Result<std::collections::VecDeque<Packet>> {
+    let mut units = std::collections::VecDeque::new();
+    let mut at = 0;
+    let mut samples = 0;
+    while at < p.len() {
+        let h = EnhancedHeader::parse(&p.data.data()[at..])?;
+        if h.stream_type == 1 || h.substream != 0 {
+            return Err(Error::unsupported(
+                "mp4/ec3",
+                "dependent or alternate program",
+            ));
+        }
+        let end = at + h.unit_bytes(&p.data.data()[at..])?;
+        if end > p.len() || samples + h.blocks * 256 > 1536 {
+            return Err(Error::invalid_data("mp4/ec3", "invalid conversion group"));
+        }
+        let tb = Rational::new(1, h.rate as i32);
+        let offset = rescale_q(samples as i64, tb, p.time_base);
+        let mut unit = p.clone();
+        unit.pts = p.pts.checked_add(offset).unwrap_or_default();
+        unit.dts = p.dts.checked_add(offset).unwrap_or_default();
+        unit.data = p
+            .data
+            .subslice(at..end)
+            .ok_or_else(|| Error::invalid_data("mp4/ec3", "invalid syncframe range"))?;
+        unit.pos = p.pos.map(|v| v + at as u64);
+        unit.duration = rescale_q(h.blocks as i64 * 256, tb, p.time_base);
+        let mut keep = (p.duration - offset).clamp(0, unit.duration);
+        if let Some((_, edit)) = desc.single_media_edit() {
+            let edit_end = rescale_q(
+                edit.media_time.raw().saturating_add(edit.duration),
+                edit.time_base,
+                p.time_base,
+            );
+            keep = keep.min(edit_end.saturating_sub(unit.pts.raw()).max(0));
+        }
+        let trim = (h.blocks as i64 * 256 - rescale_q(keep, p.time_base, tb)).max(0);
+        if trim > 0 {
+            unit.side_data.push(SideData::SampleTrim {
+                skip_start: 0,
+                skip_end: trim as u32,
+            });
+        }
+        units.push_back(unit);
+        samples += h.blocks * 256;
+        at = end;
+    }
+    if units.is_empty() {
+        return Err(Error::invalid_data("mp4/ec3", "empty sample"));
+    }
+    Ok(units)
+}

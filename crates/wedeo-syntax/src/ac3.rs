@@ -172,6 +172,7 @@ impl Header {
 /// E-AC-3 frame geometry from the independent syncframe header (A/52 Annex E).
 #[derive(Clone, Copy)]
 pub struct EnhancedHeader {
+    pub bsid: u8,
     pub bytes: usize,
     pub rate: u32,
     pub blocks: usize,
@@ -213,6 +214,7 @@ impl EnhancedHeader {
             ));
         }
         Ok(Self {
+            bsid,
             bytes: size,
             rate: if code == 3 { RATES[n] / 2 } else { RATES[code] },
             blocks: if code == 3 { 6 } else { [1, 2, 3, 6][n] },
@@ -223,6 +225,233 @@ impl EnhancedHeader {
             swapped,
         })
     }
+    pub fn dec3(self, bsmod: u8, complexity: u8) -> Vec<u8> {
+        let kbps = self.bytes as u32 * 8 * self.rate / (self.blocks as u32 * 256) / 1000;
+        Self::config_box(
+            self.rate, self.bsid, self.mode, self.lfe, kbps, bsmod, complexity,
+        )
+    }
+    pub fn config_box(
+        rate: u32,
+        bsid: u8,
+        mode: u8,
+        lfe: bool,
+        kbps: u32,
+        bsmod: u8,
+        complexity: u8,
+    ) -> Vec<u8> {
+        let mut out = ((kbps.min(8191) as u16) << 3).to_be_bytes().to_vec();
+        let fscod = RATES.iter().position(|&r| r == rate).unwrap_or(3) as u8;
+        out.extend_from_slice(&[
+            fscod << 6 | bsid << 1,
+            (bsmod & 7) << 4 | mode << 1 | u8::from(lfe),
+            0,
+        ]);
+        if complexity != 0 {
+            out.extend_from_slice(&[1, complexity]);
+        }
+        out
+    }
+    /// Return one temporal access unit, including any immediately following
+    /// dependent substreams. A second independent header starts a new unit.
+    pub fn unit_bytes(self, data: &[u8]) -> Result<usize> {
+        if self.stream_type == 1 || self.substream != 0 {
+            return Err(Error::unsupported(
+                "eac3",
+                "expected independent program zero",
+            ));
+        }
+        let mut at = self.bytes;
+        let mut dependent = 0;
+        while at < data.len() {
+            let h = Self::parse(&data[at..])?;
+            if h.stream_type != 1 {
+                break;
+            }
+            if h.rate != self.rate
+                || h.blocks != self.blocks
+                || h.swapped != self.swapped
+                || dependent >= 8
+            {
+                return Err(Error::invalid_data(
+                    "eac3",
+                    "inconsistent dependent substream",
+                ));
+            }
+            at += h.bytes;
+            dependent += 1;
+        }
+        if at > data.len() {
+            return Err(Error::invalid_data("eac3", "short access unit"));
+        }
+        Ok(at)
+    }
+    pub fn canonical_unit(self, data: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>> {
+        canonical(data, self.unit_bytes(data)?, self.swapped)
+    }
+    pub fn speaker_bits(self, data: &[u8]) -> Result<Vec<u32>> {
+        let data = data
+            .get(..self.bytes)
+            .ok_or_else(|| Error::invalid_data("eac3", "short substream"))?;
+        let mut mask = MASK[self.mode as usize] | if self.lfe { 8 } else { 0 };
+        if self.stream_type == 1
+            && let Some(map) = oxideav_ac3::eac3::bsi::parse(&data[2..])
+                .map_err(|e| Error::invalid_data("eac3", e.to_string()))?
+                .chanmap
+        {
+            use oxideav_ac3::eac3::chanmap::{ChannelLocation::*, expand_chanmap_locations};
+            return expand_chanmap_locations(map, mask.count_ones() as u8)
+                .map_err(|e| Error::invalid_data("eac3", e.to_string()))?
+                .into_iter()
+                .map(|loc| {
+                    Ok(1u32
+                        << match loc {
+                            Left => 0,
+                            Right => 1,
+                            Center => 2,
+                            Lfe => 3,
+                            LeftRearSurround => 4,
+                            RightRearSurround => 5,
+                            LeftCenter => 6,
+                            RightCenter => 7,
+                            CenterSurround => 8,
+                            LeftSurround => 9,
+                            RightSurround => 10,
+                            TopSurround => 11,
+                            VerticalHeightLeft => 12,
+                            VerticalHeightCenter => 13,
+                            VerticalHeightRight => 14,
+                            _ => {
+                                return Err(Error::unsupported(
+                                    "eac3",
+                                    "speaker has no WAVE channel-mask assignment",
+                                ));
+                            }
+                        })
+                })
+                .collect();
+        }
+        let order = oxideav_ac3::wave_order::wave_to_bitstream_map(self.mode, self.lfe);
+        let mut bits = vec![0; mask.count_ones() as usize];
+        for &src in &order[..bits.len()] {
+            bits[src as usize] = 1 << mask.trailing_zeros();
+            mask &= mask - 1;
+        }
+        Ok(bits)
+    }
+    pub fn params_for_unit(self, data: &[u8]) -> Result<AudioStreamParams> {
+        let canonical = self.canonical_unit(data)?;
+        let mut a = self.params();
+        let mut at = self.bytes;
+        let mut mask = a.channel_layout.wav_channel_mask().unwrap_or(0);
+        while at < canonical.len() {
+            let h = Self::parse(&canonical[at..])?;
+            for bit in h.speaker_bits(&canonical[at..at + h.bytes])? {
+                mask |= bit;
+            }
+            at += h.bytes;
+        }
+        a.channel_layout = ChannelLayout::from_wav_channel_mask(mask);
+        a.bit_rate = (data.len() as i64 * 8 * i64::from(self.rate)) / i64::from(a.frame_size);
+        a.extradata = self.config_from_frame(&canonical)?;
+        Ok(a)
+    }
+    pub fn config_from_frame(self, data: &[u8]) -> Result<Vec<u8>> {
+        let parse_bsi = |bytes: &[u8]| {
+            oxideav_ac3::eac3::bsi::parse(&bytes[2..])
+                .map_err(|e| Error::invalid_data("dec3", e.to_string()))
+        };
+        let first = data
+            .get(..self.bytes)
+            .ok_or_else(|| Error::invalid_data("dec3", "short independent frame"))?;
+        let b = parse_bsi(first)?;
+        let complexity = b
+            .addbsi
+            .as_ref()
+            .and_then(|x| x.payload().get(..2))
+            .filter(|v| v[0] & 1 != 0)
+            .map_or(0, |v| v[1]);
+        let mut config = self.dec3(b.bsmod.unwrap_or(0), complexity);
+        let mut at = self.bytes;
+        let mut count = 0;
+        let mut loc = 0u16;
+        while at < data.len() {
+            let h = Self::parse(&data[at..])?;
+            if h.stream_type != 1 || at + h.bytes > data.len() || count == 8 {
+                return Err(Error::invalid_data("dec3", "invalid dependent syncframe"));
+            }
+            let b = parse_bsi(&data[at..at + h.bytes])?;
+            if let Some(map) = b.chanmap {
+                for j in 0..8 {
+                    loc |= ((map >> (10 - j)) & 1) << j;
+                }
+                loc |= ((map >> 1) & 1) << 8;
+            } else {
+                loc |= u16::from(b.acmod);
+            }
+            count += 1;
+            at += h.bytes;
+        }
+        if count > 0 {
+            config[4] = count << 1 | (loc >> 8) as u8;
+            config.insert(5, loc as u8);
+        }
+        Ok(config)
+    }
+    pub fn params_from_dec3(b: &[u8], sample_rate: u32) -> Result<AudioStreamParams> {
+        if b.len() < 5 || b[1] & 7 != 0 {
+            return Err(Error::unsupported(
+                "dec3",
+                "expected one independent EC3 program",
+            ));
+        }
+        let fscod = usize::from(b[2] >> 6);
+        let bsid = (b[2] >> 1) & 31;
+        if !(11..=16).contains(&bsid) || fscod == 3 && ![16000, 22050, 24000].contains(&sample_rate)
+        {
+            return Err(Error::invalid_data(
+                "dec3",
+                "invalid sampling rate or bitstream id",
+            ));
+        }
+        let mut a = AudioStreamParams::new(
+            RATES.get(fscod).copied().unwrap_or(sample_rate),
+            SampleFormat::F32Planar,
+            ChannelLayout::from_wav_channel_mask(
+                MASK[usize::from((b[3] >> 1) & 7)] | if b[3] & 1 != 0 { 8 } else { 0 },
+            ),
+        );
+        if b[4] & 0x1e != 0 {
+            let lo = *b.get(5).ok_or_else(|| {
+                Error::invalid_data("dec3", "missing dependent speaker locations")
+            })?;
+            let loc = (u16::from(b[4] & 1) << 8) | u16::from(lo);
+            let mut mask = a.channel_layout.wav_channel_mask().unwrap_or(0);
+            for (j, bits) in [
+                (0, 0xc0),
+                (1, 0x30),
+                (2, 0x100),
+                (3, 0x800),
+                (6, 0x5000),
+                (7, 0x2000),
+            ] {
+                if loc & (1 << j) != 0 {
+                    mask |= bits;
+                }
+            }
+            if loc & 0x130 != 0 {
+                return Err(Error::unsupported(
+                    "dec3",
+                    "unrepresentable dependent speaker layout",
+                ));
+            }
+            a.channel_layout = ChannelLayout::from_wav_channel_mask(mask);
+        }
+        a.frame_size = 1536;
+        a.bit_rate = i64::from(u16::from_be_bytes([b[0], b[1]]) >> 3) * 1000;
+        a.extradata = b.to_vec();
+        Ok(a)
+    }
     pub fn params(self) -> AudioStreamParams {
         let mut a = AudioStreamParams::new(
             self.rate,
@@ -231,12 +460,19 @@ impl EnhancedHeader {
                 MASK[self.mode as usize] | if self.lfe { 8 } else { 0 },
             ),
         );
+        a.extradata = self.dec3(0, 0);
         a.frame_size = self.blocks as u32 * 256;
         a.bit_rate = (self.bytes as i64 * 8 * i64::from(self.rate)) / i64::from(a.frame_size);
         a
     }
     /// (number of blocks, byte size before fractional-word adjustment), as in ac3enc.c.
     pub fn encode_geometry(rate: u32, bitrate: u32) -> Result<(usize, usize)> {
+        if !RATES.contains(&rate) {
+            return Err(Error::invalid_argument(
+                "eac3",
+                "expected 32000, 44100 or 48000 Hz",
+            ));
+        }
         for blocks in [6, 3, 2, 1] {
             let samples = 256 * blocks;
             if bitrate <= 2048 * rate / samples * 16 && bitrate >= rate.div_ceil(samples) * 16 {

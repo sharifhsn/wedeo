@@ -37,6 +37,8 @@ pub struct TrackState {
     pub bits_per_sample: u16,
     pub bit_rate: i64,
     audio_frame_samples: u32,
+    ec3_group: Option<crate::ec3::Group>,
+    ec3_rate: u16,
     initial_audio_padding: u32,
     first_audio_dts: Option<i64>,
     last_audio_dts: Option<i64>,
@@ -210,6 +212,44 @@ impl Mp4Muxer {
 
 impl Muxer for Mp4Muxer {
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
+        self.begin(header)
+    }
+    fn write_packet(&mut self, p: &Packet) -> Result<()> {
+        let i = self
+            .find_track(p.track_id)
+            .ok_or_else(|| Error::not_found("mp4/muxer", "unknown track"))?;
+        if self.tracks[i].codec_id != CodecId::Eac3 {
+            return self.write_media_packet(p);
+        }
+        let t = &mut self.tracks[i];
+        let h = wedeo_syntax::ac3::EnhancedHeader::parse(p.data.data())?;
+        let bytes = h.canonical_unit(p.data.data())?;
+        let mut config = h.config_from_frame(&bytes)?;
+        if t.ec3_rate != 0 && t.extradata[2..] != config[2..] {
+            return Err(Error::unsupported("mp4/ec3", "EC3 configuration changed"));
+        }
+        t.ec3_rate = t.ec3_rate.max(u16::from_be_bytes([config[0], config[1]]));
+        config[..2].copy_from_slice(&t.ec3_rate.to_be_bytes());
+        t.extradata = config;
+        if h.blocks == 6 && t.ec3_group.is_none() {
+            let mut packet = p.clone();
+            if h.swapped {
+                packet.data = wedeo_core::Buffer::from_slice(&bytes);
+            }
+            packet.duration = rescale_q(1536, Rational::new(1, h.rate as i32), packet.time_base);
+            return self.write_media_packet(&packet);
+        }
+        if let Some(packet) = crate::ec3::Group::push(&mut t.ec3_group, p, h, &bytes)? {
+            self.write_media_packet(&packet)?;
+        }
+        Ok(())
+    }
+    fn finalize(mut self: Box<Self>) -> Result<()> {
+        self.finish()
+    }
+}
+impl Mp4Muxer {
+    fn begin(&mut self, header: &ContainerHeader) -> Result<()> {
         if header.tracks.is_empty() {
             return Err(Error::invalid_argument(
                 "mp4/muxer",
@@ -221,7 +261,7 @@ impl Muxer for Mp4Muxer {
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+            let den = if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3) {
                 u64::from(compute_timescale(track))
             } else if track.time_base.is_valid() {
                 track.time_base.den as u64
@@ -244,7 +284,7 @@ impl Muxer for Mp4Muxer {
 
         for (i, desc) in header.tracks.iter().enumerate() {
             if self.fragmented
-                && desc.codec_id == CodecId::Ac3
+                && matches!(desc.codec_id, CodecId::Ac3 | CodecId::Eac3)
                 && desc.params.audio().is_none_or(|a| a.extradata.is_empty())
             {
                 return Err(Error::invalid_data(
@@ -377,18 +417,25 @@ impl Muxer for Mp4Muxer {
                 bit_rate,
                 extradata,
                 initial_audio_padding: desc.params.audio().map_or(0, |a| a.initial_padding),
+                ec3_group: None,
+                ec3_rate: 0,
                 audio_frame_samples: desc
                     .params
                     .audio()
                     .filter(|a| {
                         matches!(
                             desc.codec_id,
-                            CodecId::Ac3 | CodecId::Aac | CodecId::Mp3 | CodecId::Mp2
+                            CodecId::Ac3
+                                | CodecId::Eac3
+                                | CodecId::Aac
+                                | CodecId::Mp3
+                                | CodecId::Mp2
                         ) && a.sample_rate == timescale
                     })
                     .map_or(0, |a| match desc.codec_id {
                         CodecId::Mp3 if a.sample_rate <= 24000 => 576,
                         CodecId::Mp3 | CodecId::Mp2 => 1152,
+                        CodecId::Eac3 => 1536,
                         _ => a.frame_size,
                     }),
                 first_audio_dts: None,
@@ -442,7 +489,7 @@ impl Muxer for Mp4Muxer {
         Ok(())
     }
 
-    fn write_packet(&mut self, pkt: &Packet) -> Result<()> {
+    fn write_media_packet(&mut self, pkt: &Packet) -> Result<()> {
         let track_idx = self
             .find_track(pkt.track_id)
             .ok_or_else(|| Error::not_found("mp4/muxer", "packet track_id not in header"))?;
@@ -472,7 +519,7 @@ impl Muxer for Mp4Muxer {
         let track = &mut self.tracks[track_idx];
         let samples = i64::from(track.audio_frame_samples);
         let input_dts = pkt.dts.get().or(pkt.pts.get());
-        if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3)
+        if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3)
             && track.last_audio_dts.is_none()
             && track.edit_list.is_empty()
             && track.initial_audio_padding != 0
@@ -498,7 +545,19 @@ impl Muxer for Mp4Muxer {
                 last.saturating_add(samples),
             );
         }
-        let duration = if pkt.duration > 0 {
+        let duration = if track.codec_id == CodecId::Eac3 {
+            // The final group can be shorter than 1536 samples. Converting its
+            // coded length through Matroska milliseconds a second time loses
+            // real samples even when the edit list uses an exact sample tick.
+            let mut bytes = pkt.data.data();
+            let mut count = 0;
+            while !bytes.is_empty() {
+                let h = wedeo_syntax::ac3::EnhancedHeader::parse(bytes)?;
+                count += h.blocks as i64 * 256;
+                bytes = &bytes[h.unit_bytes(bytes)?..];
+            }
+            rescale_q(count, Rational::new(1, track.sample_rate as i32), track_tb) as u32
+        } else if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
         } else if track.codec_id == CodecId::Alac {
             let config = wedeo_syntax::alac::magic_cookie(&track.extradata)?;
@@ -575,7 +634,12 @@ impl Muxer for Mp4Muxer {
         // rounding when the packet carries no end-discard information.
         let duration = if matches!(
             track.codec_id,
-            CodecId::Aac | CodecId::Ac3 | CodecId::Opus | CodecId::Mp3 | CodecId::Mp2
+            CodecId::Aac
+                | CodecId::Ac3
+                | CodecId::Opus
+                | CodecId::Mp3
+                | CodecId::Mp2
+                | CodecId::Eac3
         ) && !self.fragmented
         {
             let sample_tb = Rational::new(1, track.sample_rate as i32);
@@ -590,7 +654,8 @@ impl Muxer for Mp4Muxer {
                 })
                 .max()
                 .unwrap_or(0);
-            if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3) && samples > 0 {
+            if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3) && samples > 0
+            {
                 track.trailing_media_ticks = if end_trim == samples {
                     track.trailing_media_ticks + end_trim
                 } else {
@@ -600,7 +665,9 @@ impl Muxer for Mp4Muxer {
                 track.trailing_media_ticks = end_trim;
             }
             if track.trailing_media_ticks > 0 {
-                let coded_ticks = if track.codec_id == CodecId::Opus {
+                let coded_ticks = if track.codec_id == CodecId::Eac3 {
+                    i64::from(duration)
+                } else if track.codec_id == CodecId::Opus {
                     i64::from(duration) + track.trailing_media_ticks
                 } else if track.codec_id == CodecId::Ac3 {
                     rescale_q(1536, sample_tb, track_tb)
@@ -622,6 +689,7 @@ impl Muxer for Mp4Muxer {
                 | CodecId::Mp3
                 | CodecId::Mp2
                 | CodecId::Ac3
+                | CodecId::Eac3
                 | CodecId::Flac
                 | CodecId::AdpcmMs
                 | CodecId::AdpcmImaWav
@@ -721,7 +789,13 @@ impl Muxer for Mp4Muxer {
         Ok(())
     }
 
-    fn finalize(mut self: Box<Self>) -> Result<()> {
+    fn finish(&mut self) -> Result<()> {
+        for i in 0..self.tracks.len() {
+            if let Some(group) = self.tracks[i].ec3_group.take() {
+                self.write_media_packet(&group.finish())?;
+            }
+        }
+
         if self.fragmented {
             self.flush_fragment()?;
             self.sink.flush().map_err(|e| Error::io("mp4/muxer", &e))?;
@@ -878,6 +952,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::Opus
             | CodecId::Flac
             | CodecId::Ac3
+            | CodecId::Eac3
             | CodecId::PcmS8
             | CodecId::PcmU8
             | CodecId::PcmS16be
@@ -935,6 +1010,7 @@ fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
             | CodecId::Mp3
             | CodecId::Mp2
             | CodecId::Ac3
+            | CodecId::Eac3
             | CodecId::Flac
             | CodecId::AdpcmMs
             | CodecId::AdpcmImaWav

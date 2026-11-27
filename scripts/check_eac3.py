@@ -1,6 +1,7 @@
 """Check Enhanced AC-3 across frame sizes, speaker layouts, elementary streams and Matroska."""
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -40,7 +41,7 @@ def main():
             samples = signal(count, sr, ch, 3 if ch == 6 else None)
             run(*ff, "-f", "s16le", "-ar", str(sr), "-ch_layout", layout, "-i", "pipe:0",
                 "-c:a", "pcm_s16le", wav, data=samples.tobytes() if sys.byteorder == "little" else swapped(samples))
-            for fmt in ("eac3", "matroska"):
+            for fmt in ("eac3", "matroska", "mp4", "mov"):
                 raw = fmt == "eac3"
                 options = ["-c:a", "eac3", "-b:a", str(bps), "-f", fmt]
                 run(*ff, "-i", wav, *options, ref)
@@ -51,6 +52,15 @@ def main():
                     run(*wd, "-i", wav, *options, out)
                 packet_list = packets(out, raw)
                 assert packet_list == packets(ref, raw), (fmt, layout, bps)
+                if fmt in ("mp4", "mov"):
+                    def atom(path, tag):
+                        data = path.read_bytes()
+                        at = data.index(tag)
+                        return data[at + 4:at + int.from_bytes(data[at-4:at], "big") - 4]
+                    assert atom(out, b"dec3") == atom(ref, b"dec3")
+                    # stsz records physical six-block conversion groups, whereas
+                    # ffprobe exposes the syncframes within them as packets.
+                    assert atom(out, b"stsz") == atom(ref, b"stsz")
                 for path in [out, ref]:
                     expected = sample_array("f", pcm(path, raw))
                     run(*wd, "-i", path, "-c:a", "pcm_f32le", decoded)
@@ -68,13 +78,41 @@ def main():
                     boxed = d / "copy.mka"
                     run(*wd, "-i", out, "-c", "copy", boxed)
                     assert run(*wd, "-i", boxed, "-c", "copy", "-f", "eac3", "pipe:1") == coded
-        for data in (coded[:-1], coded[:-1] + bytes([coded[-1] ^ 1])):
+        fixture = Path(__file__).resolve().parents[1] / "tests/wedeo-oracle/data/eac3_71_tones.eac3"
+        original = fixture.read_bytes()
+        expected = pcm(fixture, True)
+        run(*wd, "-i", fixture, "-c:a", "pcm_f32le", decoded)
+        full = pcm(decoded)
+        frames = len(full) // (4 * 8)
+        assert frames == 13824 and len(expected) == len(full)
+        audio = sample_array("f", full)
+        # Measure the authored frequency in each WAVE speaker slot. Removing,
+        # exchanging or duplicating either side loses the corresponding tone.
+        for speaker, hz in enumerate([281, 418, 555, 61, 829, 966, 1103, 1240]):
+            band = audio[2048*8+speaker:10048*8:8]
+            def power(freq):
+                scale = math.tau * freq / 48000
+                return (sum(v*math.cos(scale*i) for i,v in enumerate(band))**2
+                        + sum(v*math.sin(scale*i) for i,v in enumerate(band))**2) / len(band)**2
+            assert power(hz) > .004 and power(hz) > 50 * power(hz+47), (speaker, hz)
+        for fmt in ("matroska", "mp4", "mov"):
+            run(*wd, "-i", "pipe:0", "-c", "copy", "-f", fmt, out, data=original)
+            report = json.loads(run(args.wedeo, "inspect", "--verify", "--json", out))
+            assert report["health"]["is_clean"] and report["tracks"][0]["channels"] == 8
+            assert pcm(out) == expected
+            run(*wd, "-i", out, "-c:a", "pcm_f32le", decoded)
+            assert pcm(decoded) == full
+            assert run(*wd, "-i", out, "-c", "copy", "-f", "eac3", "pipe:1") == original
+        out.write_bytes(coded)
+        clean = json.loads(run(args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", out))
+        assert clean["health"]["is_clean"]
+        for data, message in [(coded[:-1], b"failed to fill"), (coded[:-1] + bytes([coded[-1] ^ 1]), b"crc mismatch")]:
             out.write_bytes(data)
             proc = subprocess.run([args.wedeo, "inspect", "--verify", "--json", out], capture_output=True)
             assert proc.returncode or not json.loads(proc.stdout)["health"]["is_clean"], len(data)
-            strict = subprocess.run([args.wedeo, "inspect", "--verify", "--strict", "--json", out], capture_output=True)
-            assert strict.returncode and b"error:" in strict.stderr.lower(), (len(data), strict.stderr)
-    print("E-AC-3 encode and decode, all four block counts, complete clocks and PCM, raw/MKV copy and CRC controls passed.")
+            strict = subprocess.run([args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", out], capture_output=True)
+            assert strict.returncode and message in strict.stderr.lower(), (len(data), strict.stderr)
+    print("E-AC-3 encode and decode, all four block counts, complete clocks and PCM, 7.1 speaker IDs, raw/MKV/MOV/MP4 copies and CRC controls passed.")
 
 
 if __name__ == "__main__":
