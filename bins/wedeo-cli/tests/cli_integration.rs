@@ -651,9 +651,9 @@ fn frame_rgb24_file_fed_textures() {
 
     // Stored as 17x9 red-left/blue-right, oriented clockwise by EXIF.
     let jpeg = decode("oriented.jpg", 9, 17);
-    for (i, pixel) in jpeg.chunks_exact(3).enumerate() {
+    for (i, pixel) in jpeg.as_chunks::<3>().0.iter().enumerate() {
         let expected = if i / 9 < 8 { [248, 8, 7] } else { [8, 7, 248] };
-        assert_eq!(pixel, expected, "pixel {i}");
+        assert_eq!(*pixel, expected, "pixel {i}");
     }
 
     // Two H.264 pictures invert the stripes. Only the first picture should be emitted.
