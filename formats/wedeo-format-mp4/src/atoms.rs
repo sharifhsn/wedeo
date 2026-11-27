@@ -507,6 +507,10 @@ fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
         track
             .indexed_gapless
             .and_then(|g| g.coded())
+            .or_else(|| match track.audio_extent {
+                Some(wedeo_core::AudioExtent::StoredMedia(ticks)) => u64::try_from(ticks).ok(),
+                _ => None,
+            })
             .unwrap_or(if track.sample_count > 0 {
                 track.duration_ts
             } else {
@@ -515,7 +519,7 @@ fn write_mdhd(track: &TrackState, fragmented: bool) -> Vec<u8> {
     } else {
         track.duration_ts
     };
-    let version = u8::from(dur > u64::from(u32::MAX));
+    let version = u8::from(dur >= u64::from(u32::MAX));
     let mut c = Vec::with_capacity(32);
     if version == 1 {
         c.extend_from_slice(&0u64.to_be_bytes());

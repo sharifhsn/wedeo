@@ -585,6 +585,13 @@ pub fn parse_mdhd(io: &mut BufByteSource) -> Result<Mdhd> {
         let dur = u64::from(io.read_u32be().map_err(|e| Error::io("mp4/mdhd", &e))?);
         (ts, dur)
     };
+    // ISO BMFF reserves all ones for an unknown duration in both versions.
+    let unknown = if version == 1 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    let duration = if duration == unknown { 0 } else { duration };
     let lang_raw = io.read_u16be().unwrap_or(0x55C4);
     let _pre_defined = io.read_u16be();
     Ok(Mdhd {

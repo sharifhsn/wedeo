@@ -124,9 +124,12 @@ impl InputClock {
         for track in &mut header.tracks {
             let mut shift = rescale_q(offset, TIME_BASE_Q, track.time_base);
             if let Some((delay, mut media)) = track.single_media_edit() {
-                if delay > 0 && media.media_time.get() == Some(0) && track.params.audio().is_some()
+                if delay > 0
+                    && media.media_time.get() == Some(0)
+                    && track.params.audio().is_some()
+                    && !matches!(track.audio_extent, Some(AudioExtent::StoredMedia(_)))
                 {
-                    // A leading empty edit with no media preroll is a pure
+                    // Outside an edit-preserving copy, an empty edit with no preroll is a pure
                     // presentation delay. The demuxer already puts terminal
                     // discard on the corresponding packet.
                     shift = shift.saturating_add(delay);

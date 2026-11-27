@@ -80,6 +80,40 @@ def main():
                 assert run(*wd, "-i", output, *extract) == expected
                 assert run(*wd, "-i", "pipe:0", *extract, data=padded) == expected
 
+        # Once the last packet PTS reaches the classic stream duration,
+        # MOV stops signaling terminal discard. A smaller positive delay can
+        # instead discard more samples. Preserve both source presentations.
+        delayed = root / "delayed.mp4"
+        master = root / "master.mp4"
+        source(wav, 16, 4, 96137, 48000)
+        extract = ["-map", "0:a", "-f", "s16le", "-"]
+        for codec in ("mp3", "aac", "opus", "vorbis"):
+            run(*wd, "-i", wav, "-c:a", codec, "-b:a", "96k", master)
+            for author, offset in ((wd, "0.041667"), (wd, "0.125"), (ff, "0.025")):
+                run(*author, "-i", video, "-itsoffset", offset, "-i", master,
+                    "-map", "0:v", "-map", "1:a", "-c", "copy", delayed)
+                expected = run(*wd, "-i", delayed, *extract)
+                assert len(expected) == len(run(*ff, "-i", delayed, *extract))
+                wire = run(*wd, "-i", delayed, "-map", "0", "-c", "copy",
+                           "-movflags", "+empty_moov", "-frag_duration", "100000", "-f", "mp4", "-")
+                assert run(*wd, "-i", "pipe:0", *extract, data=wire) == expected, (codec, offset)
+
+        # A complete delayed index declares its media extent in mdhd.
+        # Dropping the last whole moof/mdat must fail even with intact packets.
+        last = wire.rindex(b"moof") - 4
+        incomplete = subprocess.run([args.wedeo, "inspect", "--verify", "--json", "pipe:0"],
+                                    input=wire[:last], capture_output=True, timeout=10)
+        assert incomplete.returncode and b"before declared media duration" in incomplete.stderr
+
+        # Leading and trailing discard overlap in this one-packet presentation.
+        source(wav, 16, 4, 481, 48000)
+        run(*wd, "-i", wav, "-c:a", "opus", master)
+        run(*wd, "-i", video, "-itsoffset", "0.025", "-i", master,
+            "-map", "0:v", "-map", "1:a", "-c", "copy", delayed)
+        assert run(*wd, "-i", delayed, *extract) == run(*ff, "-i", delayed, *extract) == b""
+        wire = run(*wd, "-i", delayed, "-map", "0", "-c", "copy", "-f", "mp4", "-")
+        assert run(*wd, "-i", "pipe:0", *extract, data=wire) == b""
+
         # Without empty_moov the first actual media samples belong to stbl.
         refs = []
         for tool in (ff, wd):

@@ -779,6 +779,9 @@ pub enum AudioExtent {
     Encoded(AudioGapless),
     /// A stored, single-soundtrack gapless declaration.
     Indexed(AudioGapless),
+    /// Complete media duration, in track ticks, of an indexed delayed audio
+    /// copy. Its movie edit and its media clock are independent.
+    StoredMedia(i64),
     /// A fragmented track has an open edit whose duration is finalized at EOS.
     OpenEdit,
 }

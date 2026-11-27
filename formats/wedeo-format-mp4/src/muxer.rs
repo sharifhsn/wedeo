@@ -73,7 +73,7 @@ pub struct TrackState {
     cut_start: Option<i64>,
     presentation_shift: i64,
     packet_trim: bool,
-    audio_extent: Option<wedeo_core::AudioExtent>,
+    pub(super) audio_extent: Option<wedeo_core::AudioExtent>,
 
     // Fragmented MP4 tracking
     pub next_dts: i64,

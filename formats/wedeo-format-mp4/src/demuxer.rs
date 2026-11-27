@@ -720,6 +720,13 @@ impl Mp4Demuxer {
             {
                 desc.audio_extent = Some(wedeo_core::AudioExtent::OpenEdit);
             }
+            if is_fragmented
+                && tps.duration > 0
+                && desc.audio_extent.is_none()
+                && desc.indexed_gapless().is_none()
+            {
+                desc.audio_extent = gapless::stored_media(&desc, None);
+            }
             let sequence = if tps.is_audio() && !is_fragmented && tps.ctts.is_empty() {
                 AudioSequence::compile(&desc, &samples, pcm_indexed || linear_pcm_width.is_some())?
             } else {
@@ -1207,6 +1214,17 @@ impl Mp4Demuxer {
                     for (desc, track) in self.header.tracks.iter().zip(&self.tracks) {
                         if let Some(gap) = desc.indexed_gapless() {
                             gapless::check_extent(gap, desc, &track.samples)?;
+                        } else if let Some(wedeo_core::AudioExtent::StoredMedia(end)) =
+                            desc.audio_extent
+                            && track
+                                .samples
+                                .last()
+                                .is_none_or(|s| s.dts.saturating_add(i64::from(s.duration)) < end)
+                        {
+                            return Err(Error::invalid_data(
+                                "mp4/fragment",
+                                "audio ends before declared media duration",
+                            ));
                         }
                     }
                 }
@@ -1346,29 +1364,17 @@ impl Mp4Demuxer {
                             || delay > 0
                             || self.probe_order)
                     {
-                        // mov.c bounds the final packet in presentation time.
-                        // On a delayed track the packet can start beyond the
-                        // reported stream duration, where no discard is signalled.
-                        let pts = pkt
-                            .pts
-                            .raw()
-                            .saturating_sub(edit.media_time.raw())
-                            .saturating_add(delay);
-                        let total = desc.duration.min(delay.saturating_add(edit.duration));
-                        if pts >= total
-                            && matches!(desc.codec_id, CodecId::Mp3 | CodecId::Mp2)
-                            && (delay == 0 || pts >= delay.saturating_add(edit.duration))
-                        {
-                            keep_ticks = 0;
-                        } else if pts >= total {
-                            keep_ticks = rescale_q(
+                        keep_ticks = gapless::classic_keep(
+                            desc,
+                            &pkt,
+                            delay,
+                            edit,
+                            rescale_q(
                                 i64::from(audio.frame_size),
                                 Rational::new(1, audio.sample_rate as i32),
                                 pkt.time_base,
-                            );
-                        } else {
-                            keep_ticks = keep_ticks.min(total.saturating_sub(pts));
-                        }
+                            ),
+                        );
                     }
                     let keep = rescale_q(
                         keep_ticks,
@@ -1643,6 +1649,11 @@ impl Demuxer for Mp4Demuxer {
                     edit.media_time = Timestamp::new(i64::from(gap.priming));
                     edit.duration = gap.presentation as i64;
                 }
+            }
+            if desc.audio_extent.is_none()
+                && let Some(last) = t.samples.last()
+            {
+                desc.audio_extent = gapless::stored_media(desc, Some(last));
             }
         }
         Ok(())

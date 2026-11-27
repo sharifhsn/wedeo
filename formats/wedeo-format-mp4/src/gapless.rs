@@ -146,6 +146,82 @@ pub(super) fn apply_declared(desc: &mut TrackDescriptor, value: &str) {
     }
 }
 
+/// Record the real media clock for a delayed, finite edit. A classic copy
+/// must have the complete last indexed window. An initialization segment
+/// can supply the same extent through mdhd before its first fragment arrives.
+pub(super) fn stored_media(
+    desc: &TrackDescriptor,
+    last: Option<&SampleEntry>,
+) -> Option<wedeo_core::AudioExtent> {
+    let (delay, edit) = desc.single_media_edit()?;
+    let end = edit.media_time.get()?.checked_add(edit.duration)?;
+    if delay <= 0
+        || edit.duration <= 0
+        || end > desc.duration
+        || !packet_timed(desc.codec_id)
+        || desc.codec_id == CodecId::Eac3
+        || desc.time_base != Rational::new(1, desc.params.audio()?.sample_rate as i32)
+    {
+        return None;
+    }
+    if let Some(s) = last
+        && (s.cts_offset != 0
+            || end <= s.dts
+            || s.dts.checked_add(i64::from(s.duration))? != desc.duration)
+    {
+        return None;
+    }
+    Some(wedeo_core::AudioExtent::StoredMedia(desc.duration))
+}
+
+/// mov_finalize_packet clamps the final packet on the presentation clock.
+/// A packet starting at or beyond that extent gets no end-discard side data.
+pub(super) fn classic_keep(
+    desc: &TrackDescriptor,
+    pkt: &Packet,
+    delay: i64,
+    edit: EditSegment,
+    frame_ticks: i64,
+) -> i64 {
+    let pts = pkt
+        .pts
+        .raw()
+        .saturating_sub(edit.media_time.raw())
+        .saturating_add(delay);
+    let movie_end = delay.saturating_add(edit.duration);
+    let limit = desc.duration.min(movie_end);
+    if pts < limit {
+        pkt.duration.min(limit.saturating_sub(pts))
+    } else if matches!(desc.codec_id, CodecId::Mp3 | CodecId::Mp2)
+        && (delay == 0 || pts >= movie_end)
+    {
+        0
+    } else {
+        frame_ticks
+    }
+}
+
+fn stored_window(
+    desc: &TrackDescriptor,
+    pkt: &Packet,
+    delay: i64,
+    edit: EditSegment,
+    frame: u32,
+) -> Option<u32> {
+    let wedeo_core::AudioExtent::StoredMedia(total) = desc.audio_extent? else {
+        return None;
+    };
+    let at = pkt.pts.get()?;
+    if at.checked_add(pkt.duration)? != total
+        || at >= edit.media_time.get()?.checked_add(edit.duration)?
+    {
+        return None;
+    }
+    u32::try_from(classic_keep(desc, pkt, delay, edit, i64::from(frame)))
+        .ok()
+        .map(|n| n.min(frame))
+}
+
 pub(super) fn indexed(track: &TrackDescriptor, samples: &[SampleEntry]) -> Option<AudioGapless> {
     let audio = track.params.audio()?;
     let (delay, priming, span) = if track.edit_list.is_empty() {
@@ -226,13 +302,22 @@ pub(super) fn trim_fragment(desc: &TrackDescriptor, pkt: &mut Packet, report: bo
     if !packet_timed(desc.codec_id) || (report && desc.indexed_gapless().is_none()) {
         return;
     }
-    let Some((_, edit)) = desc.single_media_edit() else {
+    let Some((delay, edit)) = desc.single_media_edit() else {
         return;
     };
     let Some(audio) = desc.params.audio() else {
         return;
     };
     if audio.sample_rate == 0 || frame == 0 {
+        return;
+    }
+    if let Some(keep) = stored_window(desc, pkt, delay, edit, frame) {
+        if keep < frame {
+            pkt.side_data.push(SideData::SampleTrim {
+                skip_start: 0,
+                skip_end: frame - keep,
+            });
+        }
         return;
     }
     if edit.duration == 0 {
@@ -289,7 +374,7 @@ pub(super) fn trim_vorbis_fragment(
         trim_fragment(desc, pkt, true, window as u32);
         return;
     }
-    let Some((_, edit)) = desc.single_media_edit() else {
+    let Some((delay, edit)) = desc.single_media_edit() else {
         return;
     };
     let start = edit.media_time.raw();
@@ -302,7 +387,11 @@ pub(super) fn trim_vorbis_fragment(
     let Some(aligned) = samples.get(i) else {
         return;
     };
-    let keep = if edit.duration > 0 {
+    let keep = if aligned.dts == start
+        && let Some(n) = stored_window(desc, pkt, delay, edit, window as u32)
+    {
+        i64::from(n)
+    } else if edit.duration > 0 {
         let remaining = aligned
             .dts
             .saturating_add(edit.duration)
