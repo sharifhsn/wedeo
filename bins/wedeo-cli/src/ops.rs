@@ -1316,7 +1316,7 @@ pub(crate) fn inspect_open(
     let mut verified_flac_frame_crcs = 0u64;
     let mut agg_health = StreamHealth::new();
     let mut unsupported = false;
-    let mut no_output = false;
+    let mut no_output = hdr.tracks.is_empty();
 
     if need_packet_loop {
         let mut decoders: BTreeMap<u32, (Box<dyn Decoder>, u64)> = BTreeMap::new();
@@ -1491,7 +1491,7 @@ pub(crate) fn inspect_open(
         }
 
         if verify {
-            unsupported |= decoders.is_empty();
+            unsupported |= decoders.is_empty() && !hdr.tracks.is_empty();
             for (id, (dec, units)) in &mut decoders {
                 let mut proof = proofs.as_mut().and_then(|m| m.get_mut(id));
                 *units += submit_inspect(dec.as_mut(), None, proof.as_deref_mut())?;

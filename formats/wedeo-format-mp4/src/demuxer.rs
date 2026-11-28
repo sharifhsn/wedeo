@@ -416,6 +416,7 @@ impl Mp4Demuxer {
         let mut trex_defaults: Vec<Trex> = Vec::new();
         let mut is_fragmented = false;
         let mut found_moov = false;
+        let mut has_movie_header = false;
         let mut parsed_metadata = Metadata::new();
         let mut parsed_chapters: Vec<Chapter> = Vec::new();
 
@@ -434,7 +435,7 @@ impl Mp4Demuxer {
 
             if &hdr.box_type == b"moov" {
                 found_moov = true;
-                parse_moov(
+                has_movie_header = parse_moov(
                     &mut io,
                     box_end,
                     &mut movie_timescale,
@@ -842,7 +843,7 @@ impl Mp4Demuxer {
             });
         }
 
-        if tracks.is_empty() {
+        if tracks.is_empty() && (!track_states.is_empty() || !has_movie_header) {
             return Err(Error::not_found(
                 "mp4/demuxer",
                 "no supported video or audio tracks found",
@@ -2093,7 +2094,8 @@ fn parse_moov(
     is_fragmented: &mut bool,
     metadata: &mut Metadata,
     chapters: &mut Vec<Chapter>,
-) -> Result<()> {
+) -> Result<bool> {
+    let mut has_movie_header = false;
     while io.tell() + 8 <= end_pos {
         let box_start = io.tell();
         let header = boxes::read_box_header(io)?;
@@ -2105,7 +2107,9 @@ fn parse_moov(
 
         match &header.box_type {
             b"mvhd" => {
+                let payload_size = box_end.saturating_sub(io.tell());
                 let mvhd = boxes::parse_mvhd(io)?;
+                has_movie_header = payload_size >= 100 && mvhd.timescale != 0;
                 *movie_timescale = mvhd.timescale;
                 *movie_duration = mvhd.duration;
             }
@@ -2130,7 +2134,7 @@ fn parse_moov(
                 .map_err(|e| Error::io("mp4/moov", &e))?;
         }
     }
-    Ok(())
+    Ok(has_movie_header)
 }
 
 fn parse_udta(

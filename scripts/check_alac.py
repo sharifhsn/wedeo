@@ -82,8 +82,16 @@ def main():
                 run(*wd, "-i", out, "-c:a", "pcm_s32le", extracted)
                 assert read(extracted) == original, (n, fmt, "native")
         source(wav, 16, 3, 0)
+        # movenc omits unused classic tracks. A fragmented initialization
+        # still declares its empty ALAC track. Both must fail verification.
+        for tool in (ff, wd):
+            run(*tool, "-i", wav, "-c:a", "alac", "-f", "mp4", out)
+            assert info(out) == ([], [])
+            empty = failed_verification(args.wedeo, out, "no_output")
+            assert empty["tracks"] == [] and empty["decoded_units"] == 0
         for fmt in ("mp4", "matroska", "caf"):
-            run(*wd, "-i", wav, "-c:a", "alac", "-f", fmt, out)
+            flags = ["-movflags", "+empty_moov"] if fmt == "mp4" else []
+            run(*wd, "-i", wav, "-c:a", "alac", *flags, "-f", fmt, out)
             report = failed_verification(args.wedeo, out, "no_output")
             assert report["decoded_units"] == 0 and len(report["tracks"]) == 1
             if fmt != "caf":
