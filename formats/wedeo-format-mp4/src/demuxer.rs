@@ -1652,10 +1652,10 @@ impl Mp4Demuxer {
                     );
                     let tail = duration.saturating_sub(keep);
                     if tail > 0
-                        // A short physical STTS entry by itself does not
-                        // inject a decoder discard in mov_finalize_packet.
+                        // Projected edit sequences already applied the discard
+                        // from the reported TTS cursor in AudioSequence::project.
                         && (!(self.copy_seek_active || self.probe_order)
-                            || pkt.pts.raw().saturating_add(physical_duration) > desc.duration)
+                            || !track.present_sequence && pkt.pts.raw().saturating_add(physical_duration) > desc.duration)
                         && !pkt
                             .side_data
                             .iter()

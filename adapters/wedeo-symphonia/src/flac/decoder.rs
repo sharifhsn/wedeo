@@ -5,6 +5,7 @@ use wedeo_core::*;
 
 pub(crate) struct FullWidth {
     media_edit: Option<(i64, EditSegment)>,
+    presentation_start: Timestamp,
     info: StreamInfo,
     layout: ChannelLayout,
     ctx: CodecContext,
@@ -30,6 +31,11 @@ impl FullWidth {
         }
         Ok(Self {
             media_edit: track.single_media_edit(),
+            presentation_start: track.start_time.rescale(
+                track.time_base,
+                Rational::new(1, info.sample_rate as i32),
+                Rounding::NearInf,
+            ),
             info,
             ctx,
             layout,
@@ -91,6 +97,16 @@ impl FullWidth {
             } else {
                 start = a.nb_samples as usize;
             }
+        } else if start > 0
+            && let (Some(pts), Some(origin)) = (p.pts.get(), self.presentation_start.get())
+            && pts < rescale_q(origin, samples, p.time_base)
+        {
+            // A projected edit leaves the preroll PTS on the packet. Its
+            // first emitted sample has advanced by the applied leading skip.
+            a.pts = p
+                .pts
+                .checked_add(rescale_q(start.min(frames) as i64, samples, p.time_base))
+                .unwrap_or(Timestamp::NONE);
         }
         if start != 0 || end != 0 {
             crate::decoder::trim_audio_block(&mut a, start, end);

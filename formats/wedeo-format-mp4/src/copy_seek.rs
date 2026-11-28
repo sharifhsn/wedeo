@@ -64,6 +64,7 @@ impl Mp4TrackState {
                 |s| s.discarded(i),
             )
         };
+        let correction = seq.map_or(correction, |s| s.min_corrected_pts);
         let target = requested
             .saturating_sub(correction)
             .saturating_sub(self.indexed_dts_shift);

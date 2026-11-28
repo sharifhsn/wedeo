@@ -72,6 +72,20 @@ def main():
                 master = movie.read_bytes()
                 opts = ["-show_packets", "-show_data_hash", "sha256", "-of", "json"]
                 stored = json.loads(run(probe, "-ignore_editlist", "1", *opts, movie))["packets"]
+                if fast and codec in ("flac", "alac"):
+                    # The repeated edit begins inside a coded frame. A seek
+                    # must use the corrected index and present the first kept
+                    # sample at its trimmed PTS on both file and pipe inputs.
+                    repeated = edit_movie(master, [(1024, 8192)] * 2, faststart=True)
+                    movie.write_bytes(repeated)
+                    for start in ("0.025", "0.12", "0.207"):
+                        options = ["-ss", start, "-i"]
+                        end = ["-t", "0.15", "-f", "s16le", "-"]
+                        gold = run([*ff, "-threads:a", "1"], *options, movie, *end)
+                        assert gold
+                        for path in (movie, "pipe:0"):
+                            assert run([*wd, "ffmpeg"], *options, path, *end,
+                                       data=repeated if path == "pipe:0" else None) == gold
                 for edits in ([(4096, 4096), (16384, 4096)], [(4096, 4096)] * 2,
                               [(16384, 4096), (-1, 511), (4096, 4096)],
                               [(4013, 3001), (16385, 4800)], [(4096, 4096), (-1, 512)]):

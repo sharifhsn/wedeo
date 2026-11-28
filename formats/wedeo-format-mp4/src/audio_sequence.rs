@@ -23,6 +23,7 @@ pub(super) struct AudioSequence {
     pub original_duration: i64,
     pub duration: i64,
     pub delay: i64,
+    pub min_corrected_pts: i64,
 }
 
 impl AudioSequence {
@@ -42,6 +43,7 @@ impl AudioSequence {
         let mut duration = 0_i64;
         let mut delay = 0;
         let mut count = 0_usize;
+        let mut min_pts: Option<i64> = None;
         let limit = samples.len().saturating_mul(16).saturating_add(1 << 16);
         for edit in &track.edit_list {
             if edit.rate != Rational::new(1, 1) {
@@ -81,11 +83,12 @@ impl AudioSequence {
             // Only the first edit can begin part-way through an audio packet
             // (mov_fix_index). Later edits discard whole leading packets.
             let trim_first = is_first && track.codec_id != wedeo_core::CodecId::Vorbis;
+            let full = samples[..stop].partition_point(|s| s.dts < start);
             let audible = if trim_first {
                 samples[..stop]
                     .partition_point(|s| s.dts.saturating_add(i64::from(s.duration)) <= start)
             } else {
-                samples[..stop].partition_point(|s| s.dts < start)
+                full
             };
             let origin = if trim_first {
                 start
@@ -98,6 +101,13 @@ impl AudioSequence {
                 .ok_or_else(|| {
                     Error::invalid_data("mp4/edits", "expanded edit list exceeds sample limit")
                 })?;
+            // mov_fix_index takes the minimum projected timestamp of a
+            // sample beginning inside a media edit. The first crossing audio
+            // packet contributes skip samples, but not min_corrected_pts.
+            if let Some(entry) = samples[..stop].get(full) {
+                let pts = entry.dts.saturating_add(output.saturating_sub(origin));
+                min_pts = Some(min_pts.map_or(pts, |old| old.min(pts)));
+            }
             ranges.push(Range {
                 first,
                 output_first: count,
@@ -113,6 +123,7 @@ impl AudioSequence {
         Ok(Some(Self {
             original_edits: track.edit_list.clone(),
             original_duration: track.duration,
+            min_corrected_pts: min_pts.unwrap_or(-1).saturating_sub(delay),
             ranges,
             grouped,
             duration: if track.duration > 0 {

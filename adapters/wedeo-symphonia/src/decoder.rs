@@ -140,6 +140,7 @@ pub struct SymphoniaDecoderWrapper {
     channel_layout: ChannelLayout,
     track_id: TrackId,
     track_time_base: Rational,
+    presentation_start: Timestamp,
     media_edit: Option<(i64, EditSegment)>,
     ctx: CodecContext,
     health: StreamHealth,
@@ -302,6 +303,7 @@ impl SymphoniaDecoderWrapper {
             channel_layout: audio.channel_layout.clone(),
             track_id: track.id,
             track_time_base,
+            presentation_start: track.start_time,
             media_edit: if matches!(
                 track.codec_id,
                 CodecId::Aac
@@ -600,6 +602,14 @@ impl Decoder for SymphoniaDecoderWrapper {
                 .side_data
                 .iter()
                 .any(|s| matches!(s, SideData::MpegTsStreamId(_)))
+                || self.media_edit.is_none()
+                    && self
+                        .presentation_start
+                        .get()
+                        .zip(pkt.pts.get())
+                        .is_some_and(|(origin, pts)| {
+                            pts < rescale_q(origin, self.track_time_base, effective_tb)
+                        })
                 || self.vorbis
                 || matches!(
                     self.inner,
