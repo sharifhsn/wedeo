@@ -38,6 +38,7 @@ pub mod metadata;
 pub mod mp2;
 pub mod mp3;
 mod ogg;
+pub use ogg::frame_limited_vorbis_muxer;
 mod ogg_chain;
 mod ogg_end;
 mod ogg_flac;

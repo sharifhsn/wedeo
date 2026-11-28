@@ -77,6 +77,7 @@ pub struct TrackState {
     cut_start: Option<i64>,
     presentation_shift: i64,
     packet_trim: bool,
+    limited_fragment_aac: bool,
     pub(super) audio_extent: Option<wedeo_core::AudioExtent>,
 
     // Fragmented MP4 tracking
@@ -168,7 +169,7 @@ pub struct Mp4Muxer {
     frag_seq: u32,
     pending_moov: bool,
     clipped_copy: bool,
-    limited_mp3_encoders: Vec<TrackId>,
+    limited_encoders: Vec<TrackId>,
     omit_empty_tracks: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
@@ -199,7 +200,7 @@ impl Mp4Muxer {
             frag_seq: 0,
             pending_moov: false,
             clipped_copy: false,
-            limited_mp3_encoders: Vec::new(),
+            limited_encoders: Vec::new(),
             omit_empty_tracks: false,
             initial_index: false,
             fragment_origin: None,
@@ -234,10 +235,9 @@ impl Mp4Muxer {
         }
     }
 
-    /// A frame-limited FFmpeg export keeps the encoder's fully discarded
-    /// final MP3 packet on its reported clock (ff_af_queue_remove).
+    /// Select tracks whose frame-limited exports use the encoder packet clock.
     pub fn use_frame_limit_clock(&mut self, tracks: Vec<TrackId>) {
-        self.limited_mp3_encoders = tracks;
+        self.limited_encoders = tracks;
     }
 
     fn find_track(&self, track_id: TrackId) -> Option<usize> {
@@ -507,6 +507,17 @@ impl Mp4Muxer {
             ));
         }
 
+        let limited_fragments = self.fragmented
+            && self.policy.empty_init()
+            && header
+                .tracks
+                .iter()
+                .any(|t| t.codec_id == CodecId::Aac && self.limited_encoders.contains(&t.id));
+        if limited_fragments && !self.policy.separate_origins {
+            // mov_init disables automatic edits for an immediate, zero-based init segment.
+            self.policy.omit_edits = true;
+        }
+
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
@@ -692,7 +703,11 @@ impl Mp4Muxer {
             } else {
                 None
             };
+            let limited_fragment_aac = limited_fragments
+                && desc.codec_id == CodecId::Aac
+                && self.limited_encoders.contains(&desc.id);
             self.tracks.push(TrackState {
+                limited_fragment_aac,
                 vorbis,
                 quicktime: self.quicktime,
                 track_id: desc.id,
@@ -789,6 +804,7 @@ impl Mp4Muxer {
                     desc.audio_extent
                 },
                 packet_trim: self.fragmented
+                    && !limited_fragment_aac
                     && !self.policy.omit_edits
                     && !self.quicktime
                     && desc.indexed_gapless().is_none()
@@ -865,8 +881,39 @@ impl Mp4Muxer {
             .filter(|t| t.media_type == MediaType::Audio)
             .count()
             == 1;
+        let origin = self
+            .tracks
+            .iter()
+            .filter_map(|t| Some((t.first_dts?, t.timescale)))
+            .min_by(|&(a, a_scale), &(b, b_scale)| {
+                (i128::from(a) * i128::from(b_scale)).cmp(&(i128::from(b) * i128::from(a_scale)))
+            });
+        let limited_delayed = self.policy.delayed()
+            && !self.policy.omit_edits
+            && self.tracks.iter().any(|t| t.limited_fragment_aac);
         for (track, frag) in self.tracks.iter_mut().zip(&mut self.frag_tracks) {
-            if track.packet_trim && track.edit_list.is_empty() {
+            if limited_delayed
+                && track.edit_list.is_empty()
+                && !track.packet_trim
+                && let (Some(first), Some(sample)) = (track.first_dts, frag.samples.first())
+            {
+                let tb = Rational::new(1, track.timescale as i32);
+                let shift = origin.map_or(0, |(ts, scale)| {
+                    rescale_q_rnd(
+                        self.policy.timestamp_mode.explicit_origin(ts),
+                        Rational::new(1, scale as i32),
+                        tb,
+                        Rounding::Down,
+                        false,
+                    )
+                });
+                track.fragment_media_origin = Some(first);
+                track.prepare_delayed_edit(
+                    first.saturating_sub(shift),
+                    i64::from(sample.cts_offset),
+                    self.movie_timescale,
+                );
+            } else if track.packet_trim && track.edit_list.is_empty() {
                 track.prepare_fragment_edit(frag, self.fragment_origin, single_audio, eof)?;
             }
         }
@@ -1008,7 +1055,10 @@ impl Mp4Muxer {
             .get()
             .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
         let track = &mut self.tracks[track_idx];
-        let mp3_encoder_clock = self.limited_mp3_encoders.contains(&track.track_id)
+        let vorbis_encoder_clock = track.codec_id == CodecId::Vorbis
+            && !self.fragmented
+            && self.limited_encoders.contains(&track.track_id);
+        let mp3_encoder_clock = self.limited_encoders.contains(&track.track_id)
             && !self.fragmented
             && track.codec_id == CodecId::Mp3
             && track.edit_list.is_empty()
@@ -1289,7 +1339,18 @@ impl Mp4Muxer {
             } else {
                 track.trailing_media_ticks = end_trim;
             }
-            if track.trailing_media_ticks > 0 {
+            if vorbis_encoder_clock && end_trim > 0 {
+                // movenc uses codecpar.frame_size (the 64-sample libvorbis
+                // analysis frame), even when the final synthesis window is longer.
+                let wire = rescale_ts(pkt.duration).max(64);
+                if end_trim > wire {
+                    return Err(Error::invalid_data(
+                        "mp4",
+                        "Vorbis end discard exceeds packet duration",
+                    ));
+                }
+                wire as u32
+            } else if track.trailing_media_ticks > 0 {
                 let coded_ticks = if let Some(n) = vorbis_frames {
                     rescale_q(n, sample_tb, track_tb)
                 } else if track.codec_id == CodecId::Eac3 {
@@ -1331,7 +1392,16 @@ impl Mp4Muxer {
         } else {
             track.audio_frame_samples
         };
-        let duration = if flush_packet {
+        let duration = if track.limited_fragment_aac {
+            if !self.policy.omit_edits {
+                track.fragment_media_origin.get_or_insert(dts);
+                duration.max(track.audio_frame_samples)
+            } else {
+                // With no edit movenc stores the encoder's actual packet
+                // duration, including a short final access unit.
+                rescale_ts(pkt.duration).max(0) as u32
+            }
+        } else if flush_packet {
             0
         } else if track.packet_trim {
             track.packet_duration(pkt, &mut dts, duration, coded_frame)?
@@ -1343,7 +1413,10 @@ impl Mp4Muxer {
             let end = dts.saturating_add(rescale_ts(pkt.duration));
             track.end_pts = Some(track.end_pts.map_or(end, |old| old.max(end)));
             track.edit_end_pts = track.end_pts;
-        } else if timed_video || self.clipped_copy && track.media_type == MediaType::Audio {
+        } else if timed_video
+            || vorbis_encoder_clock
+            || self.clipped_copy && track.media_type == MediaType::Audio
+        {
             let end = dts
                 .saturating_add(i64::from(cts_offset))
                 .saturating_add(i64::from(duration))

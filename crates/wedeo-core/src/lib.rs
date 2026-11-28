@@ -54,8 +54,8 @@ pub use sync_plane::{
     PlaneRowReader, PlaneRowWriter, PublishedPlaneView, UnpublishedRowsMut, row_progress_plane,
 };
 pub use time::{
-    ROUND_PASS_MINMAX, Rational, Rounding, TIME_BASE, TIME_BASE_Q, Timestamp, WrappingExt, cmp_q,
-    gcd, reduce, rescale, rescale_q, rescale_q_rnd, rescale_rnd,
+    AvoidNegativeTs, ROUND_PASS_MINMAX, Rational, Rounding, TIME_BASE, TIME_BASE_Q, Timestamp,
+    WrappingExt, cmp_q, gcd, reduce, rescale, rescale_q, rescale_q_rnd, rescale_rnd,
 };
 pub use traits::{
     CodecContext, Decoder, DecoderDescriptor, DecoderFactory, DemuxItem, DemuxOptions,

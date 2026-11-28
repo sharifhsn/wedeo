@@ -54,6 +54,22 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         wav, src, frag, copy = (root/name for name in ("voice.wav", "source.mp4", "frag.mp4", "copy.mp4"))
+        # An explicitly empty initialization segment cannot describe a future
+        # encoder trim. Compare the wire clocks and independently decoded length.
+        source(wav, 16, 4, 16393, 48000)
+        for layout in ("+empty_moov", "+delay_moov"):
+            for avoid in ("auto", "make_zero"):
+                opts = ["-itsoffset", "0.125", "-i", wav, "-ar", "32000", "-frames:a", "1",
+                        "-c:a", "aac", "-movflags", layout, "-frag_duration", "40000",
+                        "-avoid_negative_ts", avoid, "-f", "mp4", "pipe:1"]
+                reports = []
+                for tool in (ff, wd):
+                    wire = run(*tool, *opts)
+                    frag.write_bytes(wire)
+                    info = probe(fp, frag)
+                    reports.append(([(p["pts"], p["dts"], p["duration"]) for p in info["packets"]],
+                                    info["streams"][0]["duration_ts"], len(pcm(ff, frag))))
+                assert reports[0] == reports[1] and reports[0][0], (layout, avoid)
         for rate, mask, count in ((8000, 4, 1), (48000, 4, 1023), (48000, 4, 1024),
                                   (44100, 0x3f, 31093), (44100, 3, 88237)):
             source(wav, 16, mask, count, rate)

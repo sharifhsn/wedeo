@@ -2,6 +2,38 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
+/// Container policy corresponding to FFmpeg's avoid_negative_ts option.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AvoidNegativeTs {
+    #[default]
+    Auto,
+    Disabled,
+    MakeNonNegative,
+    MakeZero,
+}
+impl AvoidNegativeTs {
+    pub fn parse(value: &str) -> crate::Result<Self> {
+        match value {
+            "auto" | "-1" => Ok(Self::Auto),
+            "disabled" | "0" => Ok(Self::Disabled),
+            "make_non_negative" | "1" => Ok(Self::MakeNonNegative),
+            "make_zero" | "2" => Ok(Self::MakeZero),
+            _ => Err(crate::Error::invalid_argument(
+                "muxer",
+                format!("invalid avoid_negative_ts value '{value}'"),
+            )),
+        }
+    }
+    /// Common DTS to subtract when an explicit shift was requested.
+    pub fn explicit_origin(self, first_dts: i64) -> i64 {
+        match self {
+            Self::MakeZero => first_dts,
+            Self::MakeNonNegative => first_dts.min(0),
+            _ => 0,
+        }
+    }
+}
+
 /// Internal time base in ticks per second, matching FFmpeg's `AV_TIME_BASE` (1 MHz).
 pub const TIME_BASE: i32 = 1_000_000;
 

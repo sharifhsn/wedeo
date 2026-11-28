@@ -30,6 +30,17 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         wav, out, ref, read = (root / name for name in ("in.wav", "out", "ref", "read.wav"))
+        # The first and last audio packets can share an EOS page on a short
+        # frame-limited export. Splitting that page changes the decoder discard.
+        source(wav, 16, 4, 24097, 48000)
+        for offset in ("0", "0.2"):
+            opts = ["-itsoffset", offset, "-i", wav, "-c:a", "libvorbis", "-frames:a", "1", "-f", "ogg"]
+            run(*ff, *opts, ref)
+            out.write_bytes(run(*wd, *opts, "pipe:1"))
+            assert len(pcm(out)) == len(pcm(ref)) > 0
+            fields = ["-v", "error", "-show_entries", "stream=start_pts,duration_ts", "-of", "json"]
+            probe = args.oracle.with_name("ffprobe")
+            assert json.loads(run(probe, *fields, out)) == json.loads(run(probe, *fields, ref)), offset
         for codec, fmt, rate, mask, frames, options in [
             ("opus", "ogg", 8000, 4, 2703, []),
             ("opus", "mp4", 8000, 4, 2703, []),

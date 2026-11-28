@@ -253,6 +253,11 @@ pub struct MuxerDescriptor {
 
 /// Container muxer owning its `ByteSink` (supports both seekable files and non-seekable pipes).
 pub trait Muxer: Send {
+    /// A common output origin must be established by the first interleaved DTS.
+    fn needs_dts_order(&self) -> bool {
+        false
+    }
+
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()>;
     fn write_packet(&mut self, pkt: &Packet) -> Result<()>;
     fn write_empty_ogg_link(&mut self, _link: &EmptyOggLink) -> Result<()> {

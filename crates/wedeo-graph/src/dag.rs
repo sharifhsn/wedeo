@@ -393,7 +393,10 @@ impl MuxerNode {
         let name = format!("muxer({})", header.format_name);
         Self {
             name,
-            interleave: crate::interleave::Interleaver::for_header(&header),
+            interleave: crate::interleave::Interleaver::for_header(
+                &header,
+                muxer.needs_dts_order(),
+            ),
             muxer: Some(muxer),
             header,
             header_written: false,

@@ -11,6 +11,37 @@ fn invalid(message: &'static str) -> Error {
 }
 
 impl TrackState {
+    /// mov_write_edts_tag keeps the first composition offset on the media
+    /// clock and rounds a positive presentation delay down on the movie clock.
+    pub(super) fn prepare_delayed_edit(&mut self, first_dts: i64, cts: i64, movie_timescale: u32) {
+        let track_tb = Rational::new(1, self.timescale as i32);
+        let movie_tb = Rational::new(1, movie_timescale as i32);
+        let delay = wedeo_core::rescale_q_rnd(
+            first_dts.saturating_add(cts),
+            track_tb,
+            movie_tb,
+            wedeo_core::Rounding::Down,
+            false,
+        );
+        let start = if delay > 0 {
+            self.edit_list.push(EditSegment {
+                media_time: Timestamp::NONE,
+                duration: delay,
+                time_base: movie_tb,
+                rate: Rational::new(1, 1),
+            });
+            cts
+        } else {
+            first_dts.saturating_neg().max(0)
+        };
+        self.edit_list.push(EditSegment {
+            media_time: Timestamp::new(start),
+            duration: 0,
+            time_base: track_tb,
+            rate: Rational::new(1, 1),
+        });
+    }
+
     pub(super) fn packet_duration(
         &mut self,
         pkt: &Packet,

@@ -204,6 +204,9 @@ impl Writer {
     }
 }
 impl Muxer for Writer {
+    fn needs_dts_order(&self) -> bool {
+        self.inner.needs_dts_order()
+    }
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
         self.header = Some(header.clone());
         Ok(())

@@ -11,6 +11,7 @@ pub struct FragmentPolicy {
     flags: u8,
     pub(super) separate_origins: bool,
     pub(super) omit_edits: bool,
+    pub(super) timestamp_mode: wedeo_core::AvoidNegativeTs,
 }
 
 const FASTSTART: u8 = 1;
@@ -23,7 +24,7 @@ impl FragmentPolicy {
     pub fn parse(options: &[(String, String)]) -> Result<Option<Self>> {
         let mut policy = Self::default();
         let mut edit_lists = None;
-        let mut make_zero = true;
+
         for (key, value) in options {
             match key.as_str() {
                 "frag_duration" => policy.max_us = integer(key, value)?,
@@ -48,7 +49,7 @@ impl FragmentPolicy {
                     }
                 }
                 "avoid_negative_ts" => {
-                    make_zero = matches!(value.as_str(), "auto" | "-1" | "make_zero" | "2")
+                    policy.timestamp_mode = wedeo_core::AvoidNegativeTs::parse(value)?;
                 }
                 "movflags" => {
                     let mut rest = value.as_str();
@@ -79,7 +80,10 @@ impl FragmentPolicy {
             }
         }
         policy.omit_edits = edit_lists == Some(false);
-        policy.separate_origins = !make_zero || edit_lists.unwrap_or(policy.flags & DELAY != 0);
+        policy.separate_origins = !matches!(
+            policy.timestamp_mode,
+            wedeo_core::AvoidNegativeTs::Auto | wedeo_core::AvoidNegativeTs::MakeZero
+        ) || edit_lists.unwrap_or(policy.flags & DELAY != 0);
         Ok((policy.omit_edits
             || policy.flags != 0
             || policy.max_us != 0
@@ -124,6 +128,10 @@ impl FragmentPolicy {
     pub(super) fn indexed_first(self) -> bool {
         self.flags & (EMPTY | DELAY) == 0
             && (self.max_us != 0 || self.bytes != 0 || self.flags & (KEY | EVERY) != 0)
+    }
+
+    pub(super) fn empty_init(self) -> bool {
+        self.flags & (EMPTY | DELAY) != 0
     }
 
     pub(super) fn delayed(self) -> bool {

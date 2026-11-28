@@ -3228,13 +3228,16 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let limited_mp3 = if frame_limited {
+    let limited_encoders = if frame_limited {
         out_header
             .tracks
             .iter()
             .filter(|t| t.params.audio().is_some())
             .enumerate()
-            .filter(|(i, t)| t.codec_id == CodecId::Mp3 && req.audio_encoder(*i) != Some("copy"))
+            .filter(|(i, t)| {
+                matches!(t.codec_id, CodecId::Mp3 | CodecId::Aac | CodecId::Vorbis)
+                    && req.audio_encoder(*i) != Some("copy")
+            })
             .map(|(_, t)| t.id)
             .collect()
     } else {
@@ -3247,7 +3250,7 @@ fn build_transcode_graph(
         sink,
         req.ffmpeg_input_clock.is_some(),
         clipped_copy,
-        limited_mp3,
+        limited_encoders,
     )?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
@@ -3956,7 +3959,7 @@ fn configured_muxer(
     sink: Box<dyn ByteSink>,
     ffmpeg: bool,
     clipped_copy: bool,
-    limited_mp3_encoders: Vec<TrackId>,
+    limited_encoders: Vec<TrackId>,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
     if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
@@ -3973,13 +3976,26 @@ fn configured_muxer(
             .transpose()?
             .unwrap_or(20);
         wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)
+    } else if matches!(out_fmt, "ogg" | "oga") && !limited_encoders.is_empty() {
+        let mode = options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "avoid_negative_ts")
+            .map(|(_, v)| wedeo::core::AvoidNegativeTs::parse(v))
+            .transpose()?
+            .unwrap_or_default();
+        Ok(wedeo::codecs::symphonia::frame_limited_vorbis_muxer(
+            sink,
+            limited_encoders,
+            mode,
+        ))
     } else if out_fmt == "mp3" {
         wedeo::codecs::symphonia::mp3::create_muxer(sink, options)
     } else if matches!(out_fmt, "mp4" | "mov") {
         let policy =
             wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?.unwrap_or_default();
         let mut muxer = policy.open(sink, out_fmt == "mov");
-        muxer.use_frame_limit_clock(limited_mp3_encoders);
+        muxer.use_frame_limit_clock(limited_encoders);
         if ffmpeg {
             muxer.omit_empty_tracks();
         }

@@ -41,16 +41,43 @@ impl MuxerFactory for Factory {
         }
     }
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
-        Ok(Box::new(Writer {
-            out: Some(PacketWriter::new(sink)),
-            serial_base: std::collections::hash_map::RandomState::new().hash_one("wedeo ogg serial")
-                as u32,
-            link_origin: 0,
-            tracks: BTreeMap::new(),
-            opus_only: matches!(self, Self::Opus),
-        }))
+        Ok(writer(
+            sink,
+            matches!(self, Self::Opus),
+            Vec::new(),
+            AvoidNegativeTs::Auto,
+        ))
     }
 }
+
+/// Write limited Vorbis encoder packets using Ogg's packet-end granules and normal audio page packing.
+pub fn frame_limited_vorbis_muxer(
+    sink: Box<dyn ByteSink>,
+    tracks: Vec<TrackId>,
+    timestamp_mode: AvoidNegativeTs,
+) -> Box<dyn Muxer> {
+    writer(sink, false, tracks, timestamp_mode)
+}
+
+fn writer(
+    sink: Box<dyn ByteSink>,
+    opus_only: bool,
+    limited_vorbis: Vec<TrackId>,
+    timestamp_mode: AvoidNegativeTs,
+) -> Box<dyn Muxer> {
+    Box::new(Writer {
+        out: Some(PacketWriter::new(sink)),
+        serial_base: std::collections::hash_map::RandomState::new().hash_one("wedeo ogg serial")
+            as u32,
+        link_origin: 0,
+        tracks: BTreeMap::new(),
+        opus_only,
+        limited_vorbis,
+        timestamp_mode,
+        origin: None,
+    })
+}
+
 enum Clock {
     Flac(super::ogg_flac::Stream),
     Opus(i64),
@@ -76,6 +103,9 @@ struct Writer {
     link_origin: i64,
     tracks: BTreeMap<u32, Track>,
     opus_only: bool,
+    limited_vorbis: Vec<TrackId>,
+    timestamp_mode: AvoidNegativeTs,
+    origin: Option<(i64, Rational)>,
 }
 fn io(e: std::io::Error) -> Error {
     Error::io("ogg", &e)
@@ -105,6 +135,12 @@ fn tags(opus: bool, global: &Metadata, t: &TrackDescriptor) -> Result<Vec<u8>> {
     Ok(out)
 }
 impl Muxer for Writer {
+    fn needs_dts_order(&self) -> bool {
+        matches!(
+            self.timestamp_mode,
+            AvoidNegativeTs::MakeZero | AvoidNegativeTs::MakeNonNegative
+        )
+    }
     fn write_header(&mut self, h: &ContainerHeader) -> Result<()> {
         if h.tracks.is_empty() || !self.tracks.is_empty() {
             return Err(Error::invalid_argument("ogg", "expected audio tracks"));
@@ -279,11 +315,23 @@ impl Muxer for Writer {
             }
         }
         let data = p.data.data();
+        if self.origin.is_none()
+            && matches!(
+                self.timestamp_mode,
+                AvoidNegativeTs::MakeZero | AvoidNegativeTs::MakeNonNegative
+            )
+            && let Some(dts) = p.dts.get().or(p.pts.get())
+        {
+            self.origin = Some((self.timestamp_mode.explicit_origin(dts), p.time_base));
+        }
+        let offset = self.origin.map_or(0, |(ts, tb)| {
+            rescale_q_rnd(ts, tb, t.tb, Rounding::Down, false)
+        });
         let pts = p
             .pts
             .rescale(p.time_base, t.tb, Rounding::NearInf)
             .get()
-            .map(|v| v.saturating_sub(self.link_origin));
+            .map(|v| v.saturating_sub(self.link_origin).saturating_sub(offset));
         let skip_end = p
             .side_data
             .iter()
@@ -334,25 +382,43 @@ impl Muxer for Writer {
             }
             Clock::Vorbis(clock) => {
                 let n = clock.duration(data)?;
-                if t.first {
-                    t.next = 0;
+                if self.limited_vorbis.contains(&p.track_id)
+                    && let Some(start) = pts
+                {
+                    if t.first {
+                        t.page_start = start;
+                    }
+                    start.saturating_add(rescale_q(p.duration, p.time_base, t.tb))
                 } else {
-                    t.next = t.next.saturating_add(n);
+                    if t.first {
+                        t.next = 0;
+                    } else {
+                        t.next = t.next.saturating_add(n);
+                    }
+                    t.next.saturating_sub(skip_end)
                 }
-                t.next.saturating_sub(skip_end)
             }
         };
         let page = p.side_data.iter().find_map(|s| match s {
             SideData::OggPage { end_granule } => Some(*end_granule),
             _ => None,
         });
-        let boundary = page
-            .map(|g| g.is_some())
-            .or_else(|| (t.first && matches!(t.clock, Clock::Vorbis(_))).then_some(true));
+        let boundary = page.map(|g| g.is_some()).or_else(|| {
+            (t.first
+                && matches!(t.clock, Clock::Vorbis(_))
+                && !self.limited_vorbis.contains(&p.track_id))
+            .then_some(true)
+        });
         t.first = false;
         t.pending = Some((
             data.to_vec(),
-            page.flatten().unwrap_or(end.max(0) as u64),
+            page.flatten().unwrap_or_else(|| {
+                if self.limited_vorbis.contains(&p.track_id) {
+                    end as u64
+                } else {
+                    end.max(0) as u64
+                }
+            }),
             boundary,
         ));
         Ok(())
@@ -389,7 +455,21 @@ impl Writer {
     fn finish_link(&mut self) -> Result<()> {
         let out = self.out.as_mut().unwrap();
         use symphonia::core::{checksum::Crc32, io::Monitor};
-        for t in self.tracks.values_mut() {
+        // oggenc writes the outstanding EOS pages in granule-time order.
+        // Track order breaks ties, including headers-only streams at time zero.
+        let mut ending: Vec<_> = self.tracks.values_mut().collect();
+        if ending.len() > 1
+            && ending
+                .iter()
+                .all(|t| t.pending.as_ref().is_none_or(|(_, g, _)| *g != u64::MAX))
+        {
+            ending.sort_by_key(|t| {
+                t.pending
+                    .as_ref()
+                    .map_or(0, |(_, g, _)| rescale_q(*g as i64, t.tb, TIME_BASE_Q))
+            });
+        }
+        for t in ending {
             if let Some((data, g, _)) = t.pending.take() {
                 out.write_packet(data, t.serial, EndStream, g).map_err(io)?;
             } else {
