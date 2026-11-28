@@ -571,7 +571,12 @@ impl Mp4Muxer {
                     format!("unsupported PCM channel layout {}", a.channel_layout),
                 ));
             }
-            let timescale = compute_timescale(desc);
+            let mut timescale = compute_timescale(desc);
+            if self.clipped_copy && desc.params.video().is_some() {
+                while timescale < 10000 {
+                    timescale *= 2;
+                }
+            }
             let (
                 media_type,
                 width,
@@ -967,6 +972,7 @@ impl Mp4Muxer {
             .map(|clock| clock.duration(pkt.data.data()))
             .transpose()?;
         if let Some(n) = vorbis_frames
+            && !self.clipped_copy
             && track.last_dts.is_none()
             && track.edit_list.is_empty()
             && let Some(ts) = input_dts
@@ -993,7 +999,8 @@ impl Mp4Muxer {
                 dts = start;
             }
         }
-        if samples > 0
+        if (samples > 0 || self.clipped_copy && track.pcm_frame_bytes.is_some())
+            && !(self.clipped_copy && track.codec_id == CodecId::Vorbis)
             && let Some(ts) = input_dts
             && let Some(expected) = track
                 .last_dts
@@ -1053,7 +1060,19 @@ impl Mp4Muxer {
                 frames
             }
         } else if let Some(n) = vorbis_frames {
-            rescale_q(n, Rational::new(1, track.sample_rate as i32), track_tb).max(1) as u32
+            let sample_tb = Rational::new(1, track.sample_rate as i32);
+            let ticks = if self.clipped_copy {
+                rescale_ts(rescale_q_rnd(
+                    n,
+                    sample_tb,
+                    pkt.time_base,
+                    Rounding::Down,
+                    false,
+                ))
+            } else {
+                rescale_q(n, sample_tb, track_tb)
+            };
+            ticks.max(1) as u32
         } else if track.codec_id == CodecId::Alac {
             let config = wedeo_syntax::alac::magic_cookie(&track.extradata)?;
             let block = u32::from_be_bytes(config[..4].try_into().unwrap());
@@ -1137,6 +1156,9 @@ impl Mp4Muxer {
                 | CodecId::Mp2
                 | CodecId::Eac3
         ) && (!self.fragmented || self.policy.omit_edits)
+            // With a variable Opus window and a real container duration,
+            // movenc keeps the reported final BlockDuration on stream-copy.
+            && !(self.clipped_copy && track.codec_id == CodecId::Opus && pkt.duration > 0 && pkt.time_base != track_tb)
             && (track.codec_id != CodecId::Vorbis
                 || track.edit_list.is_empty()
                 || matches!(

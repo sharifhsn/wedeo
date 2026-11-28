@@ -37,6 +37,9 @@ use crate::ebml::{
     skip_element,
 };
 
+#[path = "copy_seek.rs"]
+mod copy_seek;
+
 /// Internal per-track state tracked by [`MkvDemuxer`].
 #[derive(Debug, Clone)]
 struct MkvTrackState {
@@ -77,6 +80,8 @@ pub struct MkvDemuxer {
     in_cluster: bool,
     cluster_end: Option<u64>,
     cluster_timecode: i64,
+    cluster_offset: u64,
+    initial_pipe: bool,
     cues: Vec<CueEntry>,
     pending_packets: VecDeque<Packet>,
 }
@@ -99,11 +104,14 @@ impl MkvDemuxer {
             in_cluster: false,
             cluster_end: None,
             cluster_timecode: 0,
+            cluster_offset: 0,
+            initial_pipe: false,
             cues: Vec::new(),
             pending_packets: VecDeque::new(),
         };
         demuxer.read_container_header()?;
         demuxer.probe_audio_tracks()?;
+        demuxer.initial_pipe = !demuxer.io.is_seekable();
         Ok(demuxer)
     }
 
@@ -1415,8 +1423,43 @@ impl MkvDemuxer {
         Ok(())
     }
 
+    fn restart_cluster(&mut self, seek_pos: u64) -> Result<()> {
+        self.io
+            .seek_abs(seek_pos)
+            .map_err(|e| Error::io("mkv/demuxer", &e))?;
+        self.pending_packets.clear();
+        self.in_cluster = false;
+        self.cluster_end = None;
+        for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
+            if matches!(
+                desc.codec_id,
+                CodecId::Aac
+                    | CodecId::Ac3
+                    | CodecId::Eac3
+                    | CodecId::Mp3
+                    | CodecId::Mp2
+                    | CodecId::AdpcmMs
+                    | CodecId::AdpcmImaWav
+            ) && let Some(a) = desc.params.audio()
+            {
+                t.pending_side_data
+                    .retain(|s| !matches!(s, SideData::SampleTrim { .. }));
+                if Some(seek_pos) == self.first_cluster_offset && a.initial_padding > 0 {
+                    t.pending_side_data.push(SideData::SampleTrim {
+                        skip_start: a.initial_padding,
+                        skip_end: 0,
+                    });
+                }
+            }
+            t.last_max_pts = None;
+            t.saw_reordering = false;
+        }
+        Ok(())
+    }
+
     fn enter_cluster(&mut self, hdr: &crate::ebml::EbmlHeader) {
         self.in_cluster = true;
+        self.cluster_offset = hdr.header_offset;
         self.cluster_end = hdr.end_offset();
     }
 
@@ -1664,6 +1707,7 @@ impl Demuxer for MkvDemuxer {
     }
 
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        self.initial_pipe = false;
         loop {
             if let Some(pkt) = self.pending_packets.pop_front() {
                 return Ok(RecvStatus::Ready(pkt));
@@ -1733,6 +1777,10 @@ impl Demuxer for MkvDemuxer {
         }
     }
 
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        self.position_copy(movie_us)
+    }
+
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.io.is_seekable() {
             return Err(Error::not_seekable(
@@ -1785,37 +1833,7 @@ impl Demuxer for MkvDemuxer {
             Error::not_found("mkv/demuxer", "no cluster offset available for seek")
         })?;
 
-        self.io
-            .seek_abs(seek_pos)
-            .map_err(|e| Error::io("mkv/demuxer", &e))?;
-        self.pending_packets.clear();
-        self.in_cluster = false;
-        self.cluster_end = None;
-        for (t, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
-            if matches!(
-                desc.codec_id,
-                CodecId::Aac
-                    | CodecId::Ac3
-                    | CodecId::Eac3
-                    | CodecId::Mp3
-                    | CodecId::Mp2
-                    | CodecId::AdpcmMs
-                    | CodecId::AdpcmImaWav
-            ) && let Some(a) = desc.params.audio()
-            {
-                t.pending_side_data
-                    .retain(|s| !matches!(s, SideData::SampleTrim { .. }));
-                if Some(seek_pos) == self.first_cluster_offset && a.initial_padding > 0 {
-                    t.pending_side_data.push(SideData::SampleTrim {
-                        skip_start: a.initial_padding,
-                        skip_end: 0,
-                    });
-                }
-            }
-            t.last_max_pts = None;
-            t.saw_reordering = false;
-        }
-        Ok(())
+        self.restart_cluster(seek_pos)
     }
 
     fn health(&self) -> &StreamHealth {

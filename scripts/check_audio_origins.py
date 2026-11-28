@@ -142,6 +142,21 @@ def main():
             expected = run(*ff, "-ss", "0.025", "-i", inputs[1], "-t", "0.05",
                            "-c:a", "copy", "-f", "s16le", "-")
             assert actual == expected and expected
+        # A Matroska seek uses cluster/keyframe timecodes. Video B pictures
+        # carry presentation order, while the output MP4 needs a decode clock.
+        mkv = root / "seek.mkv"
+        run(*ff, "-i", video, "-map", "0", "-c", "copy", mkv)
+        copies = []
+        for tool, src, data in ((ff, mkv, None), (wd, mkv, None), (wd, "pipe:0", mkv.read_bytes())):
+            dest = root / "cluster-cut.mp4"
+            run(*tool, "-ss", "0.37", "-i", src, "-t", "0.15", "-map", "0",
+                "-c", "copy", dest, data=data)
+            clocks = json.loads(run(probe, "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                                    "-show_entries", "packet=stream_index,pts,dts,duration,data_hash",
+                                    "-of", "json", dest))["packets"]
+            copies.append((sorted((p["stream_index"], p["pts"], p["dts"], p["duration"], p["data_hash"])
+                                  for p in clocks), run(*ff, "-i", dest, "-map", "0:a", "-f", "s16le", "-")))
+        assert copies[0] == copies[1] == copies[2] and copies[0][1]
         # Explicitly include initial non-keyframes on the copied video stream.
         receipts = []
         for tool in (ff, wd):

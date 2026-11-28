@@ -1,7 +1,7 @@
 //! MOV's presentation index for packet-copy seeking (mov_seek_stream and
 //! ff_index_search_timestamp). Sample-accurate PCM seeking uses its own cursor.
 use super::{Mp4Demuxer, Mp4TrackState};
-use wedeo_core::{Rational, Result, TIME_BASE_Q, TrackDescriptor, TrackDisposition, rescale_q};
+use wedeo_core::{Rational, Result, TIME_BASE_Q, TrackDescriptor, rescale_q};
 
 impl Mp4TrackState {
     fn copy_anchor(
@@ -153,18 +153,7 @@ impl Mp4Demuxer {
                 self.replay.push_back(packet);
             }
         }
-        let Some((best, _)) = self.header.tracks.iter().enumerate().max_by_key(|(i, t)| {
-            let score = if t.disposition.contains(TrackDisposition::ATTACHED_PIC) {
-                0
-            } else if t.params.video().is_some() {
-                3
-            } else if t.params.audio().is_some() {
-                2
-            } else {
-                1
-            };
-            (score, std::cmp::Reverse(*i))
-        }) else {
+        let Some(best) = self.header.seek_reference_track() else {
             return Ok(false);
         };
         let tb = Rational::new(1, self.tracks[best].timescale as i32);

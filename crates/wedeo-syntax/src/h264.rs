@@ -25,6 +25,17 @@ const MAX_LOG2_MAX_FRAME_NUM: u32 = 16;
 const MAX_POC_CYCLE_LENGTH: usize = 256;
 const EXTENDED_SAR: u8 = 255;
 
+/// Reordering depth signalled by the first SPS in an AVC configuration record.
+pub fn avcc_reorder_delay(data: &[u8]) -> usize {
+    parse_avcc(data)
+        .ok()
+        .and_then(|c| Sps::parse_nal(c.sps.first()?).ok())
+        .filter(|s| s.vui.bitstream_restriction_flag)
+        .map_or(0, |s| {
+            s.num_reorder_frames.clamp(0, MAX_DPB_FRAMES as i32) as usize
+        })
+}
+
 /// H.264 Table E-1 sample aspect ratios (`ff_h2645_pixel_aspect`).
 pub const SAR_TABLE: [(i32, i32); 17] = [
     (0, 1),    // 0: Unspecified

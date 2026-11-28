@@ -3,6 +3,12 @@ use wedeo::core::*;
 
 use wedeo::formats::wav::raw_pcm::RawPcm;
 
+pub(crate) fn reordered_dts(pending: &mut Vec<Option<i64>>, pts: Option<i64>) -> Option<i64> {
+    pending.push(pts);
+    pending.sort_unstable();
+    pending.remove(0)
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputClock {
     pub raw: Option<RawInput>,

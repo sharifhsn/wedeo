@@ -57,14 +57,7 @@ impl ProbeClock {
         let reorder = if format == "matroska" && t.codec_id == CodecId::H264 {
             t.params
                 .video()
-                .and_then(|v| wedeo::syntax::h264::parse_avcc(&v.extradata).ok())
-                .and_then(|v| {
-                    v.sps
-                        .first()
-                        .and_then(|s| wedeo::syntax::h264::Sps::parse_nal(s).ok())
-                })
-                .filter(|s| s.vui.bitstream_restriction_flag)
-                .map_or(0, |s| s.num_reorder_frames.clamp(0, 16) as usize)
+                .map_or(0, |v| wedeo::syntax::h264::avcc_reorder_delay(&v.extradata))
         } else {
             0
         };
@@ -202,9 +195,7 @@ impl ProbeClock {
             );
         }
         if !self.reordered_pts.is_empty() {
-            self.reordered_pts.push(pts);
-            self.reordered_pts.sort_unstable();
-            dts = self.reordered_pts.remove(0);
+            dts = crate::input_clock::reordered_dts(&mut self.reordered_pts, pts);
         }
         // Vorbis block duration depends on the preceding packet, even when
         // an integral container duration happened to be supplied for that packet.

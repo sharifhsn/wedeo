@@ -943,6 +943,27 @@ pub struct ContainerHeader {
 }
 
 impl ContainerHeader {
+    /// Reference track for an unqualified packet seek, following FFmpeg's
+    /// preference for ordinary video over audio and attached pictures.
+    pub fn seek_reference_track(&self) -> Option<usize> {
+        self.tracks
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, t)| {
+                let score = if t.disposition.contains(TrackDisposition::ATTACHED_PIC) {
+                    0
+                } else if let Some(v) = t.params.video() {
+                    25 + 50 * u8::from(v.width > 0 && v.height > 0)
+                } else if let Some(a) = t.params.audio() {
+                    50 * u8::from(a.sample_rate > 0)
+                } else {
+                    0
+                };
+                (score, std::cmp::Reverse(*i))
+            })
+            .map(|(i, _)| i)
+    }
+
     pub fn new(format_name: &'static str) -> Self {
         Self {
             format_name,

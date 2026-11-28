@@ -1,3 +1,6 @@
+mod replay;
+pub use replay::ReplayRetention;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::Path;

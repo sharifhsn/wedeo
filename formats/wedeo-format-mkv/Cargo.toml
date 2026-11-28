@@ -13,3 +13,6 @@ workspace = true
 [dependencies]
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, features = ["adpcm", "alac", "wavpack","ac3", "flac"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "3.27.0", default-features = false }

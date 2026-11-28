@@ -2422,7 +2422,7 @@ fn build_transcode_graph(
                     remap.max_packets = req.frames_video;
                     if let Some(clip) = trim_clip {
                         clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, req);
+                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, src.format, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -2605,7 +2605,7 @@ fn build_transcode_graph(
                     remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
                     if let Some(clip) = trim_clip {
                         clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, req);
+                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, src.format, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -4373,6 +4373,8 @@ struct CopyWindow {
     shift: i64,
     time_base: Rational,
     next_dts: Timestamp,
+    reorder: Vec<Option<i64>>,
+    decoder_delay: i64,
     ended: bool,
     last_output: Timestamp,
 }
@@ -4383,11 +4385,21 @@ impl CopyWindow {
         }
         let tb = pkt.time_base;
         let shift = rescale_q(self.shift, self.time_base, tb);
-        let raw = pkt.dts.get().or(pkt.pts.get()).unwrap_or_else(|| {
+        let prior = if self.reorder.is_empty() {
+            pkt.dts.get().or(pkt.pts.get())
+        } else {
+            crate::input_clock::reordered_dts(&mut self.reorder, pkt.pts.get())
+        };
+        let raw = prior.unwrap_or_else(|| {
             self.next_dts
                 .rescale(self.time_base, tb, wedeo::core::Rounding::NearInf)
                 .get()
-                .unwrap_or(0)
+                .unwrap_or_else(|| {
+                    pkt.pts
+                        .get()
+                        .unwrap_or(0)
+                        .saturating_sub(self.decoder_delay)
+                })
         });
         self.next_dts = Timestamp::new(raw.saturating_add(pkt.duration)).rescale(
             tb,
@@ -4496,6 +4508,7 @@ impl PacketTransformNode {
         clip: wedeo::graph::ClipRange,
         track: &mut TrackDescriptor,
         ffmpeg: bool,
+        format: &str,
         req: &TranscodeReq,
     ) {
         self.trim = Some((clip, true));
@@ -4504,6 +4517,22 @@ impl PacketTransformNode {
             let shift = track
                 .single_media_edit()
                 .map_or(0, |(delay, e)| delay.saturating_sub(e.media_time.raw()));
+            let reorder = track
+                .params
+                .video()
+                .filter(|_| format == "matroska" && track.codec_id == CodecId::H264)
+                .map_or(0, |v| wedeo::syntax::h264::avcc_reorder_delay(&v.extradata));
+            let decoder_delay = track
+                .params
+                .video()
+                .filter(|v| v.avg_frame_rate.is_valid())
+                .map_or(0, |v| {
+                    rescale_q(
+                        reorder as i64,
+                        Rational::new(v.avg_frame_rate.den, v.avg_frame_rate.num),
+                        track.time_base,
+                    )
+                });
             self.output_window = Some(CopyWindow {
                 clip,
                 explicit_start: req.ffmpeg_output_seek,
@@ -4518,6 +4547,8 @@ impl PacketTransformNode {
                 shift,
                 time_base: track.time_base,
                 next_dts: Timestamp::NONE,
+                reorder: vec![None; reorder],
+                decoder_delay,
                 last_output: Timestamp::NONE,
                 ended: false,
             });
