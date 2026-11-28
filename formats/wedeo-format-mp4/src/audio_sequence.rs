@@ -32,11 +32,27 @@ impl AudioSequence {
         samples: &[SampleEntry],
         grouped: bool,
     ) -> Result<Option<Self>> {
-        if track.edit_list.is_empty()
-            || (track.codec_id != wedeo_core::CodecId::Vorbis
-                && track.single_media_edit().is_some())
-        {
+        if track.edit_list.is_empty() {
             return Ok(None);
+        }
+        if track.codec_id != wedeo_core::CodecId::Vorbis
+            && let Some((_, edit)) = track.single_media_edit()
+        {
+            // Most single edits can use the stored packet clock directly.
+            // mov_fix_index uses the edit duration for its last index interval.
+            // If that changes whether preroll crosses the in-point, the entire
+            // index needs the same timestamp projection as a sequence of edits.
+            let needs_projection = samples.len() > 1
+                && edit.duration > 0
+                && samples.last().is_some_and(|last| {
+                    let at = edit.media_time.raw().saturating_sub(last.dts);
+                    at > 0
+                        && ((at < edit.duration) != (at < i64::from(last.duration))
+                            || grouped && at >= i64::from(last.duration))
+                });
+            if !needs_projection {
+                return Ok(None);
+            }
         }
         let mut seen_media = false;
         let mut ranges = Vec::new();
@@ -84,9 +100,17 @@ impl AudioSequence {
             // (mov_fix_index). Later edits discard whole leading packets.
             let trim_first = is_first && track.codec_id != wedeo_core::CodecId::Vorbis;
             let full = samples[..stop].partition_point(|s| s.dts < start);
-            let audible = if trim_first {
-                samples[..stop]
-                    .partition_point(|s| s.dts.saturating_add(i64::from(s.duration)) <= start)
+            let audible = if trim_first && full > 0 {
+                let previous = full - 1;
+                let at = samples[previous].dts;
+                let interval = samples
+                    .get(full)
+                    .map_or(length, |next| next.dts.saturating_sub(at));
+                if start < at.saturating_add(interval) {
+                    previous
+                } else {
+                    full
+                }
             } else {
                 full
             };
@@ -114,7 +138,11 @@ impl AudioSequence {
                 output_end,
                 audible,
                 shift: output.saturating_sub(origin),
-                start,
+                start: if trim_first && audible == stop && stop == samples.len() {
+                    samples[stop - 1].dts.saturating_add(length)
+                } else {
+                    start
+                },
                 timeline_end: duration,
                 silent_pts: (audible == stop).then_some(output),
             });
@@ -201,11 +229,15 @@ impl AudioSequence {
         let raw = samples[index].dts;
         let rate = track.params.audio().unwrap().sample_rate;
         let sample_tb = Rational::new(1, rate as i32);
-        let end = group
-            .pts
-            .raw()
-            .saturating_add(group.duration)
-            .min(track.duration);
+        let eof_group = i + 1 == self.len();
+        let single = self.len() == 1 && units.len() == 1;
+        // The next group can finalize MOV's discard boundary before the
+        // parser releases the preceding syncframe.
+        let terminal = if i + 2 >= self.len() {
+            self.entry(samples, self.len() - 1)
+        } else {
+            None
+        };
         let last = units.len().saturating_sub(1);
         for (n, unit) in units.iter_mut().enumerate() {
             unit.flags.set(
@@ -229,7 +261,15 @@ impl AudioSequence {
             } else {
                 0
             };
-            let tail = if i + 1 == self.len() && unit.pts.raw() < track.duration {
+            let tail = if !single
+                && (eof_group || n == last)
+                && unit.pts.raw() < track.duration
+                && let Some(final_group) = terminal
+            {
+                let end = final_group
+                    .dts
+                    .saturating_add(i64::from(final_group.duration))
+                    .min(track.duration);
                 rescale_q(
                     unit.pts
                         .raw()
@@ -243,6 +283,9 @@ impl AudioSequence {
                 0
             };
             add_trim(unit, skip, tail);
+            if single {
+                unit.duration = 0;
+            }
         }
     }
     pub fn project(
@@ -291,11 +334,16 @@ impl AudioSequence {
             pkt.duration = rescale_q(1536, sample_tb, track.time_base);
         }
         let mut tail = 0;
-        if !grouped && i + 1 == self.len() && pkt.pts.raw() < track.duration {
-            let keep = track
-                .duration
-                .saturating_sub(pkt.pts.raw())
-                .min(pkt.duration);
+        if !grouped
+            && (i + 1 == self.len() || flags_index + 1 == self.len())
+            && pkt.pts.raw() < track.duration
+            && let Some(last) = self.entry(samples, self.len() - 1)
+        {
+            let end = last
+                .dts
+                .saturating_add(i64::from(last.duration))
+                .min(track.duration);
+            let keep = end.saturating_sub(pkt.pts.raw()).clamp(0, pkt.duration);
             let frame = rescale_q(pkt.duration, track.time_base, sample_tb).max(
                 if track.codec_id == wedeo_core::CodecId::AdpcmImaQt {
                     0
