@@ -825,6 +825,10 @@ impl WavDemuxer {
 }
 
 impl Demuxer for WavDemuxer {
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
+
     fn header(&self) -> &ContainerHeader {
         &self.header
     }

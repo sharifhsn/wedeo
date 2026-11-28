@@ -7,16 +7,20 @@ impl Reader {
         let [track] = self.header.tracks.as_slice() else {
             return Ok(false);
         };
-        if !self.src.is_seekable() {
+        let seekable = self.src.is_seekable();
+        if !seekable && !self.unread {
             return Ok(false);
         }
         let tick = rescale_q(movie_us, TIME_BASE_Q, track.time_base);
         let codec = track.codec_id;
         let rate = i64::from(track.time_base.den);
-        if codec == CodecId::Flac && self.seek_flac_page(tick)? {
+        self.unread = false;
+        if seekable && codec == CodecId::Flac && self.seek_flac_page(tick)? {
             return Ok(true);
         }
-        let mut bisected = self.position_before(tick, rate, codec == CodecId::Opus)?;
+        // A forward input has no final length for a byte-position search.
+        // Walk complete pages, retaining only the anchor and its lookahead.
+        let mut bisected = seekable && self.position_before(tick, rate, codec == CodecId::Opus)?;
         let mut anchor = VecDeque::new();
         loop {
             if let Some(first) = self.pending.front_mut() {
@@ -57,6 +61,15 @@ impl Reader {
             }
         }
         anchor.append(&mut self.pending);
+        if !seekable && self.tracks.values().all(|t| t.eos) {
+            let end = anchor
+                .back()
+                .and_then(|p| super::super::ogg_chain::presented_end(p, codec))
+                .unwrap_or(0);
+            self.header.tracks[0].duration = end;
+            self.header.duration =
+                Some(rescale_q(end, self.header.tracks[0].time_base, TIME_BASE_Q));
+        }
         self.pending = anchor;
         Ok(true)
     }

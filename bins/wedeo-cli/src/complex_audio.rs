@@ -20,7 +20,7 @@ use wedeo::{
     core::*,
     graph::{
         AmixFilter, CompileOpts, GraphBuilder, GraphItem, GraphNode, NodeId, PortContract,
-        TrimFilter, dag::GraphStream, filter::on_sample_clock,
+        dag::GraphStream,
     },
 };
 
@@ -199,7 +199,12 @@ impl Compiler<'_> {
             let trim = builder.add_audio_filter(
                 "input trim",
                 c,
-                on_sample_clock(TrimFilter::new(range, true)),
+                crate::input_clock::recording_trim(
+                    range,
+                    spec.ss
+                        .is_none()
+                        .then_some(crate::input_clock::RecordingDuration::Input),
+                ),
             )?;
             builder.connect(node, 0, trim, 0)?;
             node = trim;
@@ -355,6 +360,7 @@ impl Compiler<'_> {
                 decoded: true,
                 format: "audio graph",
                 input_clip: None,
+                input_duration_only: false,
                 copy_window: None,
             },
         ))
@@ -367,6 +373,7 @@ pub(crate) struct Port {
     pub decoded: bool,
     pub format: &'static str,
     pub input_clip: Option<wedeo::graph::ClipRange>,
+    pub input_duration_only: bool,
     pub copy_window: Option<wedeo::graph::ClipRange>,
 }
 pub fn build(
@@ -457,8 +464,8 @@ pub fn build(
         }
     }
     let mut copy_windows = vec![None; demuxers.len()];
+    let mut copy_only = vec![spec.graph.is_none(); demuxers.len()];
     if spec.graph.is_none() {
-        let mut copy_only = vec![true; demuxers.len()];
         let mut audio = 0;
         for &(_, i, port) in &physical {
             match headers[i].tracks[port].params.media_type() {
@@ -470,13 +477,13 @@ pub fn build(
                 _ => {}
             }
         }
-        for (i, input) in spec.inputs.iter().enumerate() {
-            if copy_only[i]
-                && input.ss.is_some()
-                && let Some(range) = clip(input)?
-            {
-                copy_windows[i] = input.clock.seek_copy(demuxers[i].as_mut(), range)?;
-            }
+    }
+    for (i, input) in spec.inputs.iter().enumerate() {
+        if (copy_only[i] || demuxers[i].indexed_decode_seek())
+            && input.ss.is_some()
+            && let Some(range) = clip(input)?
+        {
+            copy_windows[i] = input.clock.seek_copy(demuxers[i].as_mut(), range)?;
         }
     }
     let mut opened = Vec::new();
@@ -546,6 +553,7 @@ pub fn build(
                         decoded: false,
                         format: input.header.format_name,
                         input_clip: clip(&spec.inputs[i])?,
+                        input_duration_only: spec.inputs[i].ss.is_none(),
                         copy_window: copy_windows[i],
                     },
                 )

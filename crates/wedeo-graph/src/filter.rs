@@ -90,6 +90,11 @@ pub trait AudioFilter: Send {
     /// Process a single VFR [`AudioBlock`], returning `Ok(Some(block))` or `Ok(None)` if dropped/buffered.
     fn process(&mut self, block: AudioBlock, pool: &BufferPool) -> Result<Option<AudioBlock>>;
 
+    /// Finite consumers return Some(true) once later input cannot affect their output.
+    fn input_finished(&self) -> Option<bool> {
+        None
+    }
+
     /// Flush any buffered audio blocks at end-of-stream. Called repeatedly until `Ok(None)`.
     fn flush(&mut self, _pool: &BufferPool) -> Result<Option<AudioBlock>> {
         Ok(None)
@@ -143,6 +148,9 @@ pub fn on_sample_clock<F: AudioFilter>(filter: F) -> impl AudioFilter {
         clock: DecodedAudioClock,
     }
     impl<F: AudioFilter> AudioFilter for Clocked<F> {
+        fn input_finished(&self) -> Option<bool> {
+            self.filter.input_finished()
+        }
         fn negotiate(&mut self, input: &AudioContract) -> Result<AudioContract> {
             self.filter.negotiate(input)
         }

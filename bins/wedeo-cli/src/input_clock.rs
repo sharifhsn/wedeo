@@ -81,14 +81,7 @@ impl RawInput {
                 let factory = reg.find_demuxer_by_name(name).ok_or_else(|| {
                     Error::not_found("input", format!("missing demuxer '{name}'"))
                 })?;
-                match purpose {
-                    DemuxPurpose::Playback => factory.open(source, policy),
-                    DemuxPurpose::PacketCopySeek => {
-                        factory.open_for_packet_copy_seek(source, policy)
-                    }
-                    DemuxPurpose::Verify => factory.open_for_verify(source, policy),
-                    DemuxPurpose::PacketReport => factory.open_for_probe(source, policy),
-                }
+                factory.open_with_purpose(source, policy, purpose)
             }
         }
     }
@@ -114,6 +107,70 @@ pub(crate) fn open_input(
     } else {
         crate::ops::open_demuxer_path_for(reg, path, policy, purpose)
     }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RecordingDuration {
+    Input,
+    Output,
+}
+
+/// FFmpeg's duration-only atrim starts counting at its first decoded sample.
+/// Keep its PTS for the encoder, including any gap before that first sample.
+pub(crate) fn recording_trim(
+    range: wedeo::graph::ClipRange,
+    duration: Option<RecordingDuration>,
+) -> impl wedeo::graph::filter::AudioFilter {
+    use wedeo::graph::filter::{AudioFilter, TrimFilter, on_sample_clock};
+    struct RecordingTrim {
+        trim: TrimFilter,
+        from_first: bool,
+        encoder_end: Option<(Timestamp, Rational)>,
+        finished: Option<bool>,
+    }
+    impl AudioFilter for RecordingTrim {
+        fn input_finished(&self) -> Option<bool> {
+            self.finished
+        }
+        fn process(&mut self, block: AudioBlock, pool: &BufferPool) -> Result<Option<AudioBlock>> {
+            // ffmpeg_enc.c also refuses a new frame whose starting PTS
+            // reaches the output deadline. A crossing frame can still pass.
+            if let Some((end, tb)) = self.encoder_end
+                && let Some(pts) = block.pts.get()
+                && pts >= rescale_q_rnd(end.raw(), tb, block.time_base, Rounding::Up, false)
+            {
+                self.finished = Some(true);
+                return Ok(None);
+            }
+            if self.from_first
+                && block.nb_samples > 0
+                && let Some(pts) = block.pts.get()
+            {
+                let duration = self.trim.range.rescale(block.time_base).end.raw();
+                self.trim.range = wedeo::graph::ClipRange::from_ticks(
+                    pts,
+                    pts.saturating_add(duration),
+                    block.time_base,
+                );
+                self.from_first = false;
+            }
+            if self.finished.is_some()
+                && let Some(pts) = block.pts.get()
+                && pts >= self.trim.range.rescale(block.time_base).end.raw()
+            {
+                self.finished = Some(true);
+                return Ok(None);
+            }
+            self.trim.process(block, pool)
+        }
+    }
+    on_sample_clock(RecordingTrim {
+        trim: TrimFilter::new(range, duration.is_none()),
+        from_first: duration.is_some(),
+        finished: duration.map(|_| false),
+        encoder_end: matches!(duration, Some(RecordingDuration::Output))
+            .then_some((range.end, range.time_base)),
+    })
 }
 
 impl InputClock {

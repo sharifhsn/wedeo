@@ -1838,8 +1838,10 @@ impl TranscodeReq {
         &self,
         clock: Option<&crate::input_clock::InputClock>,
     ) -> DemuxPurpose {
-        if clock.is_some_and(|c| c.seek_us.is_some())
-            && self.audio_encoder(0) == Some("copy")
+        if clock.and_then(|c| c.seek_us).is_none() {
+            return DemuxPurpose::Playback;
+        }
+        if self.audio_encoder(0) == Some("copy")
             && self.input_graph.as_ref().is_none_or(|g| g.graph.is_none())
             && self
                 .codec_options
@@ -1848,7 +1850,7 @@ impl TranscodeReq {
         {
             DemuxPurpose::PacketCopySeek
         } else {
-            DemuxPurpose::Playback
+            DemuxPurpose::DecodeInputSeek
         }
     }
     pub(crate) fn audio_encoder(&self, ordinal: usize) -> Option<&str> {
@@ -2262,7 +2264,7 @@ fn build_transcode_graph(
                         }
                         _ => true,
                     });
-            if copy_only {
+            if copy_only || demuxer.indexed_decode_seek() {
                 copy_window = clock.seek_copy(demuxer.as_mut(), clip)?;
             }
         }
@@ -2324,6 +2326,7 @@ fn build_transcode_graph(
                 format: hdr.format_name,
                 decoded: false,
                 input_clip: req.input_audio_clip,
+                input_duration_only: clock.is_some_and(|c| c.seek_us.is_none()),
                 copy_window,
             })
             .collect();
@@ -2782,7 +2785,11 @@ fn build_transcode_graph(
                     let n = builder.add_audio_filter(
                         "trim_audio_input",
                         dec_contract.clone(),
-                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
+                        crate::input_clock::recording_trim(
+                            clip,
+                            src.input_duration_only
+                                .then_some(crate::input_clock::RecordingDuration::Input),
+                        ),
                     )?;
                     builder.connect(cur_node, 0, n, 0)?;
                     cur_node = n;
@@ -3071,7 +3078,11 @@ fn build_transcode_graph(
                         } else {
                             dec_contract.clone()
                         },
-                        wedeo::graph::filter::on_sample_clock(TrimFilter::new(clip, true)),
+                        crate::input_clock::recording_trim(
+                            clip,
+                            (req.output_audio_clip.is_some() && !req.ffmpeg_output_seek)
+                                .then_some(crate::input_clock::RecordingDuration::Output),
+                        ),
                     )?;
                     builder.connect(cur_node, 0, n_trim, 0)?;
                     cur_node = n_trim;
@@ -3155,6 +3166,7 @@ fn build_transcode_graph(
         &out_fmt,
         &req.codec_options,
         sink,
+        req.ffmpeg_input_clock.is_some(),
         clipped_copy,
     )?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
@@ -3814,6 +3826,7 @@ fn configured_muxer(
     out_fmt: &str,
     options: &[(String, String)],
     sink: Box<dyn ByteSink>,
+    ffmpeg: bool,
     clipped_copy: bool,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
     if out_fmt == "mpegts" {
@@ -3837,6 +3850,9 @@ fn configured_muxer(
         let policy =
             wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?.unwrap_or_default();
         let mut muxer = policy.open(sink, out_fmt == "mov");
+        if ffmpeg {
+            muxer.omit_empty_tracks();
+        }
         if clipped_copy {
             muxer.clipped_stream_copy();
         }
@@ -4021,7 +4037,14 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     } else {
         Box::new(FileSink::create(&req.output)?)
     };
-    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink, false)?;
+    let muxer = configured_muxer(
+        muxer_factory,
+        &out_fmt,
+        &req.codec_options,
+        sink,
+        !req.input_clocks.is_empty(),
+        false,
+    )?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
     for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {
@@ -4606,6 +4629,10 @@ impl GraphNode for PacketTransformNode {
 
     fn output_contracts(&self) -> &[PortContract] {
         &self.outputs
+    }
+
+    fn input_finished(&self) -> Option<bool> {
+        self.output_window.as_ref().map(|w| w.ended)
     }
 
     fn process(

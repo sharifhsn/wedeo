@@ -35,6 +35,22 @@ def check_edit_packets(root, ff, wd, probe):
         out.setparams((1, 2, rate, 0, "NONE", ""))
         out.writeframes(samples)
 
+    # Position the PCM reader before applying itsoffset and the input trim.
+    for options, output in [
+        (["-itsoffset", "0.025", "-ss", "0.05", "-t", "0.1"], []),
+        (["-itsoffset", "-0.025"], ["-t", "0.1"]),
+    ]:
+        args = [*output, "-f", "s16le", "-"]
+        expected = run(*ff, *options, "-i", wav, *args)
+        for path in (wav, "pipe:0"):
+            assert run(*wd, *options, "-i", path, *args,
+                       data=wav.read_bytes() if path == "pipe:0" else None) == expected
+
+    # No packet reaches this output window. Classic MOV omits the track.
+    empty = root / "empty.mp4"
+    run(*wd, "-itsoffset", "0.125", "-i", wav, "-t", "0.1", "-c:a", "flac", empty)
+    assert not json.loads(run(probe, "-v", "error", "-show_streams", "-of", "json", empty))["streams"]
+
     for codec, fmt in (("pcm_s16le", "mp4"), ("flac", "mp4"), ("alac", "mp4"), ("adpcm_ima_qt", "mov")):
         movie = root / ("edit." + fmt)
         run(*ff, "-itsoffset", "0.075", "-i", wav, "-c:a", codec, "-strict", "experimental",

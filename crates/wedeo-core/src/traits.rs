@@ -86,6 +86,10 @@ pub trait Demuxer: Send {
     fn seek_for_packet_copy(&mut self, _movie_us: i64) -> Result<bool> {
         Ok(false)
     }
+    /// The packet index also supplies decoder preroll for FFmpeg input seeks.
+    fn indexed_decode_seek(&self) -> bool {
+        false
+    }
     /// Before reading an edit-preserving remux, expose the stored packets and
     /// original container edits for this track. Ordinary streams need no change.
     fn preserve_track_edits(&mut self, _track: TrackId) -> Result<()> {
@@ -109,6 +113,7 @@ pub trait Demuxer: Send {
 pub enum DemuxPurpose {
     Playback,
     PacketCopySeek,
+    DecodeInputSeek,
     PacketReport,
     Verify,
 }
@@ -130,6 +135,27 @@ pub trait DemuxerFactory: Send + Sync {
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
         self.open(source, policy)
+    }
+    fn open_for_decode_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open(source, policy)
+    }
+    fn open_with_purpose(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+    ) -> Result<Box<dyn Demuxer>> {
+        match purpose {
+            DemuxPurpose::Playback => self.open(source, policy),
+            DemuxPurpose::DecodeInputSeek => self.open_for_decode_seek(source, policy),
+            DemuxPurpose::PacketCopySeek => self.open_for_packet_copy_seek(source, policy),
+            DemuxPurpose::PacketReport => self.open_for_probe(source, policy),
+            DemuxPurpose::Verify => self.open_for_verify(source, policy),
+        }
     }
     /// Open for packet inspection, retaining transport framing and file interleaving.
     fn open_for_probe(

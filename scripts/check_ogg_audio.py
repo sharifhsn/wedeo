@@ -128,6 +128,42 @@ def main():
             sound = pcm(out)
             assert expected and any(sound)
             assert packets(copied) == expected and pcm(copied) == sound, (encoder, start)
+            if encoder == "libopus" and start == "0.4":
+                wire = ref.read_bytes()
+                run(*wd, "-ss", start, "-i", "pipe:0", *cut[4:], copied, data=wire)
+                assert packets(copied) == expected and pcm(copied) == sound
+                # A one-sample change at the second page can admit one more
+                # encoder frame at the output deadline. Check every sample.
+                for pos in (9288, 9289):
+                    seek = ["-ss", f"{pos / rate:.9f}", "-i"]
+                    output = ["-t", "0.1", "-f", "s16le", "-"]
+                    gold = sample_array("h", run(*ff, *seek, ref, *output))
+                    for path in (ref, "pipe:0"):
+                        got = sample_array("h", run(*wd, *seek, path, *output,
+                                                   data=wire if path == "pipe:0" else None))
+                        assert gold and len(got) == len(gold), pos
+                        assert max(abs(a-b) for a,b in zip(got, gold)) <= 1, pos
+                # Both consumers must flush their selected output while the
+                # producer is still open. Keep the final half of the link back.
+                live = root / "live.mp4"
+                cmd = [*wd, "-ss", start, "-i", "pipe:0", "-t", "0.15", "-map", "0:a",
+                       "-map", "0:a", "-c:a:0", "copy", "-c:a:1", "flac", live]
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.PIPE)
+                try:
+                    proc.stdin.write(wire[:len(wire)//2])
+                    proc.stdin.flush()
+                    assert proc.wait(timeout=5) == 0, proc.stderr.read()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdin.close()
+                    proc.stderr.close()
+                assert packets(live, 0) == expected
+                decoded = sample_array("h", run(*ff, "-i", live, "-map", "0:a:1", "-f", "s16le", "-"))
+                reference = sample_array("h", run(*ff, "-ss", start, "-i", ref, "-t", "0.15", "-f", "s16le", "-"))
+                assert len(decoded) == len(reference) and max(abs(a-b) for a,b in zip(decoded, reference)) <= 1
             # Frame-threaded FFmpeg can distribute leading FLAC skips across
             # workers. Compare each actual decoded sample to one reference decoder.
             decode = ["-i", copied, "-f", "s16le", "-"]

@@ -165,6 +165,7 @@ pub struct Mp4Muxer {
     frag_seq: u32,
     pending_moov: bool,
     clipped_copy: bool,
+    omit_empty_tracks: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
     frag_tracks: Vec<FragmentTrackData<FragmentPayload>>,
@@ -194,6 +195,7 @@ impl Mp4Muxer {
             frag_seq: 0,
             pending_moov: false,
             clipped_copy: false,
+            omit_empty_tracks: false,
             initial_index: false,
             fragment_origin: None,
             frag_tracks: Vec::new(),
@@ -211,10 +213,17 @@ impl Mp4Muxer {
         muxer
     }
 
+    /// mov_write_moov_tag omits classic tracks which received no packets.
+    /// Fragment initialization still declares every requested track.
+    pub fn omit_empty_tracks(&mut self) {
+        self.omit_empty_tracks = true;
+    }
+
     /// A clipped stream-copy supplies already projected packet timestamps.
     /// movenc omits empty classic tracks and normalizes ordinary fragment origins.
     pub fn clipped_stream_copy(&mut self) {
         self.clipped_copy = true;
+        self.omit_empty_tracks();
         if self.fragmented && !self.policy.separate_origins {
             self.policy.omit_edits = true;
         }
@@ -413,7 +422,7 @@ impl Mp4Muxer {
             self.fragmented,
             &self.metadata,
             &self.chapters,
-            self.clipped_copy,
+            self.omit_empty_tracks,
         );
         let mut moov_size = trial_moov.len() as u64;
 
@@ -429,7 +438,7 @@ impl Mp4Muxer {
                 self.fragmented,
                 &self.metadata,
                 &self.chapters,
-                self.clipped_copy,
+                self.omit_empty_tracks,
             );
             let new_size = moov.len() as u64;
             if new_size == moov_size || iter == 1 {
@@ -807,7 +816,7 @@ impl Mp4Muxer {
             true,
             &self.metadata,
             &self.chapters,
-            self.clipped_copy,
+            self.omit_empty_tracks,
         );
         self.sink
             .write_all(&moov)

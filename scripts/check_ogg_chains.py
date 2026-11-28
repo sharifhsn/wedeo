@@ -123,6 +123,19 @@ def main():
                 links.append(out.read_bytes())
             whole = b"".join(links)
             chain.write_bytes(whole)
+            # Starting in a replacement link must use its own codec setup.
+            selected = root / "selected.ogg"
+            selected.write_bytes(links[1])
+            take = ["-t", "0.15", "-c:a", "copy", "-f", "mp4"]
+            gold = root / "reference.mp4"
+            cut = root / "selected.mp4"
+            run(*ff, "-ss", "0.025", "-i", selected, *take, gold)
+            expected = run(*ff, "-threads", "1", "-i", gold, "-f", fmt, "-")
+            assert expected
+            for path in (chain, "pipe:0"):
+                run(*wd, "-ss", str(16037/16000 + 0.025), "-i", path, *take, cut,
+                    data=whole if path == "pipe:0" else None)
+                assert run(*ff, "-threads", "1", "-i", cut, "-f", fmt, "-") == expected
             geometry = ["-show_entries", "stream=start_pts,duration_ts,time_base:format=duration", "-of", "json"]
             for opts in (geometry, ["-show_packets", "-show_data_hash", "sha256", "-of", "json"]):
                 native = json.loads(run(args.wedeo, "ffprobe", *opts, chain))

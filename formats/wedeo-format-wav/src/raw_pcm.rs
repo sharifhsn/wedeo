@@ -115,6 +115,10 @@ impl PcmReader {
 }
 
 impl Demuxer for PcmReader {
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
+
     fn header(&self) -> &ContainerHeader {
         &self.header
     }

@@ -141,6 +141,7 @@ struct Reader {
     health: StreamHealth,
     pending: VecDeque<Packet>,
     sealed: bool,
+    unread: bool,
     partial: BTreeMap<u32, PartialPacket>,
     policy: ErrorPolicy,
     replacement_pts: Option<i64>,
@@ -159,6 +160,7 @@ impl Reader {
             health: StreamHealth::new(),
             pending: VecDeque::new(),
             sealed: false,
+            unread: true,
             partial: BTreeMap::new(),
             replacement_pts,
             policy,
@@ -575,6 +577,10 @@ pub(super) fn checked_page_size(data: &[u8]) -> Option<usize> {
 }
 
 impl Demuxer for Reader {
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
+
     fn header(&self) -> &ContainerHeader {
         &self.header
     }
@@ -582,6 +588,7 @@ impl Demuxer for Reader {
         &self.health
     }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        self.unread = false;
         loop {
             if let Some(p) = self.pending.pop_front() {
                 return Ok(RecvStatus::Ready(p));

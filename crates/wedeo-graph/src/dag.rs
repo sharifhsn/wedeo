@@ -103,6 +103,12 @@ pub trait GraphNode: Send {
         pool: &BufferPool,
     ) -> Result<Vec<(usize, GraphItem)>>;
 
+    /// None means this node always consumes its input. Finite consumers can
+    /// close their input while still delivering buffered output during flush.
+    fn input_finished(&self) -> Option<bool> {
+        None
+    }
+
     /// Flush internal state at end-of-stream, returning any remaining `(output_port, GraphItem)` pairs.
     fn flush(&mut self, pool: &BufferPool) -> Result<Vec<(usize, GraphItem)>>;
     /// One bounded drain batch. Most nodes have a fixed-size tail; streaming
@@ -1160,6 +1166,10 @@ impl<F: AudioFilter + 'static> GraphNode for AudioFilterNode<F> {
 
     fn output_contracts(&self) -> &[PortContract] {
         &self.outputs
+    }
+
+    fn input_finished(&self) -> Option<bool> {
+        self.filter.input_finished()
     }
 
     fn process(
@@ -2352,6 +2362,7 @@ impl GraphStream {
     }
 }
 struct Cursor {
+    input_finished: Vec<Option<bool>>,
     sources: VecDeque<NodeId>,
     flush: usize,
     finished: bool,
@@ -2361,14 +2372,43 @@ struct Cursor {
 }
 impl Cursor {
     fn new(graph: &CompiledGraph) -> Self {
-        Self {
+        let mut cursor = Self {
+            input_finished: graph
+                .nodes
+                .iter()
+                .map(|node| node.input_finished())
+                .collect(),
             sources: graph.sources.iter().copied().collect(),
             flush: 0,
             finished: false,
             packets: 0,
             units: 0,
             queue: VecDeque::new(),
+        };
+        if cursor.input_finished.contains(&Some(true)) {
+            cursor.close_unused_inputs(graph);
         }
+        cursor
+    }
+
+    fn unused_outputs(&self, graph: &CompiledGraph, id: NodeId) -> bool {
+        let edges = &graph.outgoing[id.index()];
+        !edges.is_empty()
+            && edges
+                .iter()
+                .all(|&(_, target, _)| self.input_finished[target.index()] == Some(true))
+    }
+
+    fn close_unused_inputs(&mut self, graph: &CompiledGraph) {
+        // Walk upstream only on a completion transition. Shared sources and
+        // filters stay active until their last downstream consumer is done.
+        for &id in graph.order.iter().rev() {
+            if self.unused_outputs(graph, id) {
+                self.input_finished[id.index()] = Some(true);
+            }
+        }
+        self.sources
+            .retain(|id| self.input_finished[id.index()] != Some(true));
     }
 }
 
@@ -2440,6 +2480,10 @@ impl CompiledGraph {
                 c.sources.push_back(id);
             }
         } else if let Some(&id) = self.order.get(c.flush) {
+            if c.unused_outputs(self, id) {
+                c.flush += 1;
+                return Ok(true);
+            }
             let (items, more) = self.nodes[id.index()].flush_batch(pool)?;
             for (port, item) in items {
                 Self::count_item(&item, &mut c.packets, &mut c.units);
@@ -2457,7 +2501,7 @@ impl CompiledGraph {
             }
             return Ok(false);
         }
-        self.drain_work_queue(pool, &mut c.queue, &mut c.packets, &mut c.units)?;
+        self.drain_work_queue(pool, c)?;
         Ok(true)
     }
     /// Execute the graph synchronously to completion.
@@ -2503,18 +2547,22 @@ impl CompiledGraph {
         }
     }
 
-    fn drain_work_queue(
-        &mut self,
-        pool: &BufferPool,
-        queue: &mut VecDeque<(NodeId, usize, GraphItem)>,
-        packets: &mut u64,
-        units: &mut u64,
-    ) -> Result<()> {
-        while let Some((target_node, target_port, item)) = queue.pop_front() {
-            let outputs = self.nodes[target_node.index()].process(target_port, item, pool)?;
-            for (out_port, out_item) in outputs {
-                Self::count_item(&out_item, packets, units);
-                self.enqueue_outgoing(target_node, out_port, out_item, queue);
+    fn drain_work_queue(&mut self, pool: &BufferPool, c: &mut Cursor) -> Result<()> {
+        while let Some((target, port, item)) = c.queue.pop_front() {
+            let index = target.index();
+            if c.input_finished[index] == Some(true) {
+                continue;
+            }
+            let outputs = self.nodes[index].process(port, item, pool)?;
+            for (out_port, item) in outputs {
+                Self::count_item(&item, &mut c.packets, &mut c.units);
+                self.enqueue_outgoing(target, out_port, item, &mut c.queue);
+            }
+            if c.input_finished[index] == Some(false)
+                && self.nodes[index].input_finished() == Some(true)
+            {
+                c.input_finished[index] = Some(true);
+                c.close_unused_inputs(self);
             }
         }
         Ok(())

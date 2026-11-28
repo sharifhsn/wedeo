@@ -463,7 +463,31 @@ impl Chain {
         Ok(())
     }
 }
+pub(super) fn presented_end(p: &Packet, codec: CodecId) -> Option<i64> {
+    let trim = if codec == CodecId::Vorbis {
+        p.side_data
+            .iter()
+            .filter_map(|s| match s {
+                SideData::SampleTrim { skip_end, .. } if i64::from(*skip_end) <= p.duration => {
+                    Some(i64::from(*skip_end))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    p.pts
+        .get()
+        .map(|pts| pts.saturating_add(p.duration).saturating_sub(trim))
+}
+
 impl Demuxer for Chain {
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
+
     fn header(&self) -> &ContainerHeader {
         &self.header
     }
@@ -489,29 +513,8 @@ impl Demuxer for Chain {
                         if let Some(start) = p.pts.get() {
                             self.end = start.saturating_add(p.duration);
                         }
-                    } else if let Some(start) = p.pts.get() {
-                        let trim = if self.header.tracks[0].codec_id == CodecId::Vorbis {
-                            p.side_data
-                                .iter()
-                                .filter_map(|s| match s {
-                                    SideData::SampleTrim { skip_end, .. }
-                                        if i64::from(*skip_end) <= p.duration =>
-                                    {
-                                        Some(i64::from(*skip_end))
-                                    }
-                                    _ => None,
-                                })
-                                .max()
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        self.end = self.end.max(
-                            self.base
-                                .saturating_add(start)
-                                .saturating_add(p.duration)
-                                .saturating_sub(trim),
-                        );
+                    } else if let Some(end) = presented_end(&p, self.header.tracks[0].codec_id) {
+                        self.end = self.end.max(self.base.saturating_add(end));
                     }
                     if !reporting && self.base != 0 {
                         p.pts = p.pts.checked_add(self.base).unwrap_or(Timestamp::NONE);
@@ -559,6 +562,48 @@ impl Demuxer for Chain {
                     self.install(src, self.link + 1, self.end, pos)?;
                 }
             }
+        }
+    }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let [track] = self.header.tracks.as_slice() else {
+            return Ok(false);
+        };
+        if self.link != 0 || self.done {
+            return Ok(false);
+        }
+        let tb = track.time_base;
+        let tick = rescale_q(movie_us, TIME_BASE_Q, tb);
+        loop {
+            let local = tick.saturating_sub(self.base);
+            if !self
+                .inner
+                .seek_for_packet_copy(rescale_q(local, tb, TIME_BASE_Q))?
+            {
+                return Ok(false);
+            }
+            let h = self.inner.header();
+            let track = &h.tracks[0];
+            let mut length = track.duration;
+            if matches!(self.source, Source::File { .. }) && track.codec_id == CodecId::Opus {
+                // A file's final granule includes Opus pre-skip. Forward
+                // readers derive the presented length from the final packet.
+                length = length
+                    .saturating_sub(i64::from(track.params.audio().unwrap().initial_padding))
+                    .max(0);
+            }
+            if h.duration.is_none() || local < length {
+                return Ok(true);
+            }
+            // The selected time reaches past this link's EOS. Only now
+            // consume the next BOS. Its headers describe the first output
+            // packet, even when a preceding link is empty.
+            let end = self.base.saturating_add(length);
+            let Some(src) = self.source.next(self.link + 1)? else {
+                return Ok(true);
+            };
+            self.install(src, self.link + 1, end, self.source.offset(self.link + 1))?;
+            self.header = self.inner.header().clone();
+            self.mark = None;
         }
     }
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
@@ -621,6 +666,13 @@ impl DemuxerFactory for OpusFactory {
     }
     fn open(&self, s: Box<dyn ByteSource>, p: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         open(s, Backend::Symphonia, p)
+    }
+    fn open_for_decode_seek(
+        &self,
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open_for_packet_copy_seek(src, policy)
     }
     fn open_for_packet_copy_seek(
         &self,
