@@ -389,6 +389,7 @@ impl Mp4TrackState {
 
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
 pub struct Mp4Demuxer {
+    ignore_edits: bool,
     copy_seek_active: bool,
     probe_order: bool,
     replay: VecDeque<Packet>,
@@ -413,6 +414,14 @@ impl Mp4Demuxer {
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
         purpose: DemuxPurpose,
+    ) -> Result<Self> {
+        Self::open_movie(source, policy, purpose, false)
+    }
+    fn open_movie(
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+        ignore_edits: bool,
     ) -> Result<Self> {
         let probe_order = purpose == DemuxPurpose::PacketReport;
         let mut io = BufByteSource::new(source);
@@ -451,6 +460,7 @@ impl Mp4Demuxer {
                     &mut is_fragmented,
                     &mut parsed_metadata,
                     &mut parsed_chapters,
+                    ignore_edits,
                 )?;
                 let cur = io.tell();
                 if cur < box_end && box_end != u64::MAX {
@@ -907,6 +917,7 @@ impl Mp4Demuxer {
         }
         let next_top_level = io.tell();
         let mut demuxer = Self {
+            ignore_edits,
             copy_seek_active: false,
             probe_order,
             replay: VecDeque::new(),
@@ -1637,7 +1648,11 @@ impl Mp4Demuxer {
                 } else {
                     last_presented
                 };
-                if !self.is_fragmented && last && pkt.pts.raw() < desc.duration {
+                if !self.ignore_edits
+                    && !self.is_fragmented
+                    && last
+                    && pkt.pts.raw() < desc.duration
+                {
                     // The edited TTS cursor may describe a different Vorbis
                     // packet. Only the physical packet's shortened duration
                     // can establish additional codec padding here.
@@ -2131,6 +2146,7 @@ fn parse_moov(
     is_fragmented: &mut bool,
     metadata: &mut Metadata,
     chapters: &mut Vec<Chapter>,
+    ignore_edits: bool,
 ) -> Result<bool> {
     let mut has_movie_header = false;
     while io.tell() + 8 <= end_pos {
@@ -2152,7 +2168,7 @@ fn parse_moov(
             }
             b"trak" => {
                 let mut tps = TrackParseState::new();
-                parse_trak(io, box_end, &mut tps)?;
+                parse_trak(io, box_end, &mut tps, ignore_edits)?;
                 tracks.push(tps);
             }
             b"mvex" => {
@@ -2385,7 +2401,12 @@ fn parse_mvex(io: &mut BufByteSource, end_pos: u64, trex_defaults: &mut Vec<Trex
     Ok(())
 }
 
-fn parse_trak(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -> Result<()> {
+fn parse_trak(
+    io: &mut BufByteSource,
+    end_pos: u64,
+    tps: &mut TrackParseState,
+    ignore_edits: bool,
+) -> Result<()> {
     while io.tell() + 8 <= end_pos {
         let box_start = io.tell();
         let header = boxes::read_box_header(io)?;
@@ -2406,7 +2427,7 @@ fn parse_trak(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -
                 tps.height = tkhd.height;
                 tps.display_matrix = tkhd.display_matrix;
             }
-            b"edts" => {
+            b"edts" if !ignore_edits => {
                 parse_edts(io, box_end, tps)?;
             }
             b"udta" => crate::track_kind::read_udta(io, box_end, &mut tps.disposition)?,
@@ -2593,6 +2614,25 @@ impl DemuxerFactory for Mp4DemuxerFactory {
         probe_mp4(head, ext)
     }
 
+    fn open_with_options(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+        options: wedeo_core::DemuxOptions,
+    ) -> Result<Box<dyn Demuxer>> {
+        if options.ignore_editlist != Some(true) {
+            return self.open_with_purpose(source, policy, purpose);
+        }
+        // The default seek factories use the playback index for this format.
+        let purpose = match purpose {
+            DemuxPurpose::DecodeInputSeek | DemuxPurpose::PacketCopySeek => DemuxPurpose::Playback,
+            other => other,
+        };
+        Ok(Box::new(Mp4Demuxer::open_movie(
+            source, policy, purpose, true,
+        )?))
+    }
     fn open_for_probe(
         &self,
         source: Box<dyn ByteSource>,

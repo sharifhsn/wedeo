@@ -83,6 +83,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut layouts = LayoutOptions::default();
     let mut offset_us = None;
     let mut probe = None;
+    let mut ignore_editlist = None;
     let mut dts_delta_threshold_us = None;
     let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
@@ -160,6 +161,9 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     .ok_or_else(|| {
                         Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
                     })?;
+            }
+            "-ignore_editlist" => {
+                ignore_editlist = Some(parse_editlist_bool(&next_arg(args, &mut i, arg)?)?);
             }
             "-probesize" | "-analyzeduration" => {
                 let value = next_arg(args, &mut i, arg)?;
@@ -239,12 +243,16 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     channels.take(),
                     input_layouts.last_declared(),
                 );
-                let probe = probe.take();
+                let demux_options = wedeo::core::DemuxOptions {
+                    probe: probe.take(),
+                    ignore_editlist: ignore_editlist.take(),
+                };
                 let no_audio = std::mem::take(&mut audio_disabled);
                 let no_video = std::mem::take(&mut video_disabled);
                 if raw.is_none()
                     && let Some(meta) = try_parse_ffmetadata1(&path)
                 {
+                    demux_options.check_non_movie_options()?;
                     tags.extend(meta.tags);
                     chapters.extend(meta.chapters);
                 } else {
@@ -254,7 +262,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         no_video,
                         clock: InputClock {
                             raw,
-                            probe,
+                            demux_options,
                             keep_origin: false,
                             copy_ts: false,
                             seek_us: None,
@@ -484,6 +492,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if ignore_editlist.is_some() {
+        return Err(Error::invalid_argument(
+            "ffmpeg",
+            "ignore_editlist belongs before an input",
+        ));
+    }
     if probe.is_some() {
         return Err(Error::invalid_argument(
             "ffmpeg",
@@ -747,6 +761,21 @@ pub(crate) fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<S
     args.get(*idx).cloned().ok_or_else(|| {
         Error::invalid_argument("ffmpeg", format!("option {flag} requires an argument"))
     })
+}
+
+pub(crate) fn parse_editlist_bool(s: &str) -> Result<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "y" | "yes" | "enable" | "enabled" | "on" => Ok(true),
+        "false" | "n" | "no" | "disable" | "disabled" | "off" => Ok(false),
+        _ => match s.trim_start().parse::<i64>() {
+            Ok(0) => Ok(false),
+            Ok(1) => Ok(true),
+            _ => Err(Error::invalid_argument(
+                "mov",
+                "invalid value for ignore_editlist",
+            )),
+        },
+    }
 }
 
 // libavutil/eval.c: av_strtod applies an SI prefix, optional binary i,

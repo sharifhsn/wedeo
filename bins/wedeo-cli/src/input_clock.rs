@@ -56,7 +56,7 @@ pub(crate) fn duration_us(text: &str) -> Result<i64> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputClock {
     pub raw: Option<RawInput>,
-    pub probe: Option<ProbeLimits>,
+    pub demux_options: DemuxOptions,
     pub keep_origin: bool,
     pub copy_ts: bool,
     pub seek_us: Option<i64>,
@@ -145,14 +145,15 @@ pub(crate) fn open_input(
     source: Option<Box<dyn ByteSource>>,
     policy: ErrorPolicy,
     purpose: DemuxPurpose,
-    limits: Option<ProbeLimits>,
+    options: DemuxOptions,
 ) -> Result<Box<dyn Demuxer>> {
     if let Some(raw) = raw {
+        options.check_non_movie_options()?;
         raw.open(reg, path, source, policy, purpose)
     } else if let Some(input) = source {
-        wedeo::open_demuxer_with_probe(reg, input, None, policy, purpose, limits)
+        wedeo::open_demuxer_with_options(reg, input, None, policy, purpose, options)
     } else {
-        crate::ops::open_demuxer_path_for(reg, path, policy, purpose, limits)
+        crate::ops::open_demuxer_path_for(reg, path, policy, purpose, options)
     }
 }
 

@@ -1,5 +1,5 @@
 use std::io::{self, Read, SeekFrom};
-use wedeo_core::DemuxPurpose;
+use wedeo_core::{DemuxOptions, DemuxPurpose};
 
 use wedeo_core::{
     BufferPool, ByteSource, CodecContext, ContainerHeader, Decoder, Demuxer, Error, ErrorPolicy,
@@ -76,11 +76,32 @@ pub fn open_demuxer_with_purpose(
 /// Open with optional stream-discovery limits. Probed pipe bytes are replayed once.
 pub fn open_demuxer_with_probe(
     reg: &Registry,
-    mut source: Box<dyn ByteSource>,
+    source: Box<dyn ByteSource>,
     ext: Option<&str>,
     policy: ErrorPolicy,
     purpose: DemuxPurpose,
     limits: Option<wedeo_core::ProbeLimits>,
+) -> Result<Box<dyn Demuxer>> {
+    open_demuxer_with_options(
+        reg,
+        source,
+        ext,
+        policy,
+        purpose,
+        DemuxOptions {
+            probe: limits,
+            ..Default::default()
+        },
+    )
+}
+
+pub fn open_demuxer_with_options(
+    reg: &Registry,
+    mut source: Box<dyn ByteSource>,
+    ext: Option<&str>,
+    policy: ErrorPolicy,
+    purpose: DemuxPurpose,
+    options: DemuxOptions,
 ) -> Result<Box<dyn Demuxer>> {
     let mut head = Vec::with_capacity(PROBE_BYTES);
     let mut buf = [0u8; 4096];
@@ -125,10 +146,7 @@ pub fn open_demuxer_with_probe(
         })
     };
 
-    match limits {
-        Some(limits) => factory.open_with_probe(rewound, policy, purpose, limits),
-        None => factory.open_with_purpose(rewound, policy, purpose),
-    }
+    factory.open_with_options(rewound, policy, purpose, options)
 }
 
 /// Shared single-track demux + decode state machine backing [`crate::audio::AudioReader`]

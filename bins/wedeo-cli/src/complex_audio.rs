@@ -403,7 +403,7 @@ pub fn build(
             crate::input_clock::stdin_source(&spec.path),
             policy,
             req.input_purpose(Some(&spec.clock)),
-            spec.clock.probe.or(auto_probe),
+            spec.clock.demux_options.with_probe(auto_probe),
         )?;
         let mut header = demux.header().clone();
         spec.layouts.apply_input(&mut header)?;

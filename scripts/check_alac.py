@@ -50,6 +50,30 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         wav, out, ref, extracted = [root / x for x in ("in.wav", "out", "ref", "read.wav")]
+        # A zero-duration terminal Matroska packet survives FFmpeg's MP4 copy,
+        # but the output edit ends before its 1,885 samples. Recover the stored
+        # packet and all signed 24-bit values, then reopen through ordinary playback.
+        source(wav, 24, 4, 96093, 48000)
+        master, carrier = root / "master.mp4", root / "carrier.mkv"
+        run(*ff, "-i", wav, "-c:a", "alac", master)
+        run(*ff, "-i", master, "-c", "copy", carrier)
+        run(*ff, "-i", carrier, "-c", "copy", "-movflags", "+faststart", "-f", "mp4", ref)
+        expected = read(wav)
+        assert len(expected) == 96093 * 4 and read(carrier) == expected
+        assert read(ref) == expected[:94208 * 4]
+        wire = ref.read_bytes()
+        opts = ["-show_packets", "-show_entries", "packet=pts,dts,duration,data_hash",
+                "-show_data_hash", "sha256", "-of", "json"]
+        for path, data in ((ref, None), ("pipe:0", wire)):
+            disabled = ["-ignore_editlist", "1", "-i", path]
+            assert run(*wd, *disabled, "-f", "s32le", "-", data=data) == expected
+            actual = json.loads(run(args.wedeo, "ffprobe", *opts, *disabled, data=data))["packets"]
+            gold = json.loads(run(probe, "-v", "error", *opts, *disabled, data=data))["packets"]
+            assert len(actual) == 24 and actual == gold
+        run(*wd, "-ignore_editlist", "1", "-i", ref, "-c", "copy", "-f", "mp4", out)
+        assert read(out) == expected
+        assert [p[3] for p in info(out)[1]] == [p[3] for p in info(carrier)[1]]
+
         for bits, mask, fmt, level in [
             (16, 4, "mov", 2), (24, 3, "mp4", 2), (32, 3, "mp4", 1),
             (24, 7, "matroska", 1), (16, 0x107, "caf", 0), (16, 0x37, "mp4", 1),

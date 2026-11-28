@@ -181,6 +181,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
         return writeln!(out, "{USAGE}").map_err(io);
     }
     let (mut input, mut format, mut rate, mut codec_rate) = (None, None, None, None);
+    let mut ignore_editlist = None;
     let mut layout = LayoutOptions::default();
     let mut sections = Sections::default();
     let mut style = Style::Default {
@@ -202,6 +203,11 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
             "-layouts" => return write!(out, "{}", ChannelLayout::catalog()).map_err(io),
             "-h" | "-help" | "--help" => return writeln!(out, "{USAGE}").map_err(io),
             "-f" => format = Some(next_arg(args, &mut i, arg)?),
+            "-ignore_editlist" => {
+                ignore_editlist = Some(crate::ffmpeg_compat::parse_editlist_bool(&next_arg(
+                    args, &mut i, arg,
+                )?)?)
+            }
             "-ar" | "-sample_rate" => {
                 let hz = next_arg(args, &mut i, arg)?
                     .parse::<i32>()
@@ -305,28 +311,18 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     );
     let source = stdin_source(&path);
     let policy = ErrorPolicy::Resilient;
-    let ext = std::path::Path::new(&path)
-        .extension()
-        .and_then(|e| e.to_str());
-    let mut demux = if let Some(raw) = raw {
-        raw.open(
-            reg,
-            &path,
-            source,
-            policy,
-            wedeo::core::DemuxPurpose::PacketReport,
-        )?
-    } else if source.is_none()
-        && let Some(sub) = crate::ops::try_open_text_subtitle_demuxer(&path, ext)?
-    {
-        sub
-    } else {
-        let source = match source {
-            Some(s) => s,
-            None => Box::new(FileSource::open(&path)?),
-        };
-        wedeo::open_packet_demuxer(reg, source, ext, policy)?
-    };
+    let mut demux = crate::input_clock::open_input(
+        raw.as_ref(),
+        reg,
+        &path,
+        source,
+        policy,
+        wedeo::core::DemuxPurpose::PacketReport,
+        DemuxOptions {
+            ignore_editlist,
+            ..Default::default()
+        },
+    )?;
     let header = demux.header().clone();
     let extent = file_size(&path);
     let demux_rate = rate.or_else(|| {

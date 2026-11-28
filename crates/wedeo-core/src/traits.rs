@@ -133,6 +133,29 @@ impl Default for ProbeLimits {
     }
 }
 
+/// Options scoped to one demuxer instance.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DemuxOptions {
+    pub probe: Option<ProbeLimits>,
+    pub ignore_editlist: Option<bool>,
+}
+impl DemuxOptions {
+    pub fn with_probe(mut self, fallback: Option<ProbeLimits>) -> Self {
+        self.probe = self.probe.or(fallback);
+        self
+    }
+
+    pub fn check_non_movie_options(self) -> Result<()> {
+        if self.ignore_editlist.is_some() {
+            return Err(crate::Error::invalid_argument(
+                "demux",
+                "ignore_editlist requires an MP4 or MOV input",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Factory for probing and opening a container demuxer.
 pub trait DemuxerFactory: Send + Sync {
     fn descriptor(&self) -> &DemuxerDescriptor;
@@ -182,6 +205,19 @@ pub trait DemuxerFactory: Send + Sync {
         _limits: ProbeLimits,
     ) -> Result<Box<dyn Demuxer>> {
         self.open_with_purpose(source, policy, purpose)
+    }
+    fn open_with_options(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+        options: DemuxOptions,
+    ) -> Result<Box<dyn Demuxer>> {
+        options.check_non_movie_options()?;
+        match options.probe {
+            Some(limits) => self.open_with_probe(source, policy, purpose, limits),
+            None => self.open_with_purpose(source, policy, purpose),
+        }
     }
     /// Open for packet inspection, retaining transport framing and file interleaving.
     fn open_for_probe(

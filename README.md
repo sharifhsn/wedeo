@@ -108,6 +108,13 @@ wedeo ffmpeg -i edited.mov -map 0:a:0 -c:a copy soundtrack.mp4
 
 To export the samples in playback order instead, use `-c:a pcm_s16le soundtrack.wav`.
 
+To recover samples stored outside an MP4 or MOV edit, put `-ignore_editlist 1` before the affected input. This also exposes material omitted by intentional cuts, including encoder preroll. The same option works with `wedeo ffprobe` to inspect stored packet clocks and payload hashes. For an ALAC soundtrack whose edit hides its final packet, write a new file that plays the recovered audio:
+
+```sh
+wedeo ffmpeg -ignore_editlist 1 -i edited.m4a -map 0:a:0 -c copy recovered.m4a
+```
+
+
 ### Select AAC quality
 
 The source-built CLI varies the AAC bitrate with the audio. A higher

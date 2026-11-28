@@ -47,7 +47,13 @@ pub fn open_demuxer_path(
     path: &str,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
-    open_demuxer_path_for(reg, path, policy, DemuxPurpose::Playback, None)
+    open_demuxer_path_for(
+        reg,
+        path,
+        policy,
+        DemuxPurpose::Playback,
+        Default::default(),
+    )
 }
 
 pub(crate) fn open_demuxer_path_for(
@@ -55,19 +61,20 @@ pub(crate) fn open_demuxer_path_for(
     path: &str,
     policy: ErrorPolicy,
     purpose: DemuxPurpose,
-    limits: Option<wedeo::core::ProbeLimits>,
+    options: wedeo::core::DemuxOptions,
 ) -> Result<Box<dyn Demuxer>> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
     if let Some(sub) = try_open_text_subtitle_demuxer(path, ext)? {
+        options.check_non_movie_options()?;
         return Ok(sub);
     }
-    wedeo::open_demuxer_with_probe(
+    wedeo::open_demuxer_with_options(
         reg,
         Box::new(FileSource::open(path)?),
         ext,
         policy,
         purpose,
-        limits,
+        options,
     )
 }
 
@@ -1206,7 +1213,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             crate::input_clock::stdin_source(&req.input),
             policy,
             DemuxPurpose::Playback,
-            clock.probe,
+            clock.demux_options,
         )?
     } else if req.verify || req.decoded_proof {
         let ext = Path::new(&req.input).extension().and_then(|e| e.to_str());
@@ -2260,10 +2267,15 @@ fn build_transcode_graph(
             source,
             policy,
             req.input_purpose(clock),
-            clock.and_then(|c| {
-                c.probe
-                    .or_else(|| crate::stream_map::selection_probe(&out_fmt, &req.stream_maps))
-            }),
+            clock
+                .map(|c| {
+                    c.demux_options
+                        .with_probe(crate::stream_map::selection_probe(
+                            &out_fmt,
+                            &req.stream_maps,
+                        ))
+                })
+                .unwrap_or_default(),
         )?;
         let selected = if let Some(layouts) = req
             .ffmpeg_input_layouts
@@ -3933,7 +3945,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             source,
             policy,
             DemuxPurpose::Playback,
-            clock.and_then(|c| c.probe),
+            clock.map(|c| c.demux_options).unwrap_or_default(),
         )?;
         let stored: Vec<_> = demuxer
             .header()
