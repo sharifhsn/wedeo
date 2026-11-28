@@ -18,6 +18,8 @@ use wedeo_core::{
 #[path = "audio_sequence.rs"]
 mod audio_sequence;
 use audio_sequence::AudioSequence;
+#[path = "copy_seek.rs"]
+mod copy_seek;
 #[path = "gapless.rs"]
 pub(super) mod gapless;
 
@@ -324,6 +326,7 @@ struct Mp4TrackState {
     is_video: bool,
     samples: std::sync::Arc<Vec<SampleEntry>>,
     current_sample: usize,
+    indexed_dts_shift: i64,
     timescale: u32,
     display_matrix: Option<[i32; 9]>,
     sent_display_matrix: bool,
@@ -374,6 +377,7 @@ impl Mp4TrackState {
 
 /// Native ISOBMFF / MP4 / MOV / M4A demuxer owning a `Box<dyn ByteSource>`.
 pub struct Mp4Demuxer {
+    copy_seek_active: bool,
     probe_order: bool,
     replay: VecDeque<Packet>,
     ec3_units: VecDeque<Packet>,
@@ -811,6 +815,16 @@ impl Mp4Demuxer {
                 is_video: tps.is_video(),
                 samples: std::sync::Arc::new(samples),
                 current_sample: 0,
+                // mov_read_ctts establishes the decode offset from all
+                // but the final two CTTS runs.
+                indexed_dts_shift: tps
+                    .ctts
+                    .iter()
+                    .take(tps.ctts.len().saturating_sub(2))
+                    .map(|&(_, offset)| -i64::from(offset))
+                    .max()
+                    .unwrap_or(0)
+                    .max(0),
                 timescale,
                 display_matrix: tps.display_matrix,
                 sent_display_matrix: false,
@@ -863,6 +877,7 @@ impl Mp4Demuxer {
         }
         let next_top_level = io.tell();
         let mut demuxer = Self {
+            copy_seek_active: false,
             probe_order,
             replay: VecDeque::new(),
             ec3_units: VecDeque::new(),
@@ -1337,7 +1352,11 @@ impl Mp4Demuxer {
                 track.track_id,
                 Rational::new(1, timescale as i32),
             );
-            pkt.dts = Timestamp::new(sample.dts);
+            pkt.dts = Timestamp::new(if self.copy_seek_active {
+                sample.dts.saturating_sub(track.indexed_dts_shift)
+            } else {
+                sample.dts
+            });
             pkt.pts = Timestamp::new(pts_val);
             pkt.duration = i64::from(sample.duration);
             pkt.pos = Some(sample.offset);
@@ -1752,6 +1771,10 @@ impl Demuxer for Mp4Demuxer {
         Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }
 
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        self.position_copy(movie_us)
+    }
+
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.io.is_seekable() {
             return Err(Error::not_seekable(
@@ -1839,6 +1862,7 @@ impl Demuxer for Mp4Demuxer {
 
         self.replay.clear();
         self.ec3_units.clear();
+        self.copy_seek_active = false;
         self.eof = false;
         Ok(())
     }

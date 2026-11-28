@@ -170,7 +170,7 @@ impl AudioSequence {
         entry.duration = duration;
         Some(entry)
     }
-    fn discarded(&self, i: usize) -> bool {
+    pub(super) fn discarded(&self, i: usize) -> bool {
         self.range(i)
             .is_some_and(|r| r.first + (i - r.output_first) < r.audible)
     }

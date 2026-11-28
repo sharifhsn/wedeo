@@ -1779,6 +1779,7 @@ fn inspect_ivf_header(path: &str) -> Result<Vec<ContainerNode>> {
 #[derive(Debug, Clone)]
 pub struct TranscodeReq {
     pub(crate) pcm_errors: Option<crate::pcm_errors::PcmErrors>,
+    pub(crate) ffmpeg_output_seek: bool,
     pub(crate) ffmpeg_input_clock: Option<crate::input_clock::InputClock>,
     pub ffmpeg_input_layouts: Option<crate::audio_layout::LayoutOptions>,
     pub output_layouts: crate::audio_layout::LayoutOptions,
@@ -1871,6 +1872,7 @@ impl TranscodeReq {
         Self {
             ffmpeg_input_layouts: None,
             pcm_errors: None,
+            ffmpeg_output_seek: false,
             ffmpeg_input_clock: None,
             output_layouts: Default::default(),
             input_graph: None,
@@ -2207,6 +2209,35 @@ fn build_transcode_graph(
             source,
             policy,
         )?;
+        let mut copy_window = None;
+        if let Some(clock) = clock.filter(|c| c.seek_us.is_some())
+            && let Some(clip) = req.input_audio_clip
+        {
+            let header = demuxer.header();
+            let selected = crate::stream_map::resolve(&req.stream_maps, [header])?
+                .unwrap_or_else(|| (0..header.tracks.len()).map(|i| (0, i)).collect());
+            let mut audio = 0;
+            let copy_only =
+                selected
+                    .iter()
+                    .all(|&(_, i)| match header.tracks[i].params.media_type() {
+                        MediaType::Audio if !req.no_audio => {
+                            let copy = req.audio_encoder(audio) == Some("copy");
+                            audio += 1;
+                            copy
+                        }
+                        MediaType::Video
+                            if !req.no_video
+                                && muxer_supports_media(&out_fmt, MediaType::Video) =>
+                        {
+                            copy_video
+                        }
+                        _ => true,
+                    });
+            if copy_only {
+                copy_window = clock.seek_copy(demuxer.as_mut(), clip)?;
+            }
+        }
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
         let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
@@ -2265,6 +2296,7 @@ fn build_transcode_graph(
                 format: hdr.format_name,
                 decoded: false,
                 input_clip: req.input_audio_clip,
+                copy_window,
             })
             .collect();
         (hdr, ports)
@@ -2331,7 +2363,18 @@ fn build_transcode_graph(
         let src = &sources[index];
         let n_demux = src.node;
         let in_port = src.port;
-        let trim_clip = if req.input_graph.is_some() {
+        let trim_clip = if let Some(input) = src.copy_window {
+            let shift = input.start.raw();
+            let output = req.output_audio_clip;
+            Some(wedeo::graph::ClipRange::from_ticks(
+                shift.saturating_add(output.map_or(0, |o| o.start.raw())),
+                input
+                    .end
+                    .raw()
+                    .min(shift.saturating_add(output.map_or(i64::MAX / 2, |o| o.end.raw()))),
+                input.time_base,
+            ))
+        } else if req.input_graph.is_some() {
             match (src.input_clip, req.output_audio_clip) {
                 (Some(input), Some(output)) => Some(wedeo::graph::ClipRange::from_ticks(
                     input.start.raw().saturating_add(output.start.raw()),
@@ -2346,9 +2389,10 @@ fn build_transcode_graph(
         } else {
             trim_clip
         };
-        let ffmpeg_output_clip = req.ffmpeg_input_clock.is_some()
-            && src.input_clip.is_none()
-            && req.output_audio_clip.is_some();
+        let ffmpeg_output_clip = src.copy_window.is_some()
+            || req.ffmpeg_input_clock.is_some()
+                && src.input_clip.is_none()
+                && req.output_audio_clip.is_some();
         match in_track.params.media_type() {
             MediaType::Video => {
                 if req.no_video {
@@ -4462,7 +4506,7 @@ impl PacketTransformNode {
                 .map_or(0, |(delay, e)| delay.saturating_sub(e.media_time.raw()));
             self.output_window = Some(CopyWindow {
                 clip,
-                explicit_start: req.start_sec.is_some(),
+                explicit_start: req.ffmpeg_output_seek,
                 require_keyframe: video
                     && !req
                         .codec_options

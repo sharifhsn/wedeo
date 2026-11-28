@@ -81,6 +81,11 @@ pub trait Demuxer: Send {
         })
     }
     fn seek(&mut self, target: SeekTarget) -> Result<()>;
+    /// Position an indexed stream-copy at a whole-packet anchor on the movie
+    /// presentation clock (microseconds). False leaves the current cursor intact.
+    fn seek_for_packet_copy(&mut self, _movie_us: i64) -> Result<bool> {
+        Ok(false)
+    }
     /// Before reading an edit-preserving remux, expose the stored packets and
     /// original container edits for this track. Ordinary streams need no change.
     fn preserve_track_edits(&mut self, _track: TrackId) -> Result<()> {

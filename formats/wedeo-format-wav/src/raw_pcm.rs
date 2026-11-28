@@ -70,6 +70,50 @@ impl PcmReader {
     }
 }
 
+impl PcmReader {
+    fn seek_audio(&mut self, target: SeekTarget, forward: bool) -> Result<()> {
+        if !self.source.is_seekable() && !forward {
+            return Err(Error::not_seekable(
+                self.header.format_name,
+                "PCM input is forward-only",
+            ));
+        }
+        let ts = target.timestamp.get().ok_or_else(|| {
+            Error::invalid_argument(self.header.format_name, "missing seek timestamp")
+        })?;
+        let tb = self.header.tracks[0].time_base;
+        let ticks = if target.time_base.is_valid() {
+            target
+                .timestamp
+                .rescale(
+                    target.time_base,
+                    tb,
+                    if target.backward {
+                        wedeo_core::Rounding::Down
+                    } else {
+                        wedeo_core::Rounding::Up
+                    },
+                )
+                .get()
+                .unwrap_or(ts)
+        } else {
+            ts
+        };
+        let mut pos = (ticks.max(0) as u64)
+            .checked_mul(u64::from(self.align))
+            .and_then(|n| self.offset.checked_add(n))
+            .ok_or_else(|| {
+                Error::invalid_argument(self.header.format_name, "seek exceeds byte offset range")
+            })?;
+        if let Some(size) = self.source.size_hint() {
+            pos = pos.min(size.max(self.offset));
+        }
+        self.eof = !super::seek_audio_bytes(&mut self.source, pos, self.declared.is_none())
+            .map_err(|e| Error::io(self.header.format_name, &e))?;
+        Ok(())
+    }
+}
+
 impl Demuxer for PcmReader {
     fn header(&self) -> &ContainerHeader {
         &self.header
@@ -125,48 +169,25 @@ impl Demuxer for PcmReader {
         }
         Ok(RecvStatus::Ready(pkt))
     }
-    fn seek(&mut self, target: SeekTarget) -> Result<()> {
-        if !self.source.is_seekable() {
-            return Err(Error::not_seekable(
-                self.header.format_name,
-                "PCM input is forward-only",
-            ));
-        }
-        let ts = target.timestamp.get().ok_or_else(|| {
-            Error::invalid_argument(self.header.format_name, "missing seek timestamp")
-        })?;
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         let tb = self.header.tracks[0].time_base;
-        let ticks = if target.time_base.is_valid() {
-            target
-                .timestamp
-                .rescale(
-                    target.time_base,
+        self.seek_audio(
+            SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(wedeo_core::rescale_q(
+                    movie_us,
+                    wedeo_core::TIME_BASE_Q,
                     tb,
-                    if target.backward {
-                        wedeo_core::Rounding::Down
-                    } else {
-                        wedeo_core::Rounding::Up
-                    },
-                )
-                .get()
-                .unwrap_or(ts)
-        } else {
-            ts
-        };
-        let mut pos = (ticks.max(0) as u64)
-            .checked_mul(u64::from(self.align))
-            .and_then(|n| self.offset.checked_add(n))
-            .ok_or_else(|| {
-                Error::invalid_argument(self.header.format_name, "seek exceeds byte offset range")
-            })?;
-        if let Some(size) = self.source.size_hint() {
-            pos = pos.min(size.max(self.offset));
-        }
-        self.source
-            .seek_abs(pos)
-            .map_err(|e| Error::io(self.header.format_name, &e))?;
-        self.eof = false;
-        Ok(())
+                )),
+                time_base: tb,
+                backward: true,
+            },
+            true,
+        )?;
+        Ok(true)
+    }
+    fn seek(&mut self, target: SeekTarget) -> Result<()> {
+        self.seek_audio(target, false)
     }
 }
 

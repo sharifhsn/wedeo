@@ -229,6 +229,8 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                         clock: InputClock {
                             raw,
                             keep_origin: false,
+                            copy_ts: false,
+                            seek_us: None,
                             offset_us: offset,
                         },
                         path,
@@ -471,6 +473,8 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     }
     for input in &mut inputs {
         input.clock.keep_origin = copy_ts && !start_at_zero;
+        input.clock.copy_ts = copy_ts;
+        input.clock.seek_us = input.ss.map(|s| (s * 1_000_000.0).round() as i64);
     }
     let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);
     if !mapped_labels.is_empty() && graph.is_none() {
@@ -599,6 +603,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.ffmpeg_input_layouts = Some(inp.layouts);
     tr.ffmpeg_input_clock = Some(inp.clock);
+    tr.ffmpeg_output_seek = out_ss.is_some();
     tr.pcm_errors = Some(pcm_errors);
     tr.output_layouts = layouts;
     tr.stream_maps = maps;

@@ -7,6 +7,8 @@ use wedeo::formats::wav::raw_pcm::RawPcm;
 pub(crate) struct InputClock {
     pub raw: Option<RawInput>,
     pub keep_origin: bool,
+    pub copy_ts: bool,
+    pub seek_us: Option<i64>,
     pub offset_us: i64,
 }
 
@@ -105,6 +107,34 @@ pub(crate) fn open_input(
 }
 
 impl InputClock {
+    pub(crate) fn seek_copy(
+        &self,
+        demux: &mut dyn Demuxer,
+        input: wedeo::graph::ClipRange,
+    ) -> Result<Option<wedeo::graph::ClipRange>> {
+        let h = demux.header();
+        let origin = h
+            .start_time
+            .rescale(h.time_base, TIME_BASE_Q, Rounding::NearInf)
+            .get()
+            .unwrap_or(0);
+        let Some(start) = self.seek_us else {
+            return Ok(None);
+        };
+        let positioned = demux.seek_for_packet_copy(start.saturating_add(origin))?;
+        Ok(positioned.then(|| {
+            wedeo::graph::ClipRange::from_ticks(
+                if self.copy_ts { 0 } else { start },
+                input
+                    .end
+                    .raw()
+                    .saturating_add(start.saturating_sub(input.start.raw()))
+                    .saturating_add(if self.keep_origin { origin } else { 0 }),
+                TIME_BASE_Q,
+            )
+        }))
+    }
+
     pub(crate) fn apply(&self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
         let source = demux.header();
         let origin = source

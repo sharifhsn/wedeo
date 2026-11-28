@@ -124,6 +124,24 @@ def main():
                         "-c", "copy", *flags, dest)
                     results.append(presentation(dest))
                 assert len(results[0]) == 1 and results[0] == results[1], (src, flags)
+        # An input seek retains packets from the demuxer's indexed anchor.
+        # Even an audio-only map from an A/V input uses the default video anchor.
+        for src in (mp3, video):
+            for dest_seek in ([], ["-ss", "0.030"]):
+                copies = []
+                for tool in (ff, wd):
+                    dest = root / "indexed-cut.mp4"
+                    run(*tool, "-ss", "0.025", "-i", src, *dest_seek, "-t", "0.1",
+                        "-map", "0:a", "-c:a", "copy", dest)
+                    copies.append(presentation(dest))
+                assert copies[0] == copies[1], (src, dest_seek)
+        # WAV copy starts at the actual sample on both a file and a forward pipe.
+        for path, data in ((inputs[1], None), ("pipe:0", inputs[1].read_bytes())):
+            actual = run(*wd, "-ss", "0.025", "-i", path, "-t", "0.05", "-c:a", "copy",
+                         "-f", "s16le", "-", data=data)
+            expected = run(*ff, "-ss", "0.025", "-i", inputs[1], "-t", "0.05",
+                           "-c:a", "copy", "-f", "s16le", "-")
+            assert actual == expected and expected
         # Explicitly include initial non-keyframes on the copied video stream.
         receipts = []
         for tool in (ff, wd):

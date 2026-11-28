@@ -355,6 +355,7 @@ impl Compiler<'_> {
                 decoded: true,
                 format: "audio graph",
                 input_clip: None,
+                copy_window: None,
             },
         ))
     }
@@ -366,6 +367,7 @@ pub(crate) struct Port {
     pub decoded: bool,
     pub format: &'static str,
     pub input_clip: Option<wedeo::graph::ClipRange>,
+    pub copy_window: Option<wedeo::graph::ClipRange>,
 }
 pub fn build(
     req: &TranscodeReq,
@@ -453,6 +455,29 @@ pub fn build(
             }
         }
     }
+    let mut copy_windows = vec![None; demuxers.len()];
+    if spec.graph.is_none() {
+        let mut copy_only = vec![true; demuxers.len()];
+        let mut audio = 0;
+        for &(_, i, port) in &physical {
+            match headers[i].tracks[port].params.media_type() {
+                MediaType::Audio => {
+                    copy_only[i] &= req.audio_encoder(audio) == Some("copy");
+                    audio += 1;
+                }
+                MediaType::Video => copy_only[i] &= req.video_codec.as_deref() == Some("copy"),
+                _ => {}
+            }
+        }
+        for (i, input) in spec.inputs.iter().enumerate() {
+            if copy_only[i]
+                && input.ss.is_some()
+                && let Some(range) = clip(input)?
+            {
+                copy_windows[i] = input.clock.seek_copy(demuxers[i].as_mut(), range)?;
+            }
+        }
+    }
     let mut opened = Vec::new();
     for (input, demux) in spec.inputs.iter().zip(demuxers) {
         let demux = input.clock.apply(demux)?;
@@ -520,6 +545,7 @@ pub fn build(
                         decoded: false,
                         format: input.header.format_name,
                         input_clip: clip(&spec.inputs[i])?,
+                        copy_window: copy_windows[i],
                     },
                 )
             } else {

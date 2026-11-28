@@ -475,6 +475,25 @@ pub struct WavDemuxer {
     eof: bool,
 }
 
+/// Seek a regular source or consume forward-only PCM through the requested byte.
+fn seek_audio_bytes(
+    src: &mut BufByteSource,
+    pos: u64,
+    unknown_length: bool,
+) -> std::io::Result<bool> {
+    if src.is_seekable() {
+        src.seek_abs(pos)?;
+        return Ok(true);
+    }
+    let ahead = pos
+        .checked_sub(src.tell())
+        .ok_or(std::io::ErrorKind::Unsupported)?;
+    match src.skip(ahead) {
+        Ok(()) => Ok(true),
+        Err(e) if unknown_length && e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
+}
 impl WavDemuxer {
     fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
         let mut src = BufByteSource::new(source);
@@ -762,6 +781,49 @@ impl WavDemuxer {
     }
 }
 
+impl WavDemuxer {
+    fn seek_audio(&mut self, target: SeekTarget, forward: bool) -> Result<()> {
+        if !self.src.is_seekable() && !forward {
+            return Err(Error::not_seekable(COMPONENT, "WAV source is not seekable"));
+        }
+        let track = &self.header.tracks[0];
+        let target_samples = if target.time_base.is_valid() && track.time_base.is_valid() {
+            rescale_q(target.timestamp.raw(), target.time_base, track.time_base)
+        } else {
+            target.timestamp.raw()
+        };
+        let target_samples = target_samples.max(0) as u64;
+        let align = self.block_align.max(1) as u64;
+        let frames = self.adpcm.map_or(1, |b| b.frames_per_block() as u64);
+        let target_block = if target.backward {
+            target_samples / frames
+        } else {
+            target_samples.div_ceil(frames)
+        };
+        let mut byte_off = target_block.saturating_mul(align);
+        if self.data_size != u64::MAX {
+            if let Some(block) = self.adpcm
+                && target_samples >= block.packet_frames(self.data_size)
+            {
+                byte_off = self.data_size;
+            } else {
+                byte_off = byte_off.min(self.data_size);
+            }
+        }
+
+        self.eof = !seek_audio_bytes(
+            &mut self.src,
+            self.data_ofs.saturating_add(byte_off),
+            self.data_size == u64::MAX,
+        )
+        .map_err(|e| Error::io(COMPONENT, &e))?;
+        self.current_sample = self
+            .adpcm
+            .map_or_else(|| byte_off / align, |b| b.packet_frames(byte_off));
+        Ok(())
+    }
+}
+
 impl Demuxer for WavDemuxer {
     fn header(&self) -> &ContainerHeader {
         &self.header
@@ -852,45 +914,26 @@ impl Demuxer for WavDemuxer {
         Ok(RecvStatus::Ready(pkt))
     }
 
-    fn seek(&mut self, target: SeekTarget) -> Result<()> {
-        if !self.src.is_seekable() {
-            return Err(Error::not_seekable(COMPONENT, "WAV source is not seekable"));
-        }
-        let track = &self.header.tracks[0];
-        let target_samples = if target.time_base.is_valid() && track.time_base.is_valid() {
-            rescale_q(target.timestamp.raw(), target.time_base, track.time_base)
-        } else {
-            target.timestamp.raw()
-        };
-        let target_samples = target_samples.max(0) as u64;
-        let align = self.block_align.max(1) as u64;
-        let frames = self.adpcm.map_or(1, |b| b.frames_per_block() as u64);
-        let target_block = if target.backward {
-            target_samples / frames
-        } else {
-            target_samples.div_ceil(frames)
-        };
-        let mut byte_off = target_block.saturating_mul(align);
-        if self.data_size != u64::MAX {
-            if let Some(block) = self.adpcm
-                && target_samples >= block.packet_frames(self.data_size)
-            {
-                byte_off = self.data_size;
-            } else {
-                byte_off = byte_off.min(self.data_size);
-            }
-        }
-
-        self.src
-            .seek_abs(self.data_ofs.saturating_add(byte_off))
-            .map_err(|e| Error::io(COMPONENT, &e))?;
-        self.current_sample = self
-            .adpcm
-            .map_or_else(|| byte_off / align, |b| b.packet_frames(byte_off));
-        self.eof = false;
-        Ok(())
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let tb = self.header.tracks[0].time_base;
+        self.seek_audio(
+            SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(wedeo_core::rescale_q(
+                    movie_us,
+                    wedeo_core::TIME_BASE_Q,
+                    tb,
+                )),
+                time_base: tb,
+                backward: true,
+            },
+            true,
+        )?;
+        Ok(true)
     }
-
+    fn seek(&mut self, target: SeekTarget) -> Result<()> {
+        self.seek_audio(target, false)
+    }
     fn health(&self) -> &StreamHealth {
         &self.health
     }
