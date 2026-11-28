@@ -338,6 +338,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8371789de09e00d6805166461224f024848c1fd155c6df28da8c19eebcc3650d"
 
 [[package]]
+name = "oxideav-aac"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "35453ffa827080f322dba5d2233879f008627d4ffb07c496c0c6fe3190b35048"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-ac3"
 version = "0.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -980,7 +989,9 @@ dependencies = [
 name = "wedeo-syntax"
 version = "0.3.1"
 dependencies = [
+ "oxideav-aac",
  "oxideav-ac3",
+ "oxideav-core",
  "oxideav-wavpack",
  "rusty_aac",
  "wedeo-core",

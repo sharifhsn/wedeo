@@ -143,8 +143,17 @@ impl ProbeClock {
                     duration =
                         rescale_q_rnd(1024, pkt.time_base, self.output, Rounding::Down, false);
                     bytes = original.data();
-                    pos = pos
-                        .and_then(|p| p.checked_sub(bytes.len().saturating_sub(pkt.len()) as u64));
+                    let blocks = (bytes[6] & 3) + 1;
+                    let footers = if bytes[1] & 1 == 0 && blocks > 1 {
+                        2 * usize::from(blocks)
+                    } else {
+                        0
+                    };
+                    let prefix = bytes
+                        .len()
+                        .saturating_sub(pkt.len())
+                        .saturating_sub(footers);
+                    pos = pos.and_then(|p| p.checked_sub(prefix as u64));
                     pts = Some(self.cursor);
                     dts = pts;
                     self.cursor = self.cursor.saturating_add(duration);

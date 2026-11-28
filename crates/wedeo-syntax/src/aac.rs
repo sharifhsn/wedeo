@@ -11,6 +11,7 @@ use wedeo_core::{
 
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
 
+mod adts_crc;
 mod adts_muxer;
 mod latm;
 pub use adts_muxer::{AdtsMuxerFactory, adts_payload_limit};
@@ -171,7 +172,7 @@ pub fn channel_layout_from_config(chan_config: u8) -> ChannelLayout {
 pub struct AdtsHeader {
     /// `0` = MPEG-4, `1` = MPEG-2.
     pub mpeg_version: u8,
-    /// `true` when CRC is absent (7-byte header); `false` when 16-bit CRC follows (9-byte header).
+    /// `true` when CRC is absent (7-byte header); `false` when block positions (if any) and a 16-bit CRC follow.
     pub protection_absent: bool,
     /// MPEG-4 Audio Object Type (`profile_bits + 1`: `1`=Main, `2`=LC, `3`=SSR, `4`=LTP).
     pub object_type: u8,
@@ -197,7 +198,7 @@ impl AdtsHeader {
         if self.protection_absent {
             ADTS_HEADER_SIZE
         } else {
-            ADTS_HEADER_SIZE_WITH_CRC
+            ADTS_HEADER_SIZE + 2 * self.num_raw_data_blocks as usize
         }
     }
 
@@ -334,19 +335,19 @@ pub fn parse_adts_header(buf: &[u8]) -> Result<AdtsHeader> {
     let _copyright_id_bit = br.read_bit()?;
     let _copyright_id_start = br.read_bit()?;
     let frame_length = br.read_bits(13)? as u16;
+    let buffer_fullness = br.read_bits(11)? as u16;
+    let rdb = br.read_bits(2)? as u8;
     let min_len = if protection_absent {
         ADTS_HEADER_SIZE
     } else {
-        ADTS_HEADER_SIZE_WITH_CRC
+        ADTS_HEADER_SIZE_WITH_CRC + 2 * usize::from(rdb)
     };
     if (frame_length as usize) < min_len {
         return Err(Error::invalid_data(
             "aac/adts",
-            "ADTS aac_frame_length smaller than header size",
+            "ADTS frame length smaller than its header",
         ));
     }
-    let buffer_fullness = br.read_bits(11)? as u16;
-    let rdb = br.read_bits(2)? as u8;
 
     let channels = MPEG4_AUDIO_CHANNELS[channel_config as usize];
 
@@ -367,7 +368,7 @@ pub fn parse_adts_header(buf: &[u8]) -> Result<AdtsHeader> {
     })
 }
 
-/// Serialize a 7-byte ADTS header (CRC-absent if `protection_absent == true`; caller appends 2 CRC bytes if `false`).
+/// Serialize the seven fixed/variable ADTS header bytes. Protected frames also carry a header CRC and, for multiple blocks, position and per-block CRC fields.
 pub fn build_adts_header(hdr: &AdtsHeader) -> Result<[u8; ADTS_HEADER_SIZE]> {
     if !(1..=4).contains(&hdr.object_type) {
         return Err(Error::invalid_argument(
@@ -473,6 +474,7 @@ fn find_adts_sync(buf: &[u8]) -> Option<usize> {
 
 /// Raw AAC ADTS framer implementing [`ElementaryFramer`] with exact `1024 / sample_rate` timing.
 pub struct AacAdtsFramer {
+    unwrapped_payload: Option<wedeo_core::Buffer>,
     last_config: Option<(u8, u32, u8)>,
     last_pce: Vec<u8>,
 }
@@ -480,6 +482,7 @@ pub struct AacAdtsFramer {
 impl AacAdtsFramer {
     pub fn new() -> Self {
         Self {
+            unwrapped_payload: None,
             last_config: None,
             last_pce: Vec::new(),
         }
@@ -585,14 +588,9 @@ impl ElementaryFramer for AacAdtsFramer {
 
         // The graph pairs AudioSpecificConfig with raw access units (as does
         // FFmpeg's aac_adtstoasc). The transport header is not AAC spectral data.
-        if hdr.num_raw_data_blocks != 1 && !hdr.protection_absent {
-            return Err(Error::unsupported(
-                "aac/adts",
-                "CRC-protected ADTS with multiple raw data blocks",
-            ));
-        }
+        let raw = adts_crc::payload(&hdr, &buf[..frame_len])?;
         let key = (hdr.object_type, hdr.sample_rate, hdr.channel_config);
-        let mut start = hdr.header_size();
+        let mut skip = 0;
         let changed = self.last_config != Some(key);
         if changed && self.last_config.is_some() {
             return Err(Error::unsupported(
@@ -602,8 +600,7 @@ impl ElementaryFramer for AacAdtsFramer {
         }
         let mut params = None;
         if hdr.channel_config == 0 {
-            let raw = &buf[start..frame_len];
-            let mut br = BitReader::new(raw);
+            let mut br = BitReader::new(&raw);
             if br.read_bits(3)? == 5 {
                 let mut asc = BitWriter::new();
                 asc.write_bits(u32::from(hdr.object_type), 5);
@@ -623,7 +620,7 @@ impl ElementaryFramer for AacAdtsFramer {
                     a.channel_layout = pce_layout(&a.extradata)?;
                     params = Some(a);
                 }
-                start += (raw.len() * 8 - br.bits_left()) / 8;
+                skip = (raw.len() * 8 - br.bits_left()) / 8;
             } else if changed {
                 return Err(Error::invalid_data(
                     "aac/adts",
@@ -631,20 +628,24 @@ impl ElementaryFramer for AacAdtsFramer {
                 ));
             }
         }
-        if start >= frame_len {
+        if skip >= raw.len() {
             return Err(Error::invalid_data("aac/adts", "empty AAC access unit"));
         }
         let stream_params = params
             .or_else(|| changed.then(|| hdr.to_audio_stream_params()))
             .map(|mut a| {
                 if changed && hdr.object_type == aot::AAC_LC {
-                    discover_sbr(&mut a, &buf[start..frame_len]);
+                    discover_sbr(&mut a, &raw[skip..]);
                 }
                 StreamParams::Audio(a)
             });
+        self.unwrapped_payload = match raw {
+            std::borrow::Cow::Owned(data) => Some(wedeo_core::Buffer::from_slice(&data[skip..])),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         self.last_config = Some(key);
         Ok(FrameStep::Emit {
-            range: start..frame_len,
+            range: hdr.header_size() + skip..frame_len,
             consume: frame_len,
             is_key: true,
             params: Some(FrameParams {
@@ -666,7 +667,9 @@ impl ElementaryFramer for AacAdtsFramer {
         // the header's block count and a stream copy can reuse the exact frame.
         let whole = Buffer::from_slice(frame);
         let mut p = Packet::new(
-            whole.subslice(range).expect("validated AAC frame range"),
+            self.unwrapped_payload
+                .clone()
+                .unwrap_or_else(|| whole.subslice(range).expect("validated AAC frame range")),
             TrackId(0),
             tb,
         );
@@ -675,6 +678,7 @@ impl ElementaryFramer for AacAdtsFramer {
     }
 
     fn reset(&mut self) {
+        self.unwrapped_payload = None;
         self.last_config = None;
         self.last_pce.clear();
     }
@@ -1048,24 +1052,18 @@ mod tests {
             channels: 6,
             original_copy: false,
             home: false,
-            frame_length: 13, // 9-byte header + 4 payload bytes
+            frame_length: 13, // Includes the protected two-block position table.
             buffer_fullness: 0x7FF,
             num_raw_data_blocks: 2, // 2048 samples!
         };
         let mut frame = build_adts_header(&hdr).unwrap().to_vec();
-        frame.extend_from_slice(&[0xAB, 0xCD, 1, 2, 3, 4]); // 2-byte CRC + 4-byte payload
+        frame.extend_from_slice(&[0xAB, 0xCD, 1, 2, 3, 4]); // Deliberately invalid position and CRC fields.
         let parsed = parse_adts_header(&frame).unwrap();
-        assert_eq!(parsed.header_size(), 9);
+        assert_eq!(parsed.header_size(), 11);
         assert_eq!(parsed.samples(), 2048);
         assert!(AacAdtsFramer::new().next_unit(&frame, true).is_err());
         frame[6] &= !3; // single raw block with a 16-bit transport CRC
-        let FrameStep::Emit { range, consume, .. } =
-            AacAdtsFramer::new().next_unit(&frame, true).unwrap()
-        else {
-            panic!("missing AAC access unit");
-        };
-        assert_eq!(&frame[range], &[1, 2, 3, 4]);
-        assert_eq!(consume, frame.len());
+        assert!(AacAdtsFramer::new().next_unit(&frame, true).is_err());
         assert_eq!(parsed.channel_layout(), ChannelLayout::surround_5_1());
 
         // Custom 24-bit explicit sample rate (e.g. 44101 Hz) in AudioSpecificConfig

@@ -120,7 +120,6 @@ impl Config {
             return false;
         };
         if usize::from(h.frame_length) != frame.len()
-            || (h.num_raw_data_blocks != 1 && !h.protection_absent)
             || (h.object_type, h.sampling_index, h.channel_config)
                 != (
                     self.header.object_type,
@@ -132,10 +131,10 @@ impl Config {
         }
         // A caller may replace a packet payload (even with one of equal size).
         // Reuse a CRC or transport prefix only if it covers the actual output.
-        let Some(prefix) = frame
-            .get(h.header_size()..)
-            .and_then(|body| body.strip_suffix(data))
-        else {
+        let Ok(body) = adts_crc::payload(&h, frame) else {
+            return false;
+        };
+        let Some(prefix) = body.strip_suffix(data) else {
             return false;
         };
         prefix == self.pce || (self.wrote_pce && prefix.is_empty())
@@ -227,6 +226,7 @@ impl Muxer for AdtsMuxer {
                     "expected a complete ADTS frame when AudioSpecificConfig is absent",
                 ));
             }
+            adts_crc::payload(&header, data)?;
         }
         self.sink.write_all(data).map_err(|e| Error::io("adts", &e))
     }

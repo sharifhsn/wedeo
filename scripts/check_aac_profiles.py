@@ -10,6 +10,52 @@ from check_ac3 import run, sample_array
 from check_alac import source
 
 
+def reject_crc(binary, wire, offsets):
+    for index in offsets:
+        damaged = bytearray(wire)
+        damaged[index] ^= 1
+        result = subprocess.run([binary, "inspect", "--verify", "--decoded-proof", "--json", "pipe:0"],
+                                input=damaged, capture_output=True, timeout=10)
+        assert result.returncode and b"CRC mismatch" in result.stderr, (index, result.stderr)
+
+
+def check_protected_groups(binary, ff, root, fixtures):
+    packed = (fixtures / "aac_lc_crc_four.aac").read_bytes()
+    plain = bytearray()
+    checksum_offsets = []
+    offset = 0
+    while offset < len(packed):
+        header = bytearray(packed[offset:offset+7])
+        size = ((header[3] & 3) << 11) | (header[4] << 3) | (header[5] >> 5)
+        assert header[1] & 1 == 0 and header[6] & 3 == 3
+        body = offset + 15
+        ends = [body + int.from_bytes(packed[i:i+2], "big") for i in range(offset+7, body-2, 2)]
+        ends.append(offset + size)
+        checksum_offsets.append(body-1)
+        start = body
+        for end in ends:
+            unit = packed[start:end-2]
+            length = 7 + len(unit)
+            header[1] |= 1
+            header[3] = (header[3] & 252) | (length >> 11)
+            header[4] = (length >> 3) & 255
+            header[5] = ((length & 7) << 5) | (header[5] & 31)
+            header[6] &= 252
+            plain.extend(header + unit)
+            checksum_offsets.append(end-1)
+            start = end
+        offset += size
+    wd = [binary, "ffmpeg", "-y"]
+    args = ["-i", "pipe:0", "-f", "s16le", "-"]
+    expected = run(*wd, *args, data=plain)
+    assert len(expected) == 8192 * 2 and run(*wd, *args, data=packed) == expected
+    assert run(*wd, "-i", "-", "-c:a", "copy", "-f", "adts", "-", data=packed) == packed
+    movie = root / "protected.mp4"
+    run(*wd, "-i", "-", "-c:a", "copy", movie, data=packed)
+    assert run(*ff, "-i", movie, "-f", "s16le", "-") == run(*ff, *args, data=plain)
+    reject_crc(binary, packed, checksum_offsets)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", type=Path, required=True)
@@ -97,9 +143,11 @@ def main():
 
         assert compare(fixtures / "aac_he_no_ps.m4a", "he", 1) == 16060
 
+        check_protected_groups(args.wedeo, ff, root, fixtures)
         protected = fixtures / "aac_he_crc.aac"
         framed = protected.read_bytes()
         assert framed[1] & 1 == 0
+        reject_crc(args.wedeo, framed, [8])
         assert run(*wd, "-i", "-", "-c:a", "copy", "-f", "adts", "-", data=framed) == framed
         compare(protected, "he", 2, pipe=True)
         # Pack real LC blocks using FFprobe's independent byte boundaries.

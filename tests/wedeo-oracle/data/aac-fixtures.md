@@ -11,6 +11,7 @@ produces LC, so encoding on every CI run would miss the other decoding paths.
 | aac_he.m4a, aac_hev2.m4a | FDK AAC 2.0.3 via fdkaac 1.0.6, profiles 5 and 29. Two distinct tone mixtures, 12,345 stereo input frames at 48 kHz, ISO gapless edits. The 24 kHz presentation clock rounds to 12,346 decoded frames. |
 | aac_ld.m4a, aac_eld.m4a | Same source and encoder, profiles 23 and 39 at 64 kb/s. Both present exactly 12,345 frames. |
 | aac_he_crc.aac | Profile 5 ADTS with a protected header and non-default buffer fullness from the same input. |
+| aac_lc_crc_four.aac | First two complete FDK AAC 2.0.3 ADTS transport frames from 48 kHz mono AAC-LC at 64 kb/s with protection and four subframes. The input was 32,037 signed samples of a sine wave, amplitude 14,000 and phase increment 0.15 radians per sample. Each frame has a header CRC, three block positions and four block CRCs. |
 | aac_he_mono.m4a | Profile 5, 40 kb/s, single-channel 48 kHz input with tones at 285 and 7,641 Hz. Its mono core and SBR extension produce a 16,060-frame stereo presentation in FFmpeg. |
 
 The file aac_he_no_ps.m4a carries the same coded packets as aac_he_mono.m4a.
