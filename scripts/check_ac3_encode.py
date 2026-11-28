@@ -102,10 +102,17 @@ def main():
             for ext in ("ac3","mp4","mov","mkv"):
                 ref, own = encode_pair(src, d, ext, ["-b:a","96000"])
                 assert packet_info(own) == packet_info(ref), (n,ext)
-                assert len(read(own)) == len(read(ref)), (n,ext)
+                ref_pcm = read(own)
+                assert len(ref_pcm) == len(read(ref)), (n,ext)
                 decoded = d/"native-readback.wav"
                 run(wd, "ffmpeg", "-y", "-i", own, "-c:a", "pcm_f32le", decoded)
                 expected = 1536*((n+256+1535)//1536) if ext=="ac3" else n
+                if ext == "mkv":
+                    # If CodecDelay and DiscardPadding share a packet, FFmpeg's
+                    # demux layer replaces the latter. Check that interface and
+                    # the independent native short-presentation contract.
+                    assert len(read(decoded)) == len(ref_pcm), (n, "FFmpeg Matroska sample count")
+                    run(wd, "transcode", "-y", "-i", own, "--audio", "pcm_f32le", "-o", decoded)
                 assert len(read(decoded)) == 4*expected, (n, ext, "native sample count")
         # Ordinary RIFF PCM often has a channel count and no speaker mask.
         # Check FFmpeg's layout defaults and the implicit 6.1/7.1 downmix.

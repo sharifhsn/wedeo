@@ -44,6 +44,8 @@ When an AAC edit joins incompatible window lengths, `wedeo ffmpeg` reconstructs 
 
 In the FFmpeg interface, `-an` before `-i` disables audio for that input. For example, `wedeo ffmpeg -an -i camera.mp4 -i narration.wav -map 0:v -map 1:a -c copy narrated.mov` copies the picture and replacement soundtrack. `-vn` follows the same input scoping for video.
 
+For a very short Matroska soundtrack, encoder delay and end padding can refer to the same packet. The FFmpeg interface follows FFmpeg’s initial skip handling. To honor both container trims when extracting the authored samples, use `wedeo transcode -i short.mkv --audio pcm_f32le -o short.wav`.
+
 When copying compressed audio from TS on stdin, input-side `-ss` can retain preceding packets in the output. Place `-ss` after `-i pipe:0` for output-side packet selection.
 
 The source checkout also supports piped input for transcoding. To decode a
