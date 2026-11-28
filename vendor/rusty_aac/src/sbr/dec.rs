@@ -1290,27 +1290,105 @@ fn hf_inverse_filter(
             i1 + x[38][0] * x[39][1] - x[38][1] * x[39][0],
         ];
 
-        let dk = phi22 * phi11 - (phi12[0] * phi12[0] + phi12[1] * phi12[1]) / 1.000_001;
-        let a1 = if dk == 0.0 {
-            [0.0, 0.0]
-        } else {
-            let tr = phi00[0] * phi12[0] - phi00[1] * phi12[1] - phi01[0] * phi11;
-            let ti = phi00[0] * phi12[1] + phi00[1] * phi12[0] - phi01[1] * phi11;
-            [tr / dk, ti / dk]
+        (alpha0[k], alpha1[k]) = solve_predictor(phi00, phi01, phi11, phi12, phi22);
+    }
+}
+
+/// Solve the two-lag predictor from its complex covariance entries.
+fn solve_predictor(phi00: Cpx, phi01: Cpx, phi11: f32, phi12: Cpx, phi22: f32) -> (Cpx, Cpx) {
+    let dk = phi22 * phi11 - (phi12[0] * phi12[0] + phi12[1] * phi12[1]) / 1.000_001;
+    let a1 = if dk == 0.0 {
+        [0.0, 0.0]
+    } else {
+        let tr = phi00[0] * phi12[0] - phi00[1] * phi12[1] - phi01[0] * phi11;
+        let ti = phi00[0] * phi12[1] + phi00[1] * phi12[0] - phi01[1] * phi11;
+        [tr / dk, ti / dk]
+    };
+    let a0 = if phi11 == 0.0 {
+        [0.0, 0.0]
+    } else {
+        let tr = phi00[0] + a1[0] * phi12[0] + a1[1] * phi12[1];
+        let ti = phi00[1] + a1[1] * phi12[0] - a1[0] * phi12[1];
+        [-tr / phi11, -ti / phi11]
+    };
+    if a1[0] * a1[0] + a1[1] * a1[1] >= 16.0 || a0[0] * a0[0] + a0[1] * a0[1] >= 16.0 {
+        ([0.; 2], [0.; 2])
+    } else {
+        (a0, a1)
+    }
+}
+
+/// Accumulate the two real power terms and the four cross-product lanes
+/// separately. Nearly tonal bands can have a near-singular covariance matrix.
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")
+)]
+unsafe fn reference_predictors(
+    precision: crate::he_transform::HePrecision,
+    rows: &[[Cpx; 40]; 32],
+    limit: usize,
+    alpha0: &mut [Cpx; 64],
+    alpha1: &mut [Cpx; 64],
+) {
+    use fearless_simd::{f32x8, prelude::*};
+    // Each lane carries one band through the same ordered recurrence. W points
+    // come in rows of 40; loading two future slots once keeps both lags live.
+    let limit = limit.min(rows.len());
+    for (index, group) in rows.chunks_exact(8).take(limit.div_ceil(8)).enumerate() {
+        let base = index * 8;
+        let take = (limit - base).min(8);
+        let load = |i: usize| {
+            let re = f32x8::from_fn(precision.simd(), |lane| group[lane][i][0]);
+            let im = f32x8::from_fn(precision.simd(), |lane| group[lane][i][1]);
+            (re, im)
         };
-        let a0 = if phi11 == 0.0 {
-            [0.0, 0.0]
-        } else {
-            let tr = phi00[0] + a1[0] * phi12[0] + a1[1] * phi12[1];
-            let ti = phi00[1] + a1[1] * phi12[0] - a1[0] * phi12[1];
-            [-tr / phi11, -ti / phi11]
-        };
-        if a1[0] * a1[0] + a1[1] * a1[1] >= 16.0 || a0[0] * a0[0] + a0[1] * a0[1] >= 16.0 {
-            alpha0[k] = [0.0, 0.0];
-            alpha1[k] = [0.0, 0.0];
-        } else {
-            alpha0[k] = a0;
-            alpha1[k] = a1;
+        let (r0, i0) = load(0);
+        let (r1, i1) = load(1);
+        let (mut re, mut im) = load(2);
+        let (mut next, mut ni) = load(3);
+        let mut power = [r1 * r1, i1 * i1];
+        let mut one = [r1 * re, i1 * im, r1 * im, i1 * re];
+        let mut two = [
+            r0 * re + r1 * next,
+            i0 * im + i1 * ni,
+            r0 * im + r1 * ni,
+            i0 * re + i1 * next,
+        ];
+        for i in 2..38 {
+            let (last, li) = load(i + 2);
+            power[0] += re * re;
+            power[1] += im * im;
+            one[0] += re * next;
+            one[1] += im * ni;
+            one[2] += re * ni;
+            one[3] += im * next;
+            two[0] += re * last;
+            two[1] += im * li;
+            two[2] += re * li;
+            two[3] += im * last;
+            (re, im, next, ni) = (next, ni, last, li);
+        }
+        let phi01 = [two[0] + two[1], two[2] - two[3]];
+        let phi22 = (power[0] + r0 * r0) + (power[1] + i0 * i0);
+        let phi11 = (power[0] + re * re) + (power[1] + im * im);
+        let phi12 = [
+            (one[0] + r0 * r1) + (one[1] + i0 * i1),
+            (one[2] + r0 * i1) - (one[3] + i0 * r1),
+        ];
+        let phi00 = [
+            (one[0] + re * next) + (one[1] + im * ni),
+            (one[2] + re * ni) - (one[3] + im * next),
+        ];
+        for k in base..base + take {
+            let l = k - base;
+            (alpha0[k], alpha1[k]) = solve_predictor(
+                [phi00[0][l], phi00[1][l]],
+                [phi01[0][l], phi01[1][l]],
+                phi11[l],
+                [phi12[0][l], phi12[1][l]],
+                phi22[l],
+            );
         }
     }
 }
@@ -1859,13 +1937,36 @@ pub fn apply(dec: &Decoder, el: &mut Element, ty: u8, n: usize) {
         {
             let d = &mut sbr.data[ch];
             let _prof = crate::prof::scope(crate::prof::Stage::DecSbrAnalysis);
-            qmf_analysis(&el.ch[ch].output[..n], &mut d.ana_buf, &mut d.w[yp], nts);
+            if let Some(precision) = dec.he_precision() {
+                super::qmf::reference_analysis(
+                    precision,
+                    &el.ch[ch].output[..n],
+                    &mut d.ana_buf,
+                    &mut d.w[yp],
+                    nts,
+                );
+            } else {
+                qmf_analysis(&el.ch[ch].output[..n], &mut d.ana_buf, &mut d.w[yp], nts);
+            }
         }
         let prof_hf = crate::prof::scope(crate::prof::Stage::DecSbrHf);
         sbr.lf_gen(&mut wk, ch, yp, nts);
         sbr.data[ch].ypos ^= 1;
         if sbr.start {
-            hf_inverse_filter(&wk.x_low, sbr.k[0], &mut wk.alpha0, &mut wk.alpha1);
+            if let Some(precision) = dec.he_precision() {
+                // SAFETY: the private token witnesses x86-64-v3 dispatch.
+                unsafe {
+                    reference_predictors(
+                        precision,
+                        wk.x_low.as_slice().try_into().expect("32 low bands"),
+                        sbr.k[0],
+                        &mut wk.alpha0,
+                        &mut wk.alpha1,
+                    );
+                }
+            } else {
+                hf_inverse_filter(&wk.x_low, sbr.k[0], &mut wk.alpha0, &mut wk.alpha1);
+            }
             sbr.chirp(ch);
             if sbr.data[ch].bs_num_env > 0 && sbr.hf_gen(&mut wk, ch) {
                 if sbr.mapping(&mut wk, ch) {
@@ -1900,13 +2001,23 @@ pub fn apply(dec: &Decoder, el: &mut Element, ty: u8, n: usize) {
     let outn = if downsampled { n } else { 2 * n };
     for (ch, x) in xs.iter().enumerate().take(out_ch) {
         let _prof = crate::prof::scope(crate::prof::Stage::DecSbrSynthesis);
-        qmf_synthesis(
-            &mut el.ch[ch].output[..outn],
-            x,
-            &mut sbr.data[ch].syn_v,
-            nts,
-            downsampled,
-        );
+        if let Some(precision) = dec.he_precision().filter(|_| !downsampled) {
+            super::qmf::reference_synthesis(
+                precision,
+                &mut el.ch[ch].output[..outn],
+                x,
+                &mut sbr.data[ch].syn_v,
+                nts,
+            );
+        } else {
+            qmf_synthesis(
+                &mut el.ch[ch].output[..outn],
+                x,
+                &mut sbr.data[ch].syn_v,
+                nts,
+                downsampled,
+            );
+        }
     }
     sbr.xs = Some(xs);
 }

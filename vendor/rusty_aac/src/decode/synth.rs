@@ -321,17 +321,47 @@ fn irregular_overlap(
     }
 }
 
+/// FFmpeg generates the sine half-window with sinf on a rounded angle.
+fn reference_he_windows() -> &'static Windows {
+    static WINDOWS: std::sync::OnceLock<Windows> = std::sync::OnceLock::new();
+    WINDOWS.get_or_init(|| {
+        fn sine(len: usize) -> Vec<f32> {
+            let step = std::f64::consts::PI / (2 * len) as f64;
+            (0..len)
+                .map(|i| ((step * (i as f64 + 0.5)) as f32).sin())
+                .collect()
+        }
+        Windows {
+            ffmpeg_overlap: true,
+            long_sine: sine(1024),
+            short_sine: sine(128),
+            long_kbd: dsp::kbd_window(2048, 4.)[..1024].to_vec(),
+            short_kbd: dsp::kbd_window(256, 6.)[..128].to_vec(),
+        }
+    })
+}
+
 /// GA synthesis for frame length `L` (1024 or 960). `buf` (len `L`) receives the
 /// half IMDCT (reused by LTP), `out` (len `L`) the PCM, `saved` (len `L/2`) is
 /// the overlap state.
 pub fn imdct_and_window(
     w: &Windows,
+    he: Option<crate::he_transform::HePrecision>,
     l: usize,
     s: &SynthIn,
     buf: &mut [f32],
     saved: &mut [f32],
     out: &mut [f32],
 ) {
+    let w = if he.is_some() {
+        reference_he_windows()
+    } else {
+        w
+    };
+    let imdct = |spec: &[f32], out: &mut [f32]| match he {
+        Some(precision) => precision.core(spec, out),
+        None => dsp::imdct_half(spec, out, OUT_NORM),
+    };
     let sh = l / 8; // short transform length (128/120)
     let hs = sh / 2;
     let ov = l / 2 - hs; // 448 / 420
@@ -343,14 +373,13 @@ pub fn imdct_and_window(
         for i in 0..8 {
             // Coefficients are laid out at a stride of 128 per window even when
             // the short transform is 120 long.
-            dsp::imdct_half(
+            imdct(
                 &s.coeffs[i * 128..i * 128 + sh],
                 &mut buf[i * sh..(i + 1) * sh],
-                OUT_NORM,
             );
         }
     } else {
-        dsp::imdct_half(&s.coeffs[..l], &mut buf[..l], OUT_NORM);
+        imdct(&s.coeffs[..l], &mut buf[..l]);
     }
 
     // Short-window scratch: a stack array (sh <= 128), not a zeroed heap `vec!`
@@ -719,7 +748,7 @@ mod iso_filterbank {
                                 kbd: prev_kbd,
                                 prev_kbd,
                             };
-                            imdct_and_window(&w, l, &sa, &mut buf, &mut saved, &mut out);
+                            imdct_and_window(&w, None, l, &sa, &mut buf, &mut saved, &mut out);
                             let sb = SynthIn {
                                 coeffs: &cb,
                                 seq: cur,
@@ -727,7 +756,7 @@ mod iso_filterbank {
                                 kbd,
                                 prev_kbd,
                             };
-                            imdct_and_window(&w, l, &sb, &mut buf, &mut saved, &mut out);
+                            imdct_and_window(&w, None, l, &sb, &mut buf, &mut saved, &mut out);
 
                             let za = frame_time(&ca, l, prev, prev_kbd, prev_kbd);
                             let zb = frame_time(&cb, l, cur, kbd, prev_kbd);

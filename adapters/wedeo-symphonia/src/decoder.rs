@@ -933,7 +933,7 @@ impl DecoderFactory for SymphoniaDecoderFactory {
         }
         let mut decoder = SymphoniaDecoderWrapper::new(track, ctx)?;
         if let Backend::Aac(aac) = &mut decoder.inner {
-            aac.use_ffmpeg_overlap();
+            aac.use_ffmpeg_compatibility();
         }
         Ok(Box::new(decoder))
     }

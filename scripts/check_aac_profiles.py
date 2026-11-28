@@ -65,6 +65,14 @@ def main():
     wd = [args.wedeo, "ffmpeg", "-y"]
     fixtures = Path(__file__).resolve().parents[1] / "tests/wedeo-oracle/data"
 
+    # HE prediction amplifies CPU-specific rounding. Qualify the exact x86
+    # transform dispatch that the native compatibility mode implements.
+    trace = subprocess.run([args.oracle, "-loglevel", "debug", "-threads", "1", "-i",
+                            fixtures / "aac_he.m4a", "-f", "f32le", "-"],
+                           capture_output=True, check=True, timeout=10).stderr
+    strict_he = (b"mdct_inv_float_avx2 - type: mdct_float, len: 1024," in trace
+                 and b"fft_sr_asm_float_fma3 - type: fft_float, len: 512," in trace)
+
     def read(path):
         return sample_array("h", run(*ff, "-i", path, "-map", "0:a:0", "-f", "s16le", "-"))
 
@@ -89,6 +97,9 @@ def main():
             assert (int(info["sample_rate"]), info["channels"]) == (48000, channels)
             assert len(actual) == len(expected) and max(expected) > 1000, (path, len(actual), len(expected))
             peak = max(abs(a-b) for a, b in zip(actual, expected))
+            if strict_he or profile not in ("he", "hev2"):
+                assert peak <= 1, (path, profile, peak)
+                return len(actual)//channels
             for ch in range(channels):
                 reference, result = expected[ch::channels], actual[ch::channels]
                 power = sum(v*v for v in reference)
@@ -96,10 +107,8 @@ def main():
                 score = 10*math.log10(power/noise) if noise else math.inf
                 if profile == "he":
                     assert score > 64 and peak <= 27, (path, ch, score, peak)
-                elif profile == "hev2":
-                    assert score > 77 and peak <= 2, (path, ch, score, peak)
                 else:
-                    assert peak <= 1, (path, ch, score, peak)
+                    assert score > 77 and peak <= 2, (path, ch, score, peak)
             return len(actual)//channels
 
         for profile in ("main", "ltp"):

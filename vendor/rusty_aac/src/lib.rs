@@ -3,7 +3,7 @@
 //!
 //! Extracted from (and the engine of) the
 //! [`remade_ffmpeg_rs`](https://github.com/Remade-With-Rust/remade_ffmpeg_rs)
-//! project. The crate has **zero dependencies**.
+//! project. Wedeo uses Fearless SIMD for reference-compatible HE-AAC decoding.
 //!
 //! - **Decoder**: the MPEG-4 AAC family short of USAC — LC, Main (prediction),
 //!   LTP, HE-AAC v1 (SBR) and v2 (Parametric Stereo), ER AAC-LC/LTP, AAC-LD and
@@ -34,6 +34,7 @@ pub mod decode;
 mod dsp;
 pub mod encode;
 mod error;
+mod he_transform;
 mod huffman;
 mod ics;
 /// The quality lab (feature `lab`): deterministic corpus, the NMR metric, and the

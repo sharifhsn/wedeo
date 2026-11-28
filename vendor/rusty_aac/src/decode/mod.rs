@@ -104,6 +104,7 @@ pub struct Decoder {
     cfg: StreamConfig,
     syntax: Syntax,
     windows: synth::Windows,
+    he_precision: Option<crate::he_transform::HePrecision>,
     ld_sine: Vec<f32>,
     ld_low_overlap: Vec<f32>,
     elements: Vec<Vec<Option<Box<Element>>>>,
@@ -132,6 +133,21 @@ impl Decoder {
     /// By default each half uses its own ISO window.
     pub fn set_ffmpeg_overlap(&mut self, enabled: bool) {
         self.windows.ffmpeg_overlap = enabled;
+    }
+
+    /// Select reference-compatible AAC windowing and HE-AAC arithmetic.
+    pub fn set_ffmpeg_compatibility(&mut self, enabled: bool) {
+        self.set_ffmpeg_overlap(enabled);
+        self.he_precision = if enabled {
+            crate::he_transform::HePrecision::detect()
+        } else {
+            None
+        };
+    }
+
+    pub(crate) fn he_precision(&self) -> Option<crate::he_transform::HePrecision> {
+        self.he_precision
+            .filter(|_| self.syntax.frame_len == 1024 && self.sbr_active())
     }
 
     /// A plain AAC-LC decoder at `sample_rate` (layout learned from the stream).
@@ -200,6 +216,7 @@ impl Decoder {
         let win_len = if fl <= 512 { 1024 } else { fl };
         let mut d = Self {
             windows: synth::Windows::new(win_len),
+            he_precision: None,
             ld_sine: crate::dsp::sine_window(2 * fl)[..fl].to_vec(),
             ld_low_overlap: crate::dsp::sine_window(2 * (fl / 4))[..fl / 4].to_vec(),
             syntax,
@@ -1126,6 +1143,7 @@ impl Decoder {
                 };
                 synth::imdct_and_window(
                     &self.windows,
+                    self.he_precision(),
                     n,
                     &si,
                     &mut self.buf,

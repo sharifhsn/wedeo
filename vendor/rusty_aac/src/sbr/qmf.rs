@@ -82,6 +82,69 @@ pub(super) fn qmf_analysis(input: &[f32], buf: &mut [f32], w: &mut [[Cpx; 32]; 3
     buf.copy_within(ns..ns + 288, 0);
 }
 
+/// 32-band analysis with a windowed fold followed by a 64-point half IMDCT.
+/// The paired sums preserve the rounding of the five polyphase components.
+pub(super) fn reference_analysis(
+    precision: crate::he_transform::HePrecision,
+    input: &[f32],
+    history: &mut [f32],
+    bands: &mut [[Cpx; 32]; 32],
+    nts: usize,
+) {
+    // SAFETY: HePrecision is private to validated x86-64-v3 dispatch.
+    unsafe { analyze_grouped(precision, input, history, bands, nts) }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")
+)]
+unsafe fn analyze_grouped(
+    precision: crate::he_transform::HePrecision,
+    input: &[f32],
+    history: &mut [f32],
+    bands: &mut [[Cpx; 32]; 32],
+    nts: usize,
+) {
+    let window: &[f32; 320] = plans().ds_win.as_slice().try_into().unwrap();
+    let ns = 64 * nts;
+    for v in &mut history[..288] {
+        *v *= 1. / 32768.;
+    }
+    history[288..288 + ns].copy_from_slice(&input[..ns]);
+    // A 1024-sample core always produces 32 slots, grouped eight at a time.
+    for (group, slots) in bands[..2 * nts].chunks_exact_mut(8).enumerate() {
+        let mut spectrum = [precision.zeros(); 64];
+        for lane in 0..8 {
+            let start = (group * 8 + lane) * 32;
+            let block: &[f32; 320] = history[start..start + 320].try_into().unwrap();
+            let mut fold = [0.; 64];
+            for (k, value) in fold.iter_mut().enumerate() {
+                let product = |i: usize| window[i] * block[319 - i];
+                *value = ((product(k) + product(k + 128)) + product(k + 256))
+                    + (product(k + 64) + product(k + 192));
+            }
+            spectrum[0][lane] = fold[0];
+            for k in 1..32 {
+                spectrum[2 * k][lane] = -fold[64 - k];
+            }
+            for k in 0..32 {
+                spectrum[2 * k + 1][lane] = fold[k + 1];
+            }
+        }
+        let mut half = [precision.zeros(); 64];
+        precision.analysis(&spectrum, &mut half);
+        for (lane, slot) in slots.iter_mut().enumerate() {
+            for (k, band) in slot.iter_mut().enumerate() {
+                *band = [-half[63 - k][lane], half[k][lane]];
+            }
+        }
+    }
+    for i in 0..288 {
+        history[i] = history[ns + i] * 32768.;
+    }
+}
+
 /// The analysis post-twiddle, `out[k] = a[k]·ana_post[k]` for the 32 bands.
 #[inline]
 fn ana_post(p: &Plans, a: &[Cpx; 64], out: &mut [Cpx; 32]) {
@@ -344,15 +407,7 @@ pub(super) fn qmf_synthesis(
     let mut v64 = [0f32; 128];
     let mut scratch = [[0f32; 2]; 32];
     for (l, slot) in xs.iter().enumerate().take(2 * nts) {
-        if v.off < vlen {
-            // Wrap: keep the newest span − vlen samples at the far end.
-            let keep = span - vlen;
-            let len = v.buf.len();
-            v.buf.copy_within(v.off..v.off + keep, len - keep);
-            v.off = len - keep;
-        }
-        v.off -= vlen;
-        let off = v.off;
+        let off = v.advance(vlen, span);
         split_slot(p, &slot[..bands], &mut xr, &mut xi);
         p.dct64.dct4(&xr, &mut s0, &mut scratch);
         p.dct64.dct4(&xi, &mut s1, &mut scratch);
@@ -373,6 +428,68 @@ pub(super) fn qmf_synthesis(
             &v.buf[off..off + span],
             &win[..10 * bands],
         );
+    }
+}
+
+/// Four complex slots supply eight independent real inverse transforms.
+/// Keep history on the same scale as the ordinary bank so a decoder reset
+/// or a change of synthesis mode does not reinterpret retained samples.
+pub(super) fn reference_synthesis(
+    precision: crate::he_transform::HePrecision,
+    out: &mut [f32],
+    xs: &[[Cpx; 64]],
+    history: &mut QmfSynthState,
+    nts: usize,
+) {
+    // SAFETY: HePrecision witnesses the selected SIMD level.
+    unsafe { synthesize_grouped(precision, out, xs, history, nts) }
+}
+
+#[cfg_attr(
+    target_arch = "x86_64",
+    target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")
+)]
+unsafe fn synthesize_grouped(
+    precision: crate::he_transform::HePrecision,
+    out: &mut [f32],
+    xs: &[[Cpx; 64]],
+    history: &mut QmfSynthState,
+    nts: usize,
+) {
+    use fearless_simd::{f32x8, prelude::*};
+    for (slots, pcm) in xs[..2 * nts]
+        .chunks_exact(4)
+        .zip(out.chunks_exact_mut(4 * 64))
+    {
+        let mut spectrum = [precision.zeros(); 64];
+        for (i, slot) in slots.iter().enumerate() {
+            for (k, &[re, im]) in slot.iter().enumerate() {
+                spectrum[k][2 * i] = re;
+                spectrum[k][2 * i + 1] = if k % 2 == 0 { im } else { -im };
+            }
+        }
+        let mut half = [precision.zeros(); 64];
+        precision.synthesis(&spectrum, &mut half);
+        for (i, block) in pcm.chunks_exact_mut(64).enumerate() {
+            let off = history.advance(128, 1280);
+            let v = &mut history.buf[off..off + 1280];
+            for k in 0..64 {
+                let a = half[k][2 * i + 1];
+                let b = half[63 - k][2 * i];
+                v[k] = (a - b) * 32768.;
+                v[127 - k] = (a + b) * 32768.;
+            }
+            for (chunk, dst) in block.chunks_exact_mut(8).enumerate() {
+                let j = 8 * chunk;
+                let load = |a: &[f32], k: usize| f32x8::from_slice(precision.simd(), &a[k..k + 8]);
+                let mut sum = load(v, j) * load(&QMF_WINDOW, j);
+                for (tap, index) in [3, 4, 7, 8, 11, 12, 15, 16, 19].into_iter().enumerate() {
+                    sum =
+                        load(v, 64 * index + j).mul_add(load(&QMF_WINDOW, 64 * (tap + 1) + j), sum);
+                }
+                dst.copy_from_slice((sum * (1. / 32768.)).as_slice());
+            }
+        }
     }
 }
 
@@ -534,6 +651,18 @@ pub(super) struct QmfSynthState {
 }
 
 impl QmfSynthState {
+    fn advance(&mut self, vlen: usize, span: usize) -> usize {
+        if self.off < vlen {
+            // Wrap: keep the newest span − vlen samples at the far end.
+            let keep = span - vlen;
+            let len = self.buf.len();
+            self.buf.copy_within(self.off..self.off + keep, len - keep);
+            self.off = len - keep;
+        }
+        self.off -= vlen;
+        self.off
+    }
+
     pub(super) fn new() -> Self {
         let len = 1280 + 32 * 128;
         Self {
