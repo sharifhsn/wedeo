@@ -42,6 +42,8 @@ pub enum FfmpegAction {
 pub struct FfmpegInputSpec {
     pub(crate) clock: crate::input_clock::InputClock,
     pub layouts: LayoutOptions,
+    pub no_audio: bool,
+    pub no_video: bool,
     pub path: String,
     pub ss: Option<f64>,
     pub t: Option<f64>,
@@ -126,8 +128,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             "-encoders" => return Ok(FfmpegAction::ListEncoders),
             "-y" => overwrite = true,
             "-n" => overwrite = false,
-            "-vn" => video_disabled = true,
-            "-an" => audio_disabled = true,
+            "-vn" | "-novn" => video_disabled = arg == "-vn",
+            "-an" | "-noan" => audio_disabled = arg == "-an",
             // Common boolean (0-arg) flags passed by yt-dlp / FFmpeg scripts.
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
             | "-nostats" | "-shortest" | "-fix_sub_duration" | "-bitexact" | "-accurate_seek"
@@ -223,6 +225,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     channels.take(),
                     input_layouts.last_declared(),
                 );
+                let no_audio = std::mem::take(&mut audio_disabled);
+                let no_video = std::mem::take(&mut video_disabled);
                 if raw.is_none()
                     && let Some(meta) = try_parse_ffmetadata1(&path)
                 {
@@ -231,6 +235,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 } else {
                     inputs.push(FfmpegInputSpec {
                         layouts: input_layouts,
+                        no_audio,
+                        no_video,
                         clock: InputClock {
                             raw,
                             keep_origin: false,
@@ -505,26 +511,11 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         video_disabled = true;
         audio_codec.get_or_insert_with(|| raw.codec().name().to_owned());
     }
-    let mut complex = if let Some(text) = graph {
-        if audio_disabled {
-            return Err(Error::unsupported(
-                "ffmpeg",
-                "audio graph output requires an encoded audio stream and its own output map",
-            ));
-        }
-        Some(Box::new(crate::complex_audio::Request {
-            inputs: inputs.clone(),
-            graph: Some(text),
-            mapped: mapped_labels,
-            physical: std::mem::take(&mut maps),
-        }))
-    } else {
-        None
-    };
-    // A mux-only graph is sufficient for an unfiltered multi-input copy.
-    // An encoder, a time window or a simple per-track filter requires the
-    // regular transcode graph, even when more than one input is open.
-    if inputs.len() > 1 && complex.is_none() {
+    // An input mask is resolved against original stream indices, before
+    // choosing a winner, mapping packets or binding filter pads.
+    let mut needs_graph =
+        graph.is_some() || inputs.iter().any(|input| input.no_audio || input.no_video);
+    if inputs.len() > 1 && !needs_graph {
         let transform = video_codec.as_deref().is_some_and(|c| c != "copy")
             || audio_codec.as_deref().is_some_and(|c| c != "copy")
             || frames_video.is_some()
@@ -548,20 +539,20 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     || k.split(':').next() == Some("aac_rc")
             });
         let output_format = crate::ops::resolve_muxer_name(reg, &out_path, format.as_deref())?;
-        if crate::stream_map::single_audio_output(&output_format)
+        needs_graph = crate::stream_map::single_audio_output(&output_format)
             || raw_output.is_some()
             || transform
             || layouts.specified()
-            || inputs.iter().any(|i| i.layouts.specified())
-        {
-            complex = Some(Box::new(crate::complex_audio::Request {
-                inputs: inputs.clone(),
-                graph: None,
-                mapped: Vec::new(),
-                physical: std::mem::take(&mut maps),
-            }));
-        }
+            || inputs.iter().any(|i| i.layouts.specified());
     }
+    let complex = needs_graph.then(|| {
+        Box::new(crate::complex_audio::Request {
+            inputs: inputs.clone(),
+            graph,
+            mapped: mapped_labels,
+            physical: std::mem::take(&mut maps),
+        })
+    });
     if inputs.len() > 1 && complex.is_none() {
         let mut mux = MuxReq::new(out_path);
         mux.format = format;

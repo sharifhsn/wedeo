@@ -159,11 +159,15 @@ impl Plan {
         Ok(plan)
     }
 
-    pub fn bind_inputs(&mut self, headers: &[ContainerHeader]) -> Result<()> {
+    pub fn bind_inputs(
+        &mut self,
+        headers: &[ContainerHeader],
+        inputs: &[FfmpegInputSpec],
+    ) -> Result<()> {
         let mut unused = BTreeSet::new();
         for (i, header) in headers.iter().enumerate() {
             for (p, track) in header.tracks.iter().enumerate() {
-                if track.params.audio().is_some() {
+                if !inputs[i].no_audio && track.params.audio().is_some() {
                     unused.insert((i, p));
                 }
             }
@@ -175,6 +179,11 @@ impl Plan {
                         Input::Pad(pad)
                     } else {
                         let (i, p) = port(name, headers)?;
+                        if inputs[i].no_audio {
+                            return Err(bad(format!(
+                                "cannot decode disabled audio input [{name}]"
+                            )));
+                        }
                         unused.remove(&(i, p));
                         Input::Track(i, p)
                     };

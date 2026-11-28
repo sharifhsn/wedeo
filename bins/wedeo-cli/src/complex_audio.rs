@@ -404,7 +404,7 @@ pub fn build(
         headers.push(header);
         demuxers.push(demux);
     }
-    plan.bind_inputs(&headers)?;
+    plan.bind_inputs(&headers, &spec.inputs)?;
     let mut outputs: Vec<_> = plan.implicit.drain(..).map(|pad| (0, pad)).collect();
     for (position, label) in &spec.mapped {
         let pad = plan
@@ -414,14 +414,26 @@ pub fn build(
         outputs.push((*position, *pad));
     }
     let mut physical =
-        crate::stream_map::ordered(&spec.physical, headers.iter())?.unwrap_or_else(|| {
+        crate::stream_map::ordered_enabled(&spec.physical, headers.iter(), |file, t| {
+            match t.params.media_type() {
+                MediaType::Audio => !spec.inputs[file].no_audio,
+                MediaType::Video => !spec.inputs[file].no_video,
+                _ => true,
+            }
+        })?
+        .unwrap_or_else(|| {
             if spec.graph.is_some() {
                 Vec::new()
             } else if crate::stream_map::single_audio_output(out_fmt) {
-                crate::stream_map::best_audio(&headers)
-                    .map(|(file, port)| (0, file, port))
-                    .into_iter()
-                    .collect()
+                crate::stream_map::best_audio(
+                    headers
+                        .iter()
+                        .enumerate()
+                        .filter(|(i, _)| !spec.inputs[*i].no_audio),
+                )
+                .map(|(file, port)| (0, file, port))
+                .into_iter()
+                .collect()
             } else {
                 headers
                     .iter()
@@ -432,8 +444,8 @@ pub fn build(
         });
     physical.retain(
         |&(_, i, p)| match headers[i].tracks[p].params.media_type() {
-            MediaType::Video => !req.no_video,
-            MediaType::Audio => !req.no_audio,
+            MediaType::Video => !req.no_video && !spec.inputs[i].no_video,
+            MediaType::Audio => !req.no_audio && !spec.inputs[i].no_audio,
             _ => true,
         },
     );

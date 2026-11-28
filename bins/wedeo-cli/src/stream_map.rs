@@ -24,12 +24,11 @@ pub(crate) fn single_audio_output(format: &str) -> bool {
 /// Prefer streams with packet data. FFmpeg uses DEFAULT to break ties within
 /// an input before comparing channel counts across files. Earlier indices win ties.
 pub(crate) fn best_audio<'a>(
-    headers: impl IntoIterator<Item = &'a ContainerHeader>,
+    headers: impl IntoIterator<Item = (usize, &'a ContainerHeader)>,
 ) -> Option<(usize, usize)> {
     use std::cmp::Reverse;
     headers
         .into_iter()
-        .enumerate()
         .filter_map(|(file, header)| {
             header
                 .tracks
@@ -147,6 +146,14 @@ pub(crate) fn ordered<'a>(
     rules: &[Rule],
     headers: impl IntoIterator<Item = &'a ContainerHeader>,
 ) -> Result<Option<Vec<(usize, usize, usize)>>> {
+    ordered_enabled(rules, headers, |_, _| true)
+}
+
+pub(crate) fn ordered_enabled<'a>(
+    rules: &[Rule],
+    headers: impl IntoIterator<Item = &'a ContainerHeader>,
+    enabled: impl Fn(usize, &TrackDescriptor) -> bool,
+) -> Result<Option<Vec<(usize, usize, usize)>>> {
     if rules.is_empty() {
         return Ok(None);
     }
@@ -163,19 +170,29 @@ pub(crate) fn ordered<'a>(
             .enumerate()
             .filter(|(_, t)| rule.matches(t))
             .map(|(i, _)| (rule.input, i));
-        let selection: Vec<_> = if let Some(index) = rule.index {
+        let mut selection: Vec<_> = if let Some(index) = rule.index {
             candidates.nth(index).into_iter().collect()
         } else {
             candidates.collect()
         };
         if rule.remove {
-            let before = out.len();
+            // A negative map operates on preceding output mappings. FFmpeg
+            // accepts a no-op removal when a preceding map exists.
             out.retain(|&(_, i, p)| !selection.contains(&(i, p)));
-            if out.len() != before {
-                matched = true;
+            if matched {
                 continue;
             }
         } else if !selection.is_empty() {
+            selection.retain(|&(file, port)| enabled(file, &header.tracks[port]));
+            if selection.is_empty() {
+                if rule.optional {
+                    continue;
+                }
+                return Err(Error::not_found(
+                    "ffmpeg",
+                    format!("stream map '{}' matches disabled streams", rule.original),
+                ));
+            }
             matched = true;
             out.extend(selection.into_iter().map(|(i, p)| (position, i, p)));
             continue;

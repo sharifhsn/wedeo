@@ -4340,7 +4340,7 @@ fn transcode_tracks(
             out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(out_fmt).is_some()
         };
         if automatic && single_audio {
-            crate::stream_map::best_audio([in_hdr])
+            crate::stream_map::best_audio([(0, in_hdr)])
                 .into_iter()
                 .collect()
         } else {
@@ -4358,7 +4358,9 @@ fn transcode_tracks(
             MediaType::Video if !req.no_video => {
                 req.preserve_all || !std::mem::replace(&mut seen_video, true)
             }
-            MediaType::Audio if !req.no_audio => {
+            // Physical graph ports have already honored output -an. Mapped
+            // filter pads are emitted independently of that output switch.
+            MediaType::Audio if !req.no_audio || req.input_graph.is_some() => {
                 !automatic || req.preserve_all || !std::mem::replace(&mut seen_audio, true)
             }
             MediaType::Subtitle => true,

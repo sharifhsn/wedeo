@@ -174,6 +174,23 @@ def check_soundtrack_selection(cli, root, oracle):
         for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
             run(*tool, "-y", *inputs, "-f", "flac", got)
             assert pcm(got, 0) == expected, (tool, inputs)
+    # A disable switch belongs to the next input or output. Preserve source
+    # indices so that an explicit map of a disabled input fails precisely.
+    muted = ["-an", "-i", first, "-i", second]
+    for inputs, mapping, expected in [
+        (muted, [], pcm(second, 0)),
+        (["-i", first, "-an", "-i", second], [], pcm(first, 0)),
+        (muted, ["-map", "0:a?"], pcm(second, 0)),
+        (muted, ["-filter_complex", "anull"], pcm(second, 0)),
+        (muted, ["-filter_complex", "[1:a]anull[voice]", "-map", "[voice]", "-an"], pcm(second, 0)),
+    ]:
+        for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
+            raw = subprocess.check_output([*tool, *inputs, *mapping, "-f", "s16le", "-"])
+            assert raw == expected, (tool, inputs, mapping)
+    for mapping in (["-map", "0:a"], ["-filter_complex", "[0:a]anull[voice]", "-map", "[voice]"]):
+        for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
+            result = subprocess.run([*tool, *muted, *mapping, "-f", "s16le", "-"], capture_output=True)
+            assert result.returncode and not result.stdout and b"disabled" in result.stderr, (tool, mapping)
     print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 
