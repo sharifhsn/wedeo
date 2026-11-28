@@ -80,6 +80,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     // Input-scoped pending options (before -i)
     let mut layouts = LayoutOptions::default();
     let mut offset_us = None;
+    let mut dts_delta_threshold_us = None;
     let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
     let mut start_at_zero = false;
@@ -157,6 +158,16 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                         Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
                     })?;
             }
+            "-dts_delta_threshold" => {
+                let seconds = next_arg(args, &mut i, arg)?
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| {
+                        Error::invalid_argument("ffmpeg", "invalid DTS discontinuity threshold")
+                    })?;
+                dts_delta_threshold_us = Some((f64::from(seconds) * 1_000_000.).floor() as i64);
+            }
             "-copyts" => copy_ts = true,
             "-start_at_zero" => start_at_zero = true,
             "-itsoffset" => {
@@ -226,6 +237,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                             copy_ts: false,
                             seek_us: None,
                             offset_us: offset,
+                            dts_delta_threshold_us: None,
                         },
                         path,
                         ss: pending_in_ss.take(),
@@ -468,6 +480,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
     for input in &mut inputs {
         input.clock.keep_origin = copy_ts && !start_at_zero;
         input.clock.copy_ts = copy_ts;
+        input.clock.dts_delta_threshold_us = dts_delta_threshold_us;
         input.clock.seek_us = input.ss.map(|s| (s * 1_000_000.0).round() as i64);
     }
     let (out_ss, out_t, out_to) = (pending_in_ss, pending_in_t, pending_in_to);

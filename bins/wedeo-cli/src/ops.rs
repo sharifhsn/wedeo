@@ -2419,7 +2419,14 @@ fn build_transcode_graph(
                     remap.max_packets = req.frames_video;
                     if let Some(clip) = trim_clip {
                         clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, src.format, req);
+                        remap.clip_copy(
+                            clip,
+                            &mut out_track,
+                            ffmpeg_output_clip,
+                            src.format,
+                            &out_fmt,
+                            req,
+                        );
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -2591,7 +2598,14 @@ fn build_transcode_graph(
                     remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
                     if let Some(clip) = trim_clip {
                         clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, src.format, req);
+                        remap.clip_copy(
+                            clip,
+                            &mut out_track,
+                            ffmpeg_output_clip,
+                            src.format,
+                            &out_fmt,
+                            req,
+                        );
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -4461,6 +4475,8 @@ struct CopyWindow {
     decoder_delay: i64,
     ended: bool,
     last_output: Timestamp,
+    mux_time_base: Rational,
+    exit_on_error: bool,
 }
 impl CopyWindow {
     fn select(&mut self, pkt: &mut Packet, started: bool) -> Result<bool> {
@@ -4522,23 +4538,32 @@ impl CopyWindow {
         pkt.dts = Timestamp::new(dts.saturating_sub(origin));
         // Replayed edit preroll may run backwards. ffmpeg_mux advances
         // nonmonotonic DTS by one output tick after making the cut.
-        if let Some(last) = self
-            .last_output
-            .rescale(self.time_base, tb, wedeo::core::Rounding::NearInf)
-            .get()
-            && pkt.dts.raw() <= last
+        let mux_dts = pkt.dts.rescale(tb, self.mux_time_base, Rounding::NearInf);
+        if let Some(last) = self.last_output.get()
+            && mux_dts.raw() <= last
         {
+            if self.exit_on_error {
+                return Err(Error::invalid_data("copy clip", "non-monotonic output DTS"));
+            }
             let next = last
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid_data("copy clip", "DTS overflow"))?;
-            if pkt.pts.raw() >= pkt.dts.raw() {
-                pkt.pts = Timestamp::new(pkt.pts.raw().max(next));
-            }
+            let pts = pkt
+                .pts
+                .rescale(tb, self.mux_time_base, Rounding::NearInf)
+                .raw();
+            pkt.pts = Timestamp::new(if pts >= mux_dts.raw() {
+                pts.max(next)
+            } else {
+                pts
+            });
             pkt.dts = Timestamp::new(next);
+            pkt.duration = rescale_q(pkt.duration, tb, self.mux_time_base);
+            pkt.time_base = self.mux_time_base;
+            self.last_output = pkt.dts;
+        } else {
+            self.last_output = mux_dts;
         }
-        self.last_output = pkt
-            .dts
-            .rescale(tb, self.time_base, wedeo::core::Rounding::NearInf);
         Ok(true)
     }
 }
@@ -4593,6 +4618,7 @@ impl PacketTransformNode {
         track: &mut TrackDescriptor,
         ffmpeg: bool,
         format: &str,
+        output_format: &str,
         req: &TranscodeReq,
     ) {
         self.trim = Some((clip, true));
@@ -4634,6 +4660,13 @@ impl PacketTransformNode {
                 reorder: vec![None; reorder],
                 decoder_delay,
                 last_output: Timestamp::NONE,
+                mux_time_base: track
+                    .params
+                    .audio()
+                    .filter(|a| a.sample_rate != 0 && matches!(output_format, "mov" | "mp4"))
+                    .map_or(track.time_base, |a| Rational::new(1, a.sample_rate as i32)),
+                exit_on_error: matches!(output_format, "mov" | "mp4")
+                    && req.pcm_errors.is_some_and(|e| e.exit_on_error),
                 ended: false,
             });
             // The selected packets now carry presentation timestamps. The

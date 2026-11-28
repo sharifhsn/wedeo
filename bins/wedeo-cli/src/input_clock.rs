@@ -1,4 +1,5 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
+mod transport;
 use wedeo::core::*;
 
 use wedeo::formats::wav::raw_pcm::RawPcm;
@@ -59,6 +60,7 @@ pub(crate) struct InputClock {
     pub copy_ts: bool,
     pub seek_us: Option<i64>,
     pub offset_us: i64,
+    pub dts_delta_threshold_us: Option<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +254,17 @@ pub(crate) fn recording_trim(
                 self.finished = Some(true);
                 return Ok(None);
             }
+            if self.finished.is_some()
+                && let Some(pts) = block.pts.get()
+                && pts < self.trim.range.rescale(block.time_base).start.raw()
+            {
+                // Duration-only atrim has an upper bound relative to the
+                // first sample. A later backwards timestamp has no lower bound.
+                let mut until = self.trim.clone();
+                until.range = until.range.rescale(block.time_base);
+                until.range.start = Timestamp::new(pts);
+                return until.process(block, pool);
+            }
             self.trim.process(block, pool)
         }
     }
@@ -348,19 +361,19 @@ impl InputClock {
             .unwrap_or(0);
         // ffmpeg_opt.c:correct_input_start_times uses enabled streams for
         // discontinuous inputs. The physical seek still uses the file origin.
-        let selected_start = if source.format_name == "mpegts" {
-            selected
-                .filter_map(|i| source.tracks.get(i))
-                .filter_map(|t| {
-                    t.start_time
-                        .rescale(t.time_base, TIME_BASE_Q, Rounding::NearInf)
-                        .get()
-                })
-                .min()
-                .unwrap_or(origin)
-        } else {
-            origin
-        };
+        let transport = (source.format_name == "mpegts").then(|| {
+            transport::TransportClock::new(
+                source,
+                selected,
+                self.dts_delta_threshold_us.unwrap_or(10_000_000),
+                self.copy_ts,
+                self.decoder_origin_us(),
+            )
+        });
+        let selected_start = transport
+            .as_ref()
+            .and_then(|clock| clock.start_us)
+            .unwrap_or(origin);
         let base = if self.keep_origin {
             0
         } else if self.copy_ts {
@@ -469,7 +482,7 @@ impl InputClock {
                 shifts.push((track.id, shift, track.time_base));
             }
         }
-        if offset == 0 && shifts.is_empty() {
+        if offset == 0 && shifts.is_empty() && transport.is_none() {
             return Ok(demux);
         }
         header.start_time = header
@@ -486,10 +499,12 @@ impl InputClock {
             header,
             offset,
             shifts,
+            transport,
         }))
     }
 }
 struct Shifted {
+    transport: Option<transport::TransportClock>,
     demux: Box<dyn Demuxer>,
     header: ContainerHeader,
     offset: i64,
@@ -536,6 +551,11 @@ impl Demuxer for Shifted {
                 }
             }
         }
+        if let (Some(clock), RecvStatus::Ready(DemuxItem::Packet(p))) =
+            (&mut self.transport, &mut status)
+        {
+            clock.observe(p)?;
+        }
         Ok(status)
     }
     fn seek(&mut self, mut target: SeekTarget) -> Result<()> {
@@ -551,7 +571,11 @@ impl Demuxer for Shifted {
             .timestamp
             .checked_sub(ticks)
             .unwrap_or(Timestamp::NONE);
-        self.demux.seek(target)
+        self.demux.seek(target)?;
+        if let Some(clock) = &mut self.transport {
+            clock.reset();
+        }
+        Ok(())
     }
     fn health(&self) -> &StreamHealth {
         self.demux.health()

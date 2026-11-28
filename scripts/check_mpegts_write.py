@@ -135,6 +135,34 @@ def main():
                 assert json.loads(run(*fp, *fields, wd_cut)) == json.loads(run(*fp, *fields, ff_cut))
                 assert decode(ff, wd_cut) == decode(ff, ff_cut)
 
+        # Join two independently timestamped E-AC-3 segments, then cut across the join.
+        segments = [
+            run(*ff, "-i", reference, "-map", "0:a", "-c", "copy", "-output_ts_offset", offset,
+                "-mpegts_copyts", "1", "-mpegts_flags", "initial_discontinuity",
+                "-avoid_negative_ts", "disabled", "-f", "mpegts", "-")
+            for offset in ("1", "20")
+        ]
+        joined = root / "joined.ts"
+        joined.write_bytes(b"".join(segments))
+        for pipe in (False, True):
+            cut = ["-i", "pipe:0" if pipe else joined, "-t", "2.6", "-map", "0:a", "-f", "s16le", "-"]
+            data = joined.read_bytes() if pipe else None
+            counts = []
+            for flags in ([], ["-dts_delta_threshold", "30"]):
+                gold = sample_array("h", run(*ff, *flags, *cut, data=data))
+                actual = sample_array("h", run(*wd, *flags, *cut, data=data))
+                assert len(actual) == len(gold) and gold, (pipe, flags)
+                assert max(abs(a-b) for a,b in zip(gold, actual)) <= 1, (pipe, flags)
+                counts.append(len(gold))
+            assert counts[0] > counts[1], (pipe, counts)
+
+        joined.write_bytes(b"".join(reversed(segments)))
+        backward = ["-copyts", "-start_at_zero", "-i", joined, "-t", "2.6", "-map", "0:a", "-c", "copy"]
+        run(*ff, *backward, ff_cut)
+        run(*wd, *backward, wd_cut)
+        assert json.loads(run(*fp, *fields, wd_cut)) == json.loads(run(*fp, *fields, ff_cut))
+        assert decode(ff, wd_cut) == decode(ff, ff_cut)
+
         for codec in ("mp2", "mp3", "ac3", "eac3", "dependent"):
             if codec == "dependent":
                 raw = repo/"tests/wedeo-oracle/data/eac3_71_tones.eac3"
