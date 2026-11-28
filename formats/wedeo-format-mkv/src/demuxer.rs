@@ -1666,6 +1666,24 @@ impl MkvDemuxer {
                     wedeo_core::Rounding::Down,
                     false,
                 )
+            } else if per_frame_dur == 0
+                && let Some(width) = desc.codec_id.pcm_coded_bytes()
+                && let Some(audio) = desc
+                    .params
+                    .audio()
+                    .filter(|a| a.sample_rate > 0 && a.channel_layout.nb_channels > 0)
+            {
+                // compute_pkt_fields rounds the duration of whole interleaved
+                // sample frames down to the Matroska track's time base.
+                let n = payload.len() as i64
+                    / (width as i64 * i64::from(audio.channel_layout.nb_channels));
+                wedeo_core::rescale_q_rnd(
+                    n,
+                    Rational::new(1, audio.sample_rate as i32),
+                    track.time_base,
+                    Rounding::Down,
+                    false,
+                )
             } else if desc.codec_id == CodecId::Flac && per_frame_dur == 0 {
                 let a = desc
                     .params

@@ -48,6 +48,8 @@ For a very short Matroska soundtrack, encoder delay and end padding can refer to
 
 Use `-frames:a N` (also `-aframes N`) after the input to bound an audio export. For example, `wedeo ffmpeg -i recording.aac -frames:a 5 -c:a copy excerpt.aac` copies five AAC packets. When encoding, the limit is checked as filtered blocks enter the encoder queue. The last block and encoder drain can produce additional coded packets. `-frames:a:0` selects the first output soundtrack, and other mapped tracks stop at the limiting track’s end time.
 
+Use `-shortest` to end a multi-track output when the first selected stream finishes. For example, `wedeo ffmpeg -i camera.mp4 -i narration.wav -map 0:v -map 1:a -c copy -shortest narrated.mov` keeps complete packets through that boundary. Encoded streams drain before the muxer closes. `-shortest_buf_duration` sets the synchronization buffer in seconds and defaults to 10.
+
 For a frame-limited AAC export with `-movflags +empty_moov`, the initialization segment is written before the first encoded packet and the default timeline exposes encoder priming. Use `+delay_moov` to write the initial timing edit after packet timestamps are known. For a frame-limited Vorbis export, the last Ogg page carries the encoder’s end granule, including any requested timestamp offset.
 
 When copying compressed audio from TS on stdin, input-side `-ss` can retain preceding packets in the output. Place `-ss` after `-i pipe:0` for output-side packet selection.

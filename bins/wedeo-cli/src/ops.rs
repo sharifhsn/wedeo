@@ -1829,6 +1829,8 @@ pub struct TranscodeReq {
     pub video_bitrate: Option<i64>,
     pub audio_bitrate: Option<i64>,
     pub frames_video: Option<u64>,
+    pub(crate) shortest: bool,
+    pub(crate) sync_buffer_us: i64,
     pub no_video: bool,
     pub no_audio: bool,
     pub size: Option<(u32, u32)>,
@@ -1884,17 +1886,20 @@ impl TranscodeReq {
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|&n| n < i64::MAX as u64)
     }
-    pub(crate) fn has_frame_limit(&self, kinds: impl IntoIterator<Item = MediaType>) -> bool {
+    pub(crate) fn needs_output_sync(&self, kinds: impl IntoIterator<Item = MediaType>) -> bool {
         if !self
             .codec_options
             .iter()
             .any(|(k, _)| k.split(':').next() == Some("frames"))
         {
-            return false;
+            return self.shortest && kinds.into_iter().nth(1).is_some();
         }
         let mut audio = 0;
         let mut video = 0;
         kinds.into_iter().enumerate().any(|(i, kind)| {
+            if self.shortest && i > 0 {
+                return true;
+            }
             let (tag, ordinal) = match kind {
                 MediaType::Audio => ("a", &mut audio),
                 MediaType::Video => ("v", &mut video),
@@ -1966,6 +1971,8 @@ impl TranscodeReq {
             video_bitrate: None,
             audio_bitrate: None,
             frames_video: None,
+            shortest: false,
+            sync_buffer_us: 10_000_000,
             no_video: false,
             no_audio: false,
             size: None,
@@ -2342,7 +2349,7 @@ fn build_transcode_graph(
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
         let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
-        if !req.has_frame_limit(
+        if !req.needs_output_sync(
             selected
                 .iter()
                 .map(|&(_, i)| demuxer.header().tracks[i].params.media_type()),
@@ -2422,7 +2429,7 @@ fn build_transcode_graph(
         out_header.chapters = req.chapters.clone();
     }
 
-    let frame_limited = req.has_frame_limit(
+    let bounded_output = req.needs_output_sync(
         selected
             .iter()
             .map(|&(_, i)| in_hdr.tracks[i].params.media_type()),
@@ -2497,7 +2504,7 @@ fn build_transcode_graph(
                         out_id,
                     );
                     remap.max_packets = video_limit;
-                    let frame_window = frame_limited.then(|| {
+                    let frame_window = bounded_output.then(|| {
                         wedeo::graph::ClipRange::from_ticks(0, i64::MAX, wedeo::core::TIME_BASE_Q)
                     });
                     if let Some(clip) = trim_clip.or(frame_window) {
@@ -2672,7 +2679,7 @@ fn build_transcode_graph(
                     );
                     remap.max_packets = audio_limit;
                     remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
-                    let frame_window = frame_limited.then(|| {
+                    let frame_window = bounded_output.then(|| {
                         wedeo::graph::ClipRange::from_ticks(0, i64::MAX, wedeo::core::TIME_BASE_Q)
                     });
                     if let Some(clip) = trim_clip.or(frame_window) {
@@ -3082,7 +3089,7 @@ fn build_transcode_graph(
                 }
                 // Filters, clips and resampling can change the submitted sample count.
                 if out_fmt == "mp4"
-                    && !frame_limited
+                    && !bounded_output
                     && !src.decoded
                     && ap.sample_rate == dst_sr
                     && req.input_graph.is_none()
@@ -3206,7 +3213,7 @@ fn build_transcode_graph(
         ));
     }
 
-    let complete_copy = !frame_limited
+    let complete_copy = !bounded_output
         && req.start_sec.is_none()
         && req.duration_sec.is_none()
         && req.input_audio_clip.is_none()
@@ -3228,7 +3235,7 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let limited_encoders = if frame_limited {
+    let limited_encoders = if bounded_output {
         out_header
             .tracks
             .iter()
@@ -3257,14 +3264,14 @@ fn build_transcode_graph(
     let mixed_copy = encode_links.len() < track_count;
     let empty_output = encode_links.iter().any(|l| l.limit == Some(0));
     if req.ffmpeg_input_clock.is_some() {
-        crate::frame_limit::connect(&mut builder, encode_links)?;
+        crate::frame_limit::connect(&mut builder, encode_links, req.shortest, req.sync_buffer_us)?;
     } else {
         // The native --frames option has always limited video independently.
         for link in encode_links {
-            crate::frame_limit::connect(&mut builder, vec![link])?;
+            crate::frame_limit::connect(&mut builder, vec![link], false, req.sync_buffer_us)?;
         }
     }
-    if (mixed_copy || empty_output) && frame_limited {
+    if (mixed_copy || empty_output) && bounded_output {
         let mut audio = 0;
         let mut video = 0;
         let limits: Vec<_> = out_header
@@ -3300,7 +3307,7 @@ fn build_transcode_graph(
                 },
             )
             .collect();
-        crate::frame_limit::connect(&mut builder, links)?;
+        crate::frame_limit::connect(&mut builder, links, req.shortest, req.sync_buffer_us)?;
     } else {
         let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
         for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {

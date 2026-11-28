@@ -232,6 +232,24 @@ def check_soundtrack_selection(cli, root, oracle):
             run(probe, "-v", "error", *packet_fields, got)), codecs
         if codecs == ["-c", "copy"]:
             assert streams(ref) == streams(got)
+    # The shortest output stream sets the deadline even if it is the
+    # second input. Compare packet clocks and full independently decoded PCM.
+    for inputs in ((first, long_wave), (long_wave, first)):
+        opts = ["-y", "-i", inputs[0], "-i", inputs[1], "-map", "0:a", "-map", "1:a",
+                "-shortest", "-c:a", "pcm_s16le", "-f", "mp4"]
+        run(oracle, "-v", "error", *opts, ref)
+        run(*cli, "ffmpeg", *opts, got)
+        assert streams(got) == streams(ref)
+        assert all(pcm(got, i) == pcm(ref, i) for i in range(2))
+    # A Matroska PCM block can have no stored duration. Its complete sample
+    # frames still determine whether the packet fits before the last picture.
+    video = Path(__file__).resolve().parents[1] / "web/samples/h264_aac_320x240.mp4"
+    run(oracle, "-y", "-v", "error", "-i", video, "-i", long_wave, "-map", "0:v", "-map", "1:a",
+        "-c", "copy", partial)
+    opts = ["-y", "-i", partial, "-map", "0", "-shortest", "-c", "copy", "-f", "mp4"]
+    run(oracle, "-v", "error", *opts, ref)
+    run(*cli, "ffmpeg", *opts, got)
+    assert streams(got) == streams(ref) and pcm(got, 0) == pcm(ref, 0)
     print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 

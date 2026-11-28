@@ -457,10 +457,11 @@ pub fn build(
     );
     // Resolve the visible stream map first. A physical copy branch may need a
     // second cursor over the same source as a decoded filtergraph input.
-    let limited = if req
-        .codec_options
-        .iter()
-        .any(|(key, _)| key.split(':').next() == Some("frames"))
+    let limited = if req.shortest
+        || req
+            .codec_options
+            .iter()
+            .any(|(key, _)| key.split(':').next() == Some("frames"))
     {
         let mut mapped: Vec<_> = physical
             .iter()
@@ -472,7 +473,7 @@ pub fn build(
             )
             .collect();
         mapped.sort_by_key(|&(pos, physical, _)| (pos, physical));
-        req.has_frame_limit(mapped.into_iter().map(|(_, _, kind)| kind))
+        req.needs_output_sync(mapped.into_iter().map(|(_, _, kind)| kind))
     } else {
         false
     };

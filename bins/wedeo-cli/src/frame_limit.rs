@@ -41,8 +41,14 @@ pub(crate) struct Link {
     pub limit: Option<u64>,
     pub size: EncoderBlockSize,
 }
-pub(crate) fn connect(builder: &mut GraphBuilder, links: Vec<Link>) -> Result<()> {
-    if !links.iter().any(|l| l.limit.is_some()) {
+pub(crate) fn connect(
+    builder: &mut GraphBuilder,
+    links: Vec<Link>,
+    shortest: bool,
+    buffer_us: i64,
+) -> Result<()> {
+    let all_limiting = shortest && links.len() > 1;
+    if !all_limiting && !links.iter().any(|l| l.limit.is_some()) {
         for l in links {
             builder.connect(l.from.0, l.from.1, l.to.0, l.to.1)?;
         }
@@ -53,7 +59,7 @@ pub(crate) fn connect(builder: &mut GraphBuilder, links: Vec<Link>) -> Result<()
     let streams = links
         .into_iter()
         .map(|l| Stream {
-            limit: l.limit,
+            limit: l.limit.or(all_limiting.then_some(u64::MAX)),
             size: l.size,
             total_samples: 0,
             blocks: 0,
@@ -63,7 +69,11 @@ pub(crate) fn connect(builder: &mut GraphBuilder, links: Vec<Link>) -> Result<()
             items: VecDeque::new(),
         })
         .collect();
-    let node = builder.add_node(Box::new(Queue { contracts, streams }));
+    let node = builder.add_node(Box::new(Queue {
+        contracts,
+        streams,
+        buffer_us,
+    }));
     for (i, (from, to)) in edges.into_iter().enumerate() {
         builder.connect(from.0, from.1, node, i)?;
         builder.connect(node, i, to.0, to.1)?;
@@ -173,30 +183,54 @@ impl Stream {
     }
 }
 struct Queue {
+    buffer_us: i64,
     contracts: Vec<PortContract>,
     streams: Vec<Stream>,
 }
 impl Queue {
-    // Like sync_queue's default ten-second overflow heartbeat, a sparse
-    // stream cannot keep a long run of timestamped sibling frames in memory.
-    fn heartbeat(&mut self) {
-        let Some(ahead) = self
+    // FFmpeg advances lagging clocks only when receive cannot release the
+    // next item and the most advanced stream exceeds its buffering window.
+    fn heartbeat(&mut self) -> bool {
+        let Some((ahead_index, ahead)) = self
             .streams
             .iter()
-            .filter_map(|s| Some((s.head?, end(s.items.front()?, None)?)))
-            .max_by(|a, b| a.0.cmp(b.0))
+            .enumerate()
+            .filter_map(|(i, s)| s.head.map(|head| (i, head)))
+            .max_by(|a, b| a.1.cmp(b.1))
         else {
-            return;
+            return false;
         };
-        if ahead.0.us().saturating_sub(ahead.1.us()) < 10_000_000 {
-            return;
+        let stream = &self.streams[ahead_index];
+        let size = stream.size.samples();
+        let tail = stream.items.iter().find_map(|item| {
+            let chunk = match (item, size) {
+                (GraphItem::Unit(MediaUnit::Audio(a)), Some(n)) if i64::from(a.nb_samples) < n => {
+                    Some(n as u32)
+                }
+                _ => None,
+            };
+            end(item, chunk)
+        });
+        let Some(tail) = tail else {
+            return false;
+        };
+        if ahead.us().saturating_sub(tail.us()) < self.buffer_us {
+            return false;
         }
-        let beat = Time(ahead.1.0.saturating_add(1), ahead.1.1);
-        for stream in &mut self.streams {
-            if !stream.done && stream.head.is_none_or(|h| beat.cmp(h).is_gt()) {
-                stream.head = Some(beat);
+        let beat = Time(tail.0.saturating_add(1), tail.1);
+        let mut advanced = false;
+        for (i, stream) in self.streams.iter_mut().enumerate() {
+            if i != ahead_index && !stream.done && stream.head.is_none_or(|h| beat.cmp(h).is_gt()) {
+                stream.head = Some(stream.head.map_or(beat, |h| {
+                    Time(
+                        wedeo::core::rescale_q(beat.0, beat.1, h.1).max(h.0.saturating_add(1)),
+                        h.1,
+                    )
+                }));
+                advanced = true;
             }
         }
+        advanced
     }
     fn head(&self) -> Option<Time> {
         let mut limits = self.streams.iter().filter(|s| s.limit.is_some());
@@ -210,26 +244,30 @@ impl Queue {
         Some(head)
     }
     fn drain(&mut self) -> Result<Vec<(usize, GraphItem)>> {
-        self.heartbeat();
-        let head = self.head();
-        let stop = self
-            .streams
-            .iter()
-            .filter(|s| s.done && s.limit.is_some())
-            .filter_map(|s| s.head)
-            .min_by(|a, b| a.cmp(*b));
-        let multi = self.streams.len() > 1;
         let mut out = Vec::new();
-        for (port, s) in self.streams.iter_mut().enumerate() {
-            if let (Some(last), Some(t)) = (stop, s.head)
-                && !t.cmp(last).is_lt()
-            {
-                s.done = true;
+        loop {
+            let head = self.head();
+            let stop = self
+                .streams
+                .iter()
+                .filter(|s| s.done && s.limit.is_some())
+                .filter_map(|s| s.head)
+                .min_by(|a, b| a.cmp(*b));
+            let multi = self.streams.len() > 1;
+            for (port, s) in self.streams.iter_mut().enumerate() {
+                if let (Some(last), Some(t)) = (stop, s.head)
+                    && !t.cmp(last).is_lt()
+                {
+                    s.done = true;
+                }
+                s.release(port, head, multi, &mut out)?;
+                if s.done && stop.is_some_and(|last| head.is_some_and(|h| !h.cmp(last).is_lt())) {
+                    s.items.clear();
+                    s.queued_samples = 0;
+                }
             }
-            s.release(port, head, multi, &mut out)?;
-            if s.done && stop.is_some_and(|last| head.is_some_and(|h| !h.cmp(last).is_lt())) {
-                s.items.clear();
-                s.queued_samples = 0;
+            if self.streams.iter().all(|s| s.done) || !self.heartbeat() {
+                break;
             }
         }
         Ok(out)

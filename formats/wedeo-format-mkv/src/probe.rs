@@ -1,7 +1,5 @@
 //! Media time examined by avformat_find_stream_info, measured independently per stream.
-use wedeo_core::{
-    MediaType, Packet, Rational, Rounding, TIME_BASE_Q, TrackDescriptor, rescale_q, rescale_q_rnd,
-};
+use wedeo_core::{MediaType, Packet, Rational, TIME_BASE_Q, TrackDescriptor, rescale_q};
 
 #[derive(Clone, Default)]
 pub(super) struct Stream {
@@ -55,24 +53,7 @@ impl Stream {
             if elapsed >= limit_us {
                 return true;
             }
-            let mut duration = packet.duration;
-            if duration == 0
-                && let Some(width) = track.codec_id.pcm_coded_bytes()
-                && let Some(audio) = track
-                    .params
-                    .audio()
-                    .filter(|a| a.sample_rate > 0 && a.channel_layout.nb_channels > 0)
-            {
-                let samples = packet.len() as i64
-                    / (width as i64 * i64::from(audio.channel_layout.nb_channels));
-                duration = rescale_q_rnd(
-                    samples,
-                    Rational::new(1, audio.sample_rate as i32),
-                    packet.time_base,
-                    Rounding::Down,
-                    false,
-                );
-            }
+            let duration = packet.duration;
             if duration > 0 {
                 self.duration = self.duration.saturating_add(duration);
                 if subtitle

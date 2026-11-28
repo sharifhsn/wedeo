@@ -99,6 +99,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut video_bitrate: Option<i64> = None;
     let mut audio_bitrate: Option<i64> = None;
     let mut frame_limited = false;
+    let mut shortest = false;
+    let mut shortest_buffer = None;
     let mut video_disabled = false;
     let mut audio_disabled = false;
     let mut overwrite = false;
@@ -130,11 +132,24 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             "-encoders" => return Ok(FfmpegAction::ListEncoders),
             "-y" => overwrite = true,
             "-n" => overwrite = false,
+            "-shortest" | "-noshortest" => shortest = arg == "-shortest",
+            "-shortest_buf_duration" => {
+                let value = next_arg(args, &mut i, arg)?;
+                // ffmpeg_opt stores a float in seconds; the sync queue receives microseconds.
+                let seconds = value
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .ok_or_else(|| {
+                        Error::invalid_argument("ffmpeg", "invalid shortest buffer duration")
+                    })?;
+                shortest_buffer = Some((seconds * 1_000_000.0) as i64);
+            }
             "-vn" | "-novn" => video_disabled = arg == "-vn",
             "-an" | "-noan" => audio_disabled = arg == "-an",
             // Common boolean (0-arg) flags passed by yt-dlp / FFmpeg scripts.
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
-            | "-nostats" | "-shortest" | "-fix_sub_duration" | "-bitexact" | "-accurate_seek"
+            | "-nostats" | "-fix_sub_duration" | "-bitexact" | "-accurate_seek"
             | "-noaccurate_seek" | "-re" => {}
             "-copyinkf" | "-copyinkf:v" | "-nocopyinkf" | "-nocopyinkf:v" => {
                 codec_options.push((
@@ -195,6 +210,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 offset_us = Some(crate::input_clock::duration_us(&text)?);
             }
             "-i" => {
+                if shortest || shortest_buffer.is_some() {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        "shortest options belong after an input",
+                    ));
+                }
                 if frame_limited {
                     return Err(Error::invalid_argument(
                         "ffmpeg",
@@ -578,6 +599,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         let transform = video_codec.as_deref().is_some_and(|c| c != "copy")
             || audio_codec.as_deref().is_some_and(|c| c != "copy")
             || frame_limited
+            || shortest
             || size.is_some()
             || sample_rate.is_some()
             || channels.is_some()
@@ -661,6 +683,10 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut tr = TranscodeReq::new(inp.path, out_path);
     tr.ffmpeg_input_layouts = Some(inp.layouts);
     tr.ffmpeg_input_clock = Some(inp.clock);
+    tr.shortest = shortest;
+    if let Some(us) = shortest_buffer {
+        tr.sync_buffer_us = us;
+    }
     tr.ffmpeg_output_seek = out_ss.is_some();
     tr.pcm_errors = Some(pcm_errors);
     tr.output_layouts = layouts;
