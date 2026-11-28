@@ -26,19 +26,19 @@ pub(crate) fn expression(opts: &[(String, String)], stream: usize) -> Option<&st
         .map(|(_, v)| v.as_str())
 }
 pub(crate) fn samples(text: &str, rate: u32) -> Result<i64> {
-    let (s, scale) = if let Some(s) = text.strip_suffix("ms") {
-        (s, 0.001)
-    } else if let Some(s) = text.strip_suffix("us") {
-        (s, 0.000001)
-    } else {
-        (text.strip_suffix('s').unwrap_or(text), 1.)
-    };
-    let seconds = crate::ops::parse_timestamp_sec(s)? * scale;
-    let n = (seconds * 1_000_000.).round() * f64::from(rate) / 1_000_000.;
-    if !n.is_finite() || n.abs() >= i64::MAX as f64 {
+    let ticks = crate::input_clock::duration_us(text)?;
+    if rate == 0 || rate > i32::MAX as u32 {
+        return Err(invalid("invalid sample rate"));
+    }
+    let n = wedeo::core::rescale_q(
+        ticks,
+        wedeo::core::TIME_BASE_Q,
+        wedeo::core::Rational::new(1, rate as i32),
+    );
+    if n == i64::MIN {
         return Err(invalid("time outside sample range"));
     }
-    Ok(n.round() as i64)
+    Ok(n)
 }
 fn integer(s: &str) -> Result<i64> {
     s.parse::<i64>()

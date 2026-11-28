@@ -49,18 +49,6 @@ fn is_pcm_or_adpcm(id: CodecId) -> bool {
     )
 }
 
-/// Coded media tick at the start of a single normal-rate presentation edit.
-pub(crate) fn single_edit_start(track: &TrackDescriptor, time_base: Rational) -> Option<i64> {
-    match track.edit_list.as_slice() {
-        [edit] if edit.rate == Rational::new(1, 1) => edit
-            .media_time
-            .get()
-            .filter(|&t| t > 0)
-            .map(|t| rescale_q(t, edit.time_base, time_base)),
-        _ => None,
-    }
-}
-
 /// Extract cumulative `(skip_start, skip_end)` sample counts from `Packet::side_data`.
 pub(crate) fn extract_sample_trim(pkt: &Packet) -> (usize, usize) {
     let mut skip_start = 0usize;
@@ -433,6 +421,33 @@ impl Decoder for SymphoniaDecoderWrapper {
                     *inner = symphonia::default::get_codecs()
                         .make(&params, &SymphoniaDecoderOptions::default())
                         .map_err(|e| from_symphonia(COMPONENT, e))?;
+                }
+            }
+            // Matroska can carry Layer II frames under A_MPEG/L3 after an
+            // MP4 packet copy. Like mpegaudiodec_template.c, select the layer
+            // from the coded header. Keep the container's track identifier.
+            if matches!(self.inner, Backend::Mp2(_) | Backend::Mp3(_))
+                && let Some([0xff, flags, _, _]) = data.first_chunk::<4>()
+                && flags & 0xe0 == 0xe0
+            {
+                use crate::raw_audio::FrameInfo;
+                match (&self.inner, (flags >> 1) & 3) {
+                    (Backend::Mp3(_), 2)
+                        if <oxideav_mp2::FrameHeader as FrameInfo>::parse(&data)
+                            .is_ok_and(|h| h.bytes() == data.len()) =>
+                    {
+                        self.inner = Backend::Mp2(Box::new(crate::mp2::Decode::new(
+                            self.sample_rate,
+                            self.channel_layout.clone(),
+                        )));
+                    }
+                    (Backend::Mp2(_), 1)
+                        if <rusty_mp3::header::FrameHeader as FrameInfo>::parse(&data)
+                            .is_ok_and(|h| h.bytes() == data.len()) =>
+                    {
+                        self.inner = Backend::Mp3(Box::default());
+                    }
+                    _ => {}
                 }
             }
             let extended_aac = matches!(self.inner, Backend::Aac(_));

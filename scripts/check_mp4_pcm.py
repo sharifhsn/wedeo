@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 import struct
+import subprocess
 import tempfile
 
 from check_ac3 import run
@@ -66,6 +67,25 @@ def main():
                         run(*wd, "-i", path, "-c:a", "pcm_f64le", native)
                         assert read(native) == oracle, (container, codec, rate, "decode", path.name)
                     print(container, codec, rate, channels, samples, hashlib.sha256(oracle).hexdigest())
+
+        # A delayed initialization may have timing runs without stored chunks.
+        # Sample offsets and sizes must come from the following fragments.
+        movie = root / "fragments.mp4"
+        run(*ff, "-itsoffset", "-0.001", "-i", source, "-c:a", "pcm_s16le",
+            "-movflags", "+empty_moov+delay_moov", "-frag_duration", "3000", movie)
+        fields = ["-show_packets", "-show_entries", "packet=pts,dts,duration,size,data_hash:stream=start_pts",
+                  "-show_data_hash", "sha256", "-of", "json"]
+        actual = json.loads(run(args.wedeo, "ffprobe", *fields, movie))
+        oracle = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", *fields, movie))
+        assert actual["packets"] == oracle["packets"] and all(int(p["size"]) for p in actual["packets"])
+        assert actual["streams"][0]["start_pts"] == oracle["streams"][0]["start_pts"]
+        broken = bytearray(movie.read_bytes())
+        at = broken.index(b"stsz") + 8
+        assert struct.unpack_from(">II", broken, at) == (0, 0)
+        struct.pack_into(">II", broken, at, channels * 2, 1)
+        report = subprocess.run([args.wedeo, "inspect", "--verify", "--json", "pipe:0"],
+                                input=broken, capture_output=True, timeout=10)
+        assert report.returncode and b"no chunk offsets" in report.stderr
 
 
 if __name__ == "__main__":

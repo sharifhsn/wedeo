@@ -101,6 +101,7 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
     )
 }
 struct OpenInput {
+    trim_clock: crate::input_clock::InputTrimClock,
     header: ContainerHeader,
     packets: split::Source,
 }
@@ -197,20 +198,11 @@ impl Compiler<'_> {
             dec,
             pkt,
             c.clone(),
-            spec.clock.decoder_origin_us(),
+            open.trim_clock.decoder_origin_us,
         );
         builder.connect(source, 0, node, 0)?;
         if let Some(range) = clip(spec)? {
-            let trim = builder.add_audio_filter(
-                "input trim",
-                c,
-                crate::input_clock::recording_trim(
-                    range,
-                    spec.ss
-                        .is_none()
-                        .then_some(crate::input_clock::RecordingDuration::Input),
-                ),
-            )?;
+            let trim = builder.add_audio_filter("input trim", c, open.trim_clock.filter(range))?;
             builder.connect(node, 0, trim, 0)?;
             node = trim;
         }
@@ -365,8 +357,7 @@ impl Compiler<'_> {
                 decoded: true,
                 format: "audio graph",
                 input_clip: None,
-                input_duration_only: false,
-                decoder_origin_us: 0,
+                trim_clock: Default::default(),
                 copy_window: None,
             },
         ))
@@ -379,8 +370,7 @@ pub(crate) struct Port {
     pub decoded: bool,
     pub format: &'static str,
     pub input_clip: Option<wedeo::graph::ClipRange>,
-    pub input_duration_only: bool,
-    pub decoder_origin_us: i64,
+    pub trim_clock: crate::input_clock::InputTrimClock,
     pub copy_window: Option<wedeo::graph::ClipRange>,
 }
 pub fn build(
@@ -486,19 +476,23 @@ pub fn build(
         }
     }
     for (i, input) in spec.inputs.iter().enumerate() {
-        if (copy_only[i] || demuxers[i].indexed_decode_seek())
-            && input.ss.is_some()
+        if input.ss.is_some()
             && let Some(range) = clip(input)?
         {
-            copy_windows[i] = input.clock.seek_copy(demuxers[i].as_mut(), range)?;
+            copy_windows[i] =
+                input
+                    .clock
+                    .position_input(demuxers[i].as_mut(), range, copy_only[i])?;
         }
     }
     let mut opened = Vec::new();
     for (input, demux) in spec.inputs.iter().zip(demuxers) {
+        let trim_clock = input.clock.trim_clock(demux.header());
         let demux = input.clock.apply(demux)?;
         let mut header = demux.header().clone();
         input.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {
+            trim_clock,
             header,
             packets: split::Source::packets(demux),
         });
@@ -560,8 +554,7 @@ pub fn build(
                         decoded: false,
                         format: input.header.format_name,
                         input_clip: clip(&spec.inputs[i])?,
-                        input_duration_only: spec.inputs[i].ss.is_none(),
-                        decoder_origin_us: spec.inputs[i].clock.decoder_origin_us(),
+                        trim_clock: compiler.opened[i].trim_clock,
                         copy_window: copy_windows[i],
                     },
                 )

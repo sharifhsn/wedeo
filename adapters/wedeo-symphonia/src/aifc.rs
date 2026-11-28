@@ -268,6 +268,9 @@ impl Demuxer for Reader {
         pkt.flags |= PacketFlags::KEY;
         Ok(RecvStatus::Ready(pkt))
     }
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         let tb = self.header.tracks[0].time_base;
         let tick = rescale_q(movie_us, TIME_BASE_Q, tb).max(0);
@@ -350,6 +353,13 @@ impl DemuxerFactory for Factory {
         // Read the channel declaration even for legacy PCM. Seekable legacy
         // streams retain Symphonia's packet reader and container metadata.
         95
+    }
+    fn open_for_decode_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open_for_packet_copy_seek(source, policy)
     }
     fn open_for_packet_copy_seek(
         &self,

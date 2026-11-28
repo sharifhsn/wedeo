@@ -415,7 +415,7 @@ fn cmd_explain(reg: &Registry, args: &[String]) -> Result<()> {
 fn cmd_transcode(reg: &Registry, args: &[String]) -> Result<()> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "Usage: wedeo transcode -i <input> -o <output> [--video codec] [--audio codec] [--frames N] [--size WxH] [--sample-rate Hz] [--channels N] [--strict] [--no-video] [--no-audio] [-y] [--json]"
+            "Usage: wedeo transcode -i <input> -o <output> [--from SEC] [--duration SEC] [--video codec] [--audio codec] [--frames N] [--size WxH] [--sample-rate Hz] [--channels N] [--strict] [--no-video] [--no-audio] [-y] [--json]"
         );
         return Ok(());
     }

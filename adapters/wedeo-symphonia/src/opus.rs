@@ -10,9 +10,7 @@ use wedeo_core::{
     TrackDescriptor, rescale_q,
 };
 
-use crate::decoder::{
-    extract_sample_trim, propagate_non_trim_side_data, single_edit_start, trim_audio_block,
-};
+use crate::decoder::{extract_sample_trim, propagate_non_trim_side_data, trim_audio_block};
 
 const COMPONENT: &str = "symphonia/opus";
 
@@ -40,7 +38,7 @@ pub struct OpusDecoderWrapper {
     channels: usize,
     channel_layout: ChannelLayout,
     track_time_base: Rational,
-    edit_start: i64,
+    edit: Option<(i64, wedeo_core::EditSegment)>,
     header_skip: usize,
     skip_left: Option<usize>,
     first_packet: Option<(Option<u64>, Timestamp)>,
@@ -158,7 +156,7 @@ impl OpusDecoderWrapper {
             channels,
             channel_layout,
             track_time_base,
-            edit_start: single_edit_start(track, track_time_base).unwrap_or(0),
+            edit: track.single_media_edit(),
             header_skip: head.map_or(0, |h| {
                 rescale_q(
                     i64::from(u16::from_le_bytes([h[2], h[3]])),
@@ -255,10 +253,7 @@ impl Decoder for OpusDecoderWrapper {
                 self.track_time_base
             };
             let sample_tb = Rational::new(1, self.sample_rate as i32);
-            let edit_start = rescale_q(self.edit_start, self.track_time_base, block.time_base);
-            block.pts = pkt.pts.get().map_or(Timestamp::NONE, |p| {
-                Timestamp::new(p.saturating_sub(edit_start))
-            });
+            block.pts = pkt.pts;
             block.duration = if pkt.duration > 0 {
                 pkt.duration
             } else {
@@ -276,12 +271,16 @@ impl Decoder for OpusDecoderWrapper {
             if packet_skip > 0 {
                 skip = packet_skip;
             }
-            if edit_start > 0
-                && let Some(pts) = block.pts.get()
-                && pts < 0
-            {
-                skip =
-                    skip.max(rescale_q(pts.saturating_neg(), block.time_base, sample_tb) as usize);
+            let mut edit_skip = 0usize;
+            if let (Some((delay, edit)), Some(pts)) = (self.edit, pkt.pts.get()) {
+                let Some((preroll, presented)) =
+                    edit.audio_preroll(delay, pts, block.time_base, self.sample_rate)
+                else {
+                    continue;
+                };
+                edit_skip = preroll as usize;
+                skip = skip.max(edit_skip);
+                block.pts = presented;
             }
             let trim_start = skip.min(samples_per_channel);
             self.skip_left = Some(skip - trim_start);
@@ -293,7 +292,12 @@ impl Decoder for OpusDecoderWrapper {
                     continue;
                 }
                 if let Some(pts) = block.pts.get() {
-                    block.pts = Timestamp::new(pts.saturating_add(advance));
+                    let extra = rescale_q(
+                        trim_start.saturating_sub(edit_skip) as i64,
+                        sample_tb,
+                        block.time_base,
+                    );
+                    block.pts = Timestamp::new(pts.saturating_add(extra));
                 }
                 block.duration = if trim_end > 0 {
                     rescale_q(i64::from(block.nb_samples), sample_tb, block.time_base)

@@ -37,11 +37,17 @@ def main():
                     expected = data[start*4:(start+count)*4]
                     for before in (True, False):
                         options = [*(seek if before else []), "-i", src, *([] if before else seek), *length]
-                        run(*wd, *options)
-                        assert read(result) == expected, (src.name, sr, start, count, before)
+                        # The native range is sample-exact even when a MOV/MKV
+                        # input-side FFmpeg seek starts on a coarse packet clock.
+                        run(args.wedeo, "transcode", "-y", "-i", src, "-o", result, "--audio", "pcm_s16le",
+                            "--from", seek[1], "--duration", length[1])
+                        assert read(result) == expected, (src.name, sr, start, count, "native")
+                        run(*ff, *options)
+                        reference = read(result)
                         if src != mov or not before:
-                            run(*ff, *options)
-                            assert read(result) == expected
+                            assert reference == expected
+                        run(*wd, *options)
+                        assert read(result) == reference, (src.name, sr, start, count, before)
         # Exercise complete chains through both CLIs and compare the actual
         # PCM payload, including generated silence and the final partial block.
         for src in (wav, flac):

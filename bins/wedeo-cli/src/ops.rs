@@ -2264,9 +2264,7 @@ fn build_transcode_graph(
                         }
                         _ => true,
                     });
-            if copy_only || demuxer.indexed_decode_seek() {
-                copy_window = clock.seek_copy(demuxer.as_mut(), clip)?;
-            }
+            copy_window = clock.position_input(demuxer.as_mut(), clip, copy_only)?;
         }
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
@@ -2305,6 +2303,9 @@ fn build_transcode_graph(
                 demuxer.preserve_track_edits(TrackId(id))?;
             }
         }
+        let trim_clock = clock
+            .map(|c| c.trim_clock(demuxer.header()))
+            .unwrap_or_default();
         let demuxer = if let Some(c) = clock {
             c.apply(demuxer)?
         } else {
@@ -2326,8 +2327,7 @@ fn build_transcode_graph(
                 format: hdr.format_name,
                 decoded: false,
                 input_clip: req.input_audio_clip,
-                input_duration_only: clock.is_some_and(|c| c.seek_us.is_none()),
-                decoder_origin_us: clock.map_or(0, |c| c.decoder_origin_us()),
+                trim_clock,
                 copy_window,
             })
             .collect();
@@ -2778,7 +2778,7 @@ fn build_transcode_graph(
                         decoder,
                         in_pkt_contract,
                         dec_contract.clone(),
-                        src.decoder_origin_us,
+                        src.trim_clock.decoder_origin_us,
                     );
                     builder.connect(n_demux, in_port, n_dec, 0)?;
                     n_dec
@@ -2787,11 +2787,7 @@ fn build_transcode_graph(
                     let n = builder.add_audio_filter(
                         "trim_audio_input",
                         dec_contract.clone(),
-                        crate::input_clock::recording_trim(
-                            clip,
-                            src.input_duration_only
-                                .then_some(crate::input_clock::RecordingDuration::Input),
-                        ),
+                        src.trim_clock.filter(clip),
                     )?;
                     builder.connect(cur_node, 0, n, 0)?;
                     cur_node = n;
@@ -3082,8 +3078,18 @@ fn build_transcode_graph(
                         },
                         crate::input_clock::recording_trim(
                             clip,
-                            (req.output_audio_clip.is_some() && !req.ffmpeg_output_seek)
-                                .then_some(crate::input_clock::RecordingDuration::Output),
+                            if req.output_audio_clip.is_some() && !req.ffmpeg_output_seek {
+                                crate::input_clock::TrimMode::OutputDuration
+                            } else {
+                                crate::input_clock::TrimMode::Rebase
+                            },
+                            crate::input_clock::EncoderBlockSize {
+                                configured: out_track.params.audio().map_or(0, |a| a.frame_size),
+                                first_block: flac_blocks
+                                    .last()
+                                    .filter(|(id, _)| *id == out_id)
+                                    .map(|(_, block)| block.clone()),
+                            },
                         ),
                     )?;
                     builder.connect(cur_node, 0, n_trim, 0)?;

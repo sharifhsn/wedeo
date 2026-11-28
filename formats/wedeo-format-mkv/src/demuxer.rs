@@ -1777,6 +1777,9 @@ impl Demuxer for MkvDemuxer {
         }
     }
 
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         self.position_copy(movie_us)
     }

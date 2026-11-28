@@ -67,7 +67,12 @@ impl ProbeClock {
             shift: delay.saturating_sub(media_start),
             // The MOV reader supplies Layer II/III skip side data itself.
             // An empty initialization segment does not trigger mov_fix_index.
-            media_start: if format == "mp4" && matches!(t.codec_id, CodecId::Mp2 | CodecId::Mp3) {
+            media_start: if format == "mp4"
+                && (matches!(t.codec_id, CodecId::Mp2 | CodecId::Mp3)
+                    || t.codec_id != CodecId::Aac
+                        && t.nb_frames.is_none()
+                        && t.indexed_gapless().is_none())
+            {
                 0
             } else {
                 media_start

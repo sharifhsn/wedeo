@@ -120,7 +120,11 @@ impl MkvDemuxer {
                 if ts > target && anchor.is_some() {
                     break;
                 }
-                anchor = Some((ts, self.cluster_offset));
+                // FFmpeg keeps both cue and packet index entries. CodecDelay
+                // can put the first block PTS before its cluster's cue.
+                if anchor.is_none_or(|(indexed, _)| ts >= indexed) {
+                    anchor = Some((ts, self.cluster_offset));
+                }
                 if ts >= target {
                     break;
                 }

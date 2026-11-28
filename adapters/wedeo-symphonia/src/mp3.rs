@@ -710,6 +710,13 @@ impl DemuxerFactory for Input {
             65
         }
     }
+    fn open_for_decode_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open_for_packet_copy_seek(source, policy)
+    }
     fn open_for_packet_copy_seek(
         &self,
         source: Box<dyn ByteSource>,
@@ -877,6 +884,9 @@ impl Demuxer for PacketReader {
     }
     fn seek(&mut self, _: SeekTarget) -> Result<()> {
         Err(Error::not_seekable("mp3/probe", "sequential packet reader"))
+    }
+    fn indexed_decode_seek(&self) -> bool {
+        true
     }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         let tb = self.header.tracks[0].time_base;

@@ -19,8 +19,8 @@ use wedeo::{Error, Metadata, Rational, Registry, Result, Timestamp};
 
 use crate::ops::{
     InspectReq, MuxReq, RunReport, TranscodeReq, format_codecs_table, format_decoders_table,
-    format_encoders_table, format_formats_table, parse_pixel_layout, parse_size,
-    parse_timestamp_sec, run_cli_mux, run_cli_transcode as run_transcode, run_inspect,
+    format_encoders_table, format_formats_table, parse_pixel_layout, parse_size, run_cli_mux,
+    run_cli_transcode as run_transcode, run_inspect,
 };
 
 #[derive(Debug, Clone)]
@@ -161,13 +161,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             "-start_at_zero" => start_at_zero = true,
             "-itsoffset" => {
                 let text = next_arg(args, &mut i, arg)?;
-                let (sign, magnitude) = text
-                    .strip_prefix('-')
-                    .map_or((1, text.as_str()), |t| (-1, t));
-                if magnitude.starts_with(['-', '+']) && sign == -1 {
-                    return Err(Error::invalid_argument("ffmpeg", "invalid input offset"));
-                }
-                offset_us = Some(sign * crate::audio_filters::samples(magnitude, 1_000_000)?);
+                offset_us = Some(crate::input_clock::duration_us(&text)?);
             }
             "-i" => {
                 let raw = next_arg(args, &mut i, "-i")?;
@@ -360,17 +354,17 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             }
             "-ss" => {
                 let val = next_arg(args, &mut i, "-ss")?;
-                let sec = parse_timestamp_sec(&val)?;
+                let sec = crate::input_clock::duration_us(&val)? as f64 / 1_000_000.;
                 pending_in_ss = Some(sec);
             }
             "-t" => {
                 let val = next_arg(args, &mut i, "-t")?;
-                let sec = parse_timestamp_sec(&val)?;
+                let sec = crate::input_clock::duration_us(&val)? as f64 / 1_000_000.;
                 pending_in_t = Some(sec);
             }
             "-to" => {
                 let val = next_arg(args, &mut i, "-to")?;
-                let sec = parse_timestamp_sec(&val)?;
+                let sec = crate::input_clock::duration_us(&val)? as f64 / 1_000_000.;
                 pending_in_to = Some(sec);
             }
             "-s" => {

@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import wave
 
-from check_ac3 import run
+from check_ac3 import run, sample_array
 
 
 def media_edit_offset(data, start, end):
@@ -46,6 +46,38 @@ def check_edit_packets(root, ff, wd, probe):
             assert run(*wd, *options, "-i", path, *args,
                        data=wav.read_bytes() if path == "pipe:0" else None) == expected
 
+    # Seeking resets the decoder on the MOV index entry. Matching packet
+    # counts alone misses AAC overlap and Layer III reservoir differences.
+    for encoder in ("aac", "libmp3lame"):
+        movie = root / "seeks.mp4"
+        run(*ff, "-i", wav, "-c:a", encoder, "-movflags", "+faststart", movie)
+        for flags, start, span in [
+            ([], "0.4", "0.15"), (["-itsoffset", "25ms"], "0.255989583", "0.15"),
+            (["-copyts"], "0.125", "0.2"),
+        ]:
+            before, after = [*flags, "-ss", start, "-i"], ["-t", span, "-f", "s16le", "-"]
+            reference = sample_array("h", run(*ff, "-threads", "1", *before, movie, *after))
+            for path in (movie, "pipe:0"):
+                got = sample_array("h", run(*wd, *before, path, *after,
+                                           data=movie.read_bytes() if path == "pipe:0" else None))
+                assert reference and len(got) == len(reference), (encoder, flags, start)
+                assert max(abs(a-b) for a,b in zip(got, reference)) <= 1, (encoder, flags, start)
+
+    # An Opus seek can yield a short first decoded frame. The FLAC encoder
+    # checks the recording deadline on its chosen block size after filtering.
+    source = root / "input-opus.mp4"
+    run(*ff, "-i", wav, "-c:a", "libopus", source)
+    tracks = []
+    for cmd, name in ((ff, "ff"), (wd, "wd")):
+        dest = root / (name + "-split.mp4")
+        run(*cmd, "-itsoffset", "0.025", "-ss", "0.4", "-i", source, "-t", "0.15",
+            "-map", "0:a", "-map", "0:a", "-c:a:0", "copy", "-c:a:1", "flac", dest)
+        clock = json.loads(run(probe, "-v", "error", "-show_entries", "packet=stream_index,pts,dts,duration",
+                               "-of", "json", dest))["packets"]
+        pcm = sample_array("h", run(*ff, "-threads", "1", "-i", dest, "-map", "0:a:1", "-f", "s16le", "-"))
+        tracks.append(([[p for p in clock if p["stream_index"] == i] for i in (0, 1)], pcm))
+    (a,x),(b,y) = tracks
+    assert a == b and len(x) == len(y) and max(abs(i-j) for i,j in zip(x,y)) <= 1
     # No packet reaches this output window. Classic MOV omits the track.
     empty = root / "empty.mp4"
     run(*wd, "-itsoffset", "0.125", "-i", wav, "-t", "0.1", "-c:a", "flac", empty)

@@ -50,7 +50,9 @@ fn build_sample_index(
 ) -> Vec<SampleEntry> {
     let total_samples: u64 = stts.iter().map(|&(count, _)| u64::from(count)).sum();
     let total_samples = total_samples as usize;
-    if total_samples == 0 {
+    // An empty fragmented initialization can carry PCM timing runs before
+    // any stored chunk. Only STSC/STCO identify physical samples in moov.
+    if total_samples == 0 || chunk_offsets.is_empty() {
         return Vec::new();
     }
 
@@ -228,6 +230,7 @@ struct TrackParseState {
     stts: Vec<(u32, u32)>,
     stsc: Vec<(u32, u32, u32)>,
     fixed_sample_size: u32,
+    size_count: u32,
     sample_sizes: Vec<u32>,
     chunk_offsets: Vec<u64>,
     sync_samples: Vec<u32>,
@@ -293,6 +296,7 @@ impl TrackParseState {
             stts: Vec::new(),
             stsc: Vec::new(),
             fixed_sample_size: 0,
+            size_count: 0,
             sample_sizes: Vec::new(),
             chunk_offsets: Vec::new(),
             sync_samples: Vec::new(),
@@ -482,6 +486,12 @@ impl Mp4Demuxer {
                 continue;
             };
 
+            if tps.size_count > 0 && tps.chunk_offsets.is_empty() {
+                return Err(Error::invalid_data(
+                    "mp4/stbl",
+                    "declared samples have no chunk offsets",
+                ));
+            }
             let timescale = tps.timescale.max(1);
             let time_base = Rational::new(1, timescale as i32);
             let pcm_indexed = matches!(&stsd.fourcc, b"ms\x00\x02" | b"ms\x00\x11")
@@ -527,10 +537,10 @@ impl Mp4Demuxer {
                     &tps.ctts,
                 )
             };
-            let nb_frames = if linear_pcm_width.is_some() {
-                Some(u64::from(tps.stts[0].0))
-            } else if samples.is_empty() {
+            let nb_frames = if samples.is_empty() {
                 None
+            } else if linear_pcm_width.is_some() {
+                Some(u64::from(tps.stts[0].0))
             } else {
                 Some(samples.len() as u64)
             };
@@ -786,7 +796,16 @@ impl Mp4Demuxer {
             } else {
                 None
             };
-            desc.start_time = if let Some((delay, _)) = desc.single_media_edit() {
+            desc.start_time = if is_fragmented
+                && samples.is_empty()
+                && tps.is_audio()
+                && codec_id != CodecId::Aac
+                && desc.indexed_gapless().is_none()
+            {
+                // A moov without samples does not locate the first audio
+                // packet. mov_read_header seeds initial skip only for AAC.
+                Timestamp::NONE
+            } else if let Some((delay, _)) = desc.single_media_edit() {
                 Timestamp::new(delay)
             } else {
                 Timestamp::from_option(
@@ -957,9 +976,14 @@ impl Mp4Demuxer {
                         .iter_mut()
                         .find(|t| t.id == p.track_id && t.start_time.is_none())
                 {
-                    t.start_time =
-                        p.pts
-                            .rescale(p.time_base, t.time_base, wedeo_core::Rounding::NearInf);
+                    let shift = t.single_media_edit().map_or(0, |(delay, edit)| {
+                        delay.saturating_sub(edit.media_time.raw())
+                    });
+                    t.start_time = p
+                        .pts
+                        .rescale(p.time_base, t.time_base, wedeo_core::Rounding::NearInf)
+                        .checked_add(shift)
+                        .unwrap_or(Timestamp::NONE);
                 }
                 bytes += p.len();
                 replay.push_back(p);
@@ -1390,7 +1414,8 @@ impl Mp4Demuxer {
                     if let Some((delay, edit)) = desc.single_media_edit()
                         && (matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
                             || delay > 0
-                            || self.probe_order)
+                            || self.probe_order
+                            || self.copy_seek_active)
                     {
                         keep_ticks = gapless::classic_keep(
                             desc,
@@ -1627,6 +1652,10 @@ impl Mp4Demuxer {
                     );
                     let tail = duration.saturating_sub(keep);
                     if tail > 0
+                        // A short physical STTS entry by itself does not
+                        // inject a decoder discard in mov_finalize_packet.
+                        && (!(self.copy_seek_active || self.probe_order)
+                            || pkt.pts.raw().saturating_add(physical_duration) > desc.duration)
                         && !pkt
                             .side_data
                             .iter()
@@ -1808,6 +1837,12 @@ impl Demuxer for Mp4Demuxer {
         Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }
 
+    fn indexed_decode_seek(&self) -> bool {
+        self.header
+            .tracks
+            .iter()
+            .any(|track| track.params.audio().is_some())
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         self.position_copy(movie_us)
     }
@@ -2484,7 +2519,8 @@ fn parse_stbl(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -
             b"stts" => tps.stts = boxes::parse_stts(io)?,
             b"stsc" => tps.stsc = boxes::parse_stsc(io)?,
             b"stsz" => {
-                let (fixed, _count, per_sample) = boxes::parse_stsz(io)?;
+                let (fixed, count, per_sample) = boxes::parse_stsz(io)?;
+                tps.size_count = count;
                 tps.fixed_sample_size = fixed;
                 tps.sample_sizes = per_sample;
             }

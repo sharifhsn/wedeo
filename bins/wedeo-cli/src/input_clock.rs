@@ -9,6 +9,49 @@ pub(crate) fn reordered_dts(pending: &mut Vec<Option<i64>>, pts: Option<i64>) ->
     pending.remove(0)
 }
 
+/// Parse FFmpeg duration syntax on the integer AV_TIME_BASE clock. As in
+/// av_parse_time, digits below one microsecond do not round into the next tick.
+pub(crate) fn duration_us(text: &str) -> Result<i64> {
+    let invalid = || Error::invalid_argument("ffmpeg", format!("invalid duration '{text}'"));
+    let text = text.trim();
+    let negative = text.starts_with('-');
+    let value = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let (value, digits) = if let Some(v) = value.strip_suffix("ms") {
+        (v, 3)
+    } else if let Some(v) = value.strip_suffix("us") {
+        (v, 0)
+    } else {
+        (value.strip_suffix('s').unwrap_or(value), 6)
+    };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) || whole.is_empty() && fraction.is_empty() {
+        return Err(invalid());
+    }
+    let mut seconds = 0i64;
+    if !whole.is_empty() {
+        for (i, field) in whole.split(':').enumerate() {
+            if i > 2 || field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(invalid());
+            }
+            let n: i64 = field.parse().map_err(|_| invalid())?;
+            seconds = seconds
+                .checked_mul(60)
+                .and_then(|v| v.checked_add(n))
+                .ok_or_else(invalid)?;
+        }
+    }
+    let mut ticks = seconds;
+    let mut decimals = fraction.bytes();
+    for _ in 0..digits {
+        let decimal = i64::from(decimals.next().unwrap_or(b'0') - b'0');
+        ticks = ticks
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(decimal))
+            .ok_or_else(invalid)?;
+    }
+    Ok(if negative { -ticks } else { ticks })
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputClock {
     pub raw: Option<RawInput>,
@@ -109,23 +152,60 @@ pub(crate) fn open_input(
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum RecordingDuration {
-    Input,
-    Output,
+#[derive(Clone, Copy, Default)]
+pub(crate) enum TrimMode {
+    #[default]
+    Rebase,
+    Preserve,
+    InputDuration,
+    OutputDuration,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InputTrimClock {
+    pub decoder_origin_us: i64,
+    origin_us: i64,
+    mode: TrimMode,
+}
+
+impl InputTrimClock {
+    pub fn filter(self, mut range: wedeo::graph::ClipRange) -> impl wedeo::graph::AudioFilter {
+        let shift = rescale_q(self.origin_us, TIME_BASE_Q, range.time_base);
+        range.start = Timestamp::new(range.start.raw().saturating_add(shift));
+        range.end = Timestamp::new(range.end.raw().saturating_add(shift));
+        recording_trim(range, self.mode, Default::default())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct EncoderBlockSize {
+    pub configured: u32,
+    pub first_block: Option<std::sync::Arc<std::sync::OnceLock<u32>>>,
+}
+
+impl EncoderBlockSize {
+    fn samples(&self) -> Option<i64> {
+        let n = match &self.first_block {
+            Some(selected) => *selected.get()?,
+            None => self.configured,
+        };
+        (n > 0).then_some(i64::from(n))
+    }
 }
 
 /// FFmpeg's duration-only atrim starts counting at its first decoded sample.
 /// Keep its PTS for the encoder, including any gap before that first sample.
 pub(crate) fn recording_trim(
     range: wedeo::graph::ClipRange,
-    duration: Option<RecordingDuration>,
+    mode: TrimMode,
+    encoder_block: EncoderBlockSize,
 ) -> impl wedeo::graph::filter::AudioFilter {
     use wedeo::graph::filter::{AudioFilter, TrimFilter, on_sample_clock};
     struct RecordingTrim {
         trim: TrimFilter,
         from_first: bool,
         encoder_end: Option<(Timestamp, Rational)>,
+        encoder_block: EncoderBlockSize,
         finished: Option<bool>,
     }
     impl AudioFilter for RecordingTrim {
@@ -133,17 +213,10 @@ pub(crate) fn recording_trim(
             self.finished
         }
         fn process(&mut self, block: AudioBlock, pool: &BufferPool) -> Result<Option<AudioBlock>> {
-            // ffmpeg_enc.c also refuses a new frame whose starting PTS
-            // reaches the output deadline. A crossing frame can still pass.
-            if let Some((end, tb)) = self.encoder_end
-                && let Some(pts) = block.pts.get()
-                && pts >= rescale_q_rnd(end.raw(), tb, block.time_base, Rounding::Up, false)
-            {
-                self.finished = Some(true);
+            if block.nb_samples == 0 {
                 return Ok(None);
             }
             if self.from_first
-                && block.nb_samples > 0
                 && let Some(pts) = block.pts.get()
             {
                 let duration = self.trim.range.rescale(block.time_base).end.raw();
@@ -153,6 +226,24 @@ pub(crate) fn recording_trim(
                     block.time_base,
                 );
                 self.from_first = false;
+            }
+            if let Some((end, tb)) = self.encoder_end
+                && let Some(pts) = block.pts.get()
+            {
+                let deadline = rescale_q_rnd(end.raw(), tb, block.time_base, Rounding::Up, false);
+                if let Some(size) = self.encoder_block.samples() {
+                    // check_recording_time runs on encoder frames. The frame
+                    // crossing the deadline may contain several decoder blocks.
+                    let first = self.trim.range.start.raw();
+                    let span = deadline.saturating_sub(first).max(0);
+                    let frames = span / size + i64::from(span % size != 0);
+                    let stop = first.saturating_add(frames.saturating_mul(size));
+                    self.trim.range.end = Timestamp::new(self.trim.range.end.raw().min(stop));
+                    self.encoder_end = None;
+                } else if pts >= deadline {
+                    self.finished = Some(true);
+                    return Ok(None);
+                }
             }
             if self.finished.is_some()
                 && let Some(pts) = block.pts.get()
@@ -164,16 +255,44 @@ pub(crate) fn recording_trim(
             self.trim.process(block, pool)
         }
     }
+    let from_first = matches!(mode, TrimMode::InputDuration | TrimMode::OutputDuration);
     on_sample_clock(RecordingTrim {
-        trim: TrimFilter::new(range, duration.is_none()),
-        from_first: duration.is_some(),
-        finished: duration.map(|_| false),
-        encoder_end: matches!(duration, Some(RecordingDuration::Output))
+        trim: TrimFilter::new(range, matches!(mode, TrimMode::Rebase)),
+        from_first,
+        encoder_block,
+        finished: from_first.then_some(false),
+        encoder_end: matches!(mode, TrimMode::OutputDuration)
             .then_some((range.end, range.time_base)),
     })
 }
 
 impl InputClock {
+    pub fn trim_clock(&self, source: &ContainerHeader) -> InputTrimClock {
+        let mode = if self.seek_us.is_none() {
+            TrimMode::InputDuration
+        } else if self.copy_ts {
+            TrimMode::Preserve
+        } else {
+            TrimMode::Rebase
+        };
+        // ffmpeg_demux sets trim_start_us on the original file clock for
+        // -copyts, or the zero-origin movie clock for -start_at_zero.
+        let origin_us = if self.copy_ts && self.keep_origin && self.seek_us.is_some() {
+            source
+                .start_time
+                .rescale(source.time_base, TIME_BASE_Q, Rounding::NearInf)
+                .get()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        InputTrimClock {
+            decoder_origin_us: self.decoder_origin_us(),
+            origin_us,
+            mode,
+        }
+    }
+
     pub(crate) fn decoder_origin_us(&self) -> i64 {
         if self.copy_ts {
             0
@@ -182,10 +301,11 @@ impl InputClock {
         }
     }
 
-    pub(crate) fn seek_copy(
+    pub(crate) fn position_input(
         &self,
         demux: &mut dyn Demuxer,
         input: wedeo::graph::ClipRange,
+        copy_only: bool,
     ) -> Result<Option<wedeo::graph::ClipRange>> {
         let h = demux.header();
         let origin = h
@@ -196,7 +316,12 @@ impl InputClock {
         let Some(start) = self.seek_us else {
             return Ok(None);
         };
-        let positioned = demux.seek_for_packet_copy(start.saturating_add(origin))?;
+        let target = start.saturating_add(origin);
+        let positioned = if copy_only || demux.indexed_decode_seek() {
+            demux.seek_for_packet_copy(target)?
+        } else {
+            false
+        };
         Ok(positioned.then(|| {
             wedeo::graph::ClipRange::from_ticks(
                 if self.copy_ts { 0 } else { start },
@@ -227,7 +352,14 @@ impl InputClock {
         let mut header = source.clone();
         let mut shifts = Vec::new();
         for track in &mut header.tracks {
-            let mut shift = rescale_q(offset, TIME_BASE_Q, track.time_base);
+            // FFmpeg adds the file offset and subtracts the input seek before
+            // rounding into packet ticks. The clip stage subtracts its origin
+            // later, so restore that origin on the same clock here.
+            let seek = self.decoder_origin_us();
+            let origin_ticks = rescale_q(seek, TIME_BASE_Q, track.time_base);
+            let input_shift = rescale_q(offset.saturating_sub(seek), TIME_BASE_Q, track.time_base)
+                .saturating_add(origin_ticks);
+            let mut shift = input_shift;
             if let Some((delay, mut media)) = track.single_media_edit() {
                 if delay > 0
                     && media.media_time.get() == Some(0)
@@ -306,7 +438,7 @@ impl InputClock {
             }
             track.start_time = track
                 .start_time
-                .checked_add(rescale_q(offset, TIME_BASE_Q, track.time_base))
+                .checked_add(input_shift)
                 .unwrap_or(Timestamp::NONE);
             if shift != 0 {
                 shifts.push((track.id, shift, track.time_base));

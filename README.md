@@ -26,6 +26,12 @@ uvx wedeo ffmpeg -i input.wav -ar 16000 -ac 1 ffmpeg-style.wav
 uvx wedeo transcode -i input.wav --sample-rate 16000 --channels 1 -o native-style.wav
 ```
 
+In the source checkout, an input-side `-ss` starts decoding at the container's indexed packet. AAC and MP3 decoder history can affect the first samples after a seek. For an exact slice of the continuously decoded audio, use the native range command. This example extracts 150 ms starting at 400 ms:
+
+```sh
+target/debug/wedeo transcode -i soundtrack.mkv --from 0.4 --duration 0.15 --no-video --audio pcm_s16le -o cut.wav
+```
+
 The source checkout also supports piped input for transcoding. To decode a
 streamed Ogg Opus file, run either command after building the CLI:
 

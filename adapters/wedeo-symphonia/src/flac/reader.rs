@@ -297,6 +297,9 @@ impl Demuxer for Reader {
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
         Ok(self.next()?.map_or(RecvStatus::Eof, RecvStatus::Ready))
     }
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         let tb = self.header.tracks[0].time_base;
         let tick = rescale_q(movie_us, TIME_BASE_Q, tb);

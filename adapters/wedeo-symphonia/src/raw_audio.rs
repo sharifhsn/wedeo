@@ -300,6 +300,9 @@ impl<H: FrameInfo> Demuxer for Reader<H> {
             .next_packet()?
             .map_or(RecvStatus::Eof, RecvStatus::Ready))
     }
+    fn indexed_decode_seek(&self) -> bool {
+        true
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         let target = rescale_q(movie_us, TIME_BASE_Q, H::CLOCK);
         if target < self.next_dts {

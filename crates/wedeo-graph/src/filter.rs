@@ -131,12 +131,11 @@ impl DecodedAudioClock {
         // ffmpeg_demux applies the input offset in packet ticks before
         // ffmpeg_dec resolves the sample clock. At a half-sample seek,
         // rounding an absolute PTS and then subtracting the origin differs.
-        // Integer sample clocks need no phase adjustment. A coarser clock
-        // cannot represent this offset; retain its existing sample anchors.
-        let sub_sample = i64::from(input_tb.num) * i64::from(rate) < i64::from(input_tb.den);
-        let (input_origin, sample_origin) = if self.origin_us == 0 || !sub_sample {
+        let (input_origin, sample_origin) = if self.origin_us == 0 || input_tb == sample_tb {
             (0, 0)
         } else {
+            // The decoder sees a shift in packet ticks; the following
+            // input trim uses the requested in-point in sample ticks.
             (
                 rescale_q(self.origin_us, wedeo_core::TIME_BASE_Q, input_tb),
                 rescale_q(self.origin_us, wedeo_core::TIME_BASE_Q, sample_tb),

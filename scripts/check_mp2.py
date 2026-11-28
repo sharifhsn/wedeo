@@ -79,6 +79,20 @@ def main():
         gained = [sample_array("h", run(*tool, "-i", ref, "-af", "volume=0.25", "-f", "s16le", "-"))
                   for tool in (ff, wd)]
         assert all(len(x) == len(noise) for x in gained) and max(abs(a-b) for a,b in zip(*gained)) <= 1
+        # MP4 object type 0x6b covers both Layer II and III. FFmpeg can
+        # retain the Layer III tag when it remuxes the actual Layer II frames.
+        run(*ff, "-i", src, "-c:a", "mp2", "-f", "mp4", ref)
+        run(*ff, "-i", ref, "-c:a", "copy", "-write_crc32", "0", "-f", "matroska", out)
+        wire = out.read_bytes().replace(b"A_MPEG/L2", b"A_MPEG/L3", 1)
+        assert b"A_MPEG/L3" in wire
+        out.write_bytes(wire)
+        expected = sample_array("h", run(*ff, "-i", out, "-f", "s16le", "-"))
+        actual = sample_array("h", run(*wd, "-i", "pipe:0", "-f", "s16le", "-", data=wire))
+        assert any(expected) and len(actual) == len(expected)
+        assert max(abs(a-b) for a,b in zip(expected, actual)) <= 1
+        report = json.loads(run(args.wedeo, "inspect", "--verify", "--json", out))
+        assert report["verified"] and report["decoded_units"] > 0
+
         # 128 kb/s, 44.1 kHz mono: the 94 allocation bits in B.2b are zero.
         protected = bytes.fromhex("ff fc 80 c4 e2 f3") + bytes(411)
         out.write_bytes(protected * 5)
