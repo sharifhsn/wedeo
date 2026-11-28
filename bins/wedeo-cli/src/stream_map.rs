@@ -21,6 +21,10 @@ pub(crate) fn single_audio_output(format: &str) -> bool {
     ) || wedeo::formats::wav::raw_pcm::RawPcm::named(format).is_some()
 }
 
+pub(crate) fn selection_probe(format: &str, rules: &[Rule]) -> Option<wedeo::core::ProbeLimits> {
+    (single_audio_output(format) && rules.iter().all(|r| r.optional)).then(Default::default)
+}
+
 /// Prefer streams with packet data. FFmpeg uses DEFAULT to break ties within
 /// an input before comparing channel counts across files. Earlier indices win ties.
 pub(crate) fn best_audio<'a>(

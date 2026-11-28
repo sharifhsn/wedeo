@@ -65,10 +65,22 @@ pub fn open_packet_demuxer(
 /// Open a demuxer for playback, packet reporting or verification of stored media.
 pub fn open_demuxer_with_purpose(
     reg: &Registry,
+    source: Box<dyn ByteSource>,
+    ext: Option<&str>,
+    policy: ErrorPolicy,
+    purpose: DemuxPurpose,
+) -> Result<Box<dyn Demuxer>> {
+    open_demuxer_with_probe(reg, source, ext, policy, purpose, None)
+}
+
+/// Open with optional stream-discovery limits. Probed pipe bytes are replayed once.
+pub fn open_demuxer_with_probe(
+    reg: &Registry,
     mut source: Box<dyn ByteSource>,
     ext: Option<&str>,
     policy: ErrorPolicy,
     purpose: DemuxPurpose,
+    limits: Option<wedeo_core::ProbeLimits>,
 ) -> Result<Box<dyn Demuxer>> {
     let mut head = Vec::with_capacity(PROBE_BYTES);
     let mut buf = [0u8; 4096];
@@ -113,7 +125,10 @@ pub fn open_demuxer_with_purpose(
         })
     };
 
-    factory.open_with_purpose(rewound, policy, purpose)
+    match limits {
+        Some(limits) => factory.open_with_probe(rewound, policy, purpose, limits),
+        None => factory.open_with_purpose(rewound, policy, purpose),
+    }
 }
 
 /// Shared single-track demux + decode state machine backing [`crate::audio::AudioReader`]

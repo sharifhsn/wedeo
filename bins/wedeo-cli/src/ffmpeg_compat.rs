@@ -82,6 +82,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     // Input-scoped pending options (before -i)
     let mut layouts = LayoutOptions::default();
     let mut offset_us = None;
+    let mut probe = None;
     let mut dts_delta_threshold_us = None;
     let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
@@ -160,6 +161,19 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
                     })?;
             }
+            "-probesize" | "-analyzeduration" => {
+                let value = next_arg(args, &mut i, arg)?;
+                let limit = probe.get_or_insert_with(wedeo::core::ProbeLimits::default);
+                let minimum = if arg == "-probesize" { 32 } else { 0 };
+                let n = parse_probe_value(&value, minimum).ok_or_else(|| {
+                    Error::invalid_argument("ffmpeg", format!("invalid {arg}: {value}"))
+                })?;
+                if arg == "-probesize" {
+                    limit.bytes = n as u64;
+                } else {
+                    limit.duration_us = n;
+                }
+            }
             "-dts_delta_threshold" => {
                 let seconds = next_arg(args, &mut i, arg)?
                     .parse::<f32>()
@@ -225,6 +239,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     channels.take(),
                     input_layouts.last_declared(),
                 );
+                let probe = probe.take();
                 let no_audio = std::mem::take(&mut audio_disabled);
                 let no_video = std::mem::take(&mut video_disabled);
                 if raw.is_none()
@@ -239,6 +254,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         no_video,
                         clock: InputClock {
                             raw,
+                            probe,
                             keep_origin: false,
                             copy_ts: false,
                             seek_us: None,
@@ -328,8 +344,6 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             | "-fflags"
             | "-flags"
             | "-muxpreload"
-            | "-probesize"
-            | "-analyzeduration"
             | "-q:v"
             | "-qscale:v"
             | "-r" => {
@@ -470,6 +484,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if probe.is_some() {
+        return Err(Error::invalid_argument(
+            "ffmpeg",
+            "probe limits belong before an input",
+        ));
+    }
     if offset_us.is_some() {
         return Err(Error::invalid_argument(
             "ffmpeg",
@@ -727,6 +747,40 @@ pub(crate) fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<S
     args.get(*idx).cloned().ok_or_else(|| {
         Error::invalid_argument("ffmpeg", format!("option {flag} requires an argument"))
     })
+}
+
+// libavutil/eval.c: av_strtod applies an SI prefix, optional binary i,
+// and an optional eightfold B suffix before integer option conversion.
+fn parse_probe_value(s: &str, minimum: i64) -> Option<i64> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<i64>() {
+        return (n >= minimum).then_some(n);
+    }
+    let (text, factor) = s.strip_suffix('B').map_or((s, 1.0), |n| (n, 8.0));
+    let (text, binary) = text.strip_suffix('i').map_or((text, false), |n| (n, true));
+    let (number, scale) = match text.as_bytes().last()? {
+        suffix @ (b'k' | b'K' | b'M' | b'G' | b'T' | b'P' | b'E' | b'm' | b'u' | b'n') => {
+            let power = match suffix {
+                b'k' | b'K' => 1,
+                b'M' => 2,
+                b'G' => 3,
+                b'T' => 4,
+                b'P' => 5,
+                b'E' => 6,
+                b'm' => -1,
+                b'u' => -2,
+                _ => -3,
+            };
+            (
+                &text[..text.len() - 1],
+                if binary { 1024_f64 } else { 1000_f64 }.powi(power),
+            )
+        }
+        _ if binary => return None,
+        _ => (text, 1.0),
+    };
+    let n = number.parse::<f64>().ok()? * scale * factor;
+    (n >= minimum as f64 && n < i64::MAX as f64).then(|| n.round_ties_even() as i64)
 }
 
 fn parse_bitrate(s: &str) -> Result<i64> {

@@ -385,6 +385,11 @@ pub fn build(
     let mut demuxers = Vec::new();
     let mut headers = Vec::new();
     let mut stdin = false;
+    let auto_probe = spec
+        .graph
+        .is_none()
+        .then(|| crate::stream_map::selection_probe(out_fmt, &spec.physical))
+        .flatten();
     for spec in &spec.inputs {
         if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:")
             && std::mem::replace(&mut stdin, true)
@@ -398,6 +403,7 @@ pub fn build(
             crate::input_clock::stdin_source(&spec.path),
             policy,
             req.input_purpose(Some(&spec.clock)),
+            spec.clock.probe.or(auto_probe),
         )?;
         let mut header = demux.header().clone();
         spec.layouts.apply_input(&mut header)?;

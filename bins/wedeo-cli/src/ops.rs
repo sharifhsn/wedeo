@@ -47,7 +47,7 @@ pub fn open_demuxer_path(
     path: &str,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
-    open_demuxer_path_for(reg, path, policy, DemuxPurpose::Playback)
+    open_demuxer_path_for(reg, path, policy, DemuxPurpose::Playback, None)
 }
 
 pub(crate) fn open_demuxer_path_for(
@@ -55,12 +55,20 @@ pub(crate) fn open_demuxer_path_for(
     path: &str,
     policy: ErrorPolicy,
     purpose: DemuxPurpose,
+    limits: Option<wedeo::core::ProbeLimits>,
 ) -> Result<Box<dyn Demuxer>> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
     if let Some(sub) = try_open_text_subtitle_demuxer(path, ext)? {
         return Ok(sub);
     }
-    wedeo::open_demuxer_with_purpose(reg, Box::new(FileSource::open(path)?), ext, policy, purpose)
+    wedeo::open_demuxer_with_probe(
+        reg,
+        Box::new(FileSource::open(path)?),
+        ext,
+        policy,
+        purpose,
+        limits,
+    )
 }
 
 /// Lightweight in-memory WebVTT / SubRip (`.vtt` / `.srt`) demuxer so
@@ -1198,6 +1206,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             crate::input_clock::stdin_source(&req.input),
             policy,
             DemuxPurpose::Playback,
+            clock.probe,
         )?
     } else if req.verify || req.decoded_proof {
         let ext = Path::new(&req.input).extension().and_then(|e| e.to_str());
@@ -2251,6 +2260,10 @@ fn build_transcode_graph(
             source,
             policy,
             req.input_purpose(clock),
+            clock.and_then(|c| {
+                c.probe
+                    .or_else(|| crate::stream_map::selection_probe(&out_fmt, &req.stream_maps))
+            }),
         )?;
         let selected = if let Some(layouts) = req
             .ffmpeg_input_layouts
@@ -3920,6 +3933,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             source,
             policy,
             DemuxPurpose::Playback,
+            clock.and_then(|c| c.probe),
         )?;
         let stored: Vec<_> = demuxer
             .header()

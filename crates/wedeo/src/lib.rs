@@ -14,7 +14,9 @@ mod png;
 #[cfg(feature = "png")]
 pub use png::write_rgba8_png;
 mod reader;
-pub use reader::{open_demuxer, open_demuxer_with_purpose, open_packet_demuxer};
+pub use reader::{
+    open_demuxer, open_demuxer_with_probe, open_demuxer_with_purpose, open_packet_demuxer,
+};
 pub mod video;
 
 pub use wedeo_core as core;

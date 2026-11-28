@@ -191,6 +191,23 @@ def check_soundtrack_selection(cli, root, oracle):
         for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
             result = subprocess.run([*tool, *muted, *mapping, "-f", "s16le", "-"], capture_output=True)
             assert result.returncode and not result.stdout and b"disabled" in result.stderr, (tool, mapping)
+    # Discovery uses bytes and media time. The preferred stereo track starts
+    # late. Check full PCM on a seekable file and a pipe with the identical bytes.
+    long_wave = root / "long.wav"
+    with wave.open(str(first), "rb") as short, wave.open(str(long_wave), "wb") as out:
+        out.setparams(short.getparams())
+        out.writeframes(short.readframes(short.getnframes()) * 40)
+    delayed = root / "late-audio.mkv"
+    run(oracle, "-v", "error", "-i", long_wave, "-itsoffset", "3", "-i", stereo,
+        "-map", "0:a", "-map", "1:a", "-c", "copy", "-disposition:a:0", "0",
+        "-disposition:a:1", "default", delayed)
+    for flags, intended in (([], stereo), (["-probesize", "64Ki"], long_wave),
+                            (["-analyzeduration", "1M"], long_wave)):
+        expected = pcm(intended, 0)
+        for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
+            for path, wire in ((delayed, None), ("pipe:0", delayed.read_bytes())):
+                raw = subprocess.check_output([*tool, *flags, "-i", path, "-f", "s16le", "-"], input=wire)
+                assert raw == expected, (flags, path)
     print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 

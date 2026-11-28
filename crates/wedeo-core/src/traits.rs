@@ -118,6 +118,21 @@ pub enum DemuxPurpose {
     Verify,
 }
 
+/// FFmpeg input analysis budget. A zero duration selects the format default.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeLimits {
+    pub duration_us: i64,
+    pub bytes: u64,
+}
+impl Default for ProbeLimits {
+    fn default() -> Self {
+        Self {
+            duration_us: 0,
+            bytes: 5_000_000,
+        }
+    }
+}
+
 /// Factory for probing and opening a container demuxer.
 pub trait DemuxerFactory: Send + Sync {
     fn descriptor(&self) -> &DemuxerDescriptor;
@@ -156,6 +171,17 @@ pub trait DemuxerFactory: Send + Sync {
             DemuxPurpose::PacketReport => self.open_for_probe(source, policy),
             DemuxPurpose::Verify => self.open_for_verify(source, policy),
         }
+    }
+    /// Open with a discovery budget for stream selection. Formats without a
+    /// timed discovery pass use their ordinary opening and seek semantics.
+    fn open_with_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        purpose: DemuxPurpose,
+        _limits: ProbeLimits,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open_with_purpose(source, policy, purpose)
     }
     /// Open for packet inspection, retaining transport framing and file interleaving.
     fn open_for_probe(

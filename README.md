@@ -194,6 +194,8 @@ For an export that takes one soundtrack, such as WAV, FLAC or ADTS, Wedeo's FFmp
 wedeo ffmpeg -i source.mkv -map 0 -c copy -disposition:a:0 0 -disposition:a:1 default output.mp4
 ```
 
+For Matroska inputs with competing soundtracks, `-analyzeduration` sets the per-stream discovery time in microseconds and `-probesize` sets the input packet-byte budget. Both belong before the corresponding `-i`. The defaults are five seconds and 5,000,000 bytes. A default soundtrack that first appears after discovery can be selected explicitly with `-map`.
+
 To reproduce from this checkout with FFmpeg, FFprobe, Python 3, and uv installed, run `python3 scripts/check_multitrack_remux.py`. [User report](https://ffmpeg.org/pipermail/ffmpeg-user/2012-May/006470.html) · [FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Automatic-stream-selection)
 
 ## Run the studio locally

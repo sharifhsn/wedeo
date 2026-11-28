@@ -3,21 +3,33 @@ use super::{MkvDemuxer, MkvTrackState};
 use std::collections::VecDeque;
 use wedeo_core::{CodecId, Demuxer, Error, Packet, PacketFlags, RecvStatus, Result, rescale_q};
 
-/// The forward-input header probe can already hold packets from the first
-/// clusters. Restore their logical cursor together with the retained bytes.
-struct PipeCheckpoint {
+/// Restore the physical byte position and the packets already parsed at that
+/// position. A forward input retains only the bytes needed to replay the suffix.
+pub(super) struct CursorCheckpoint {
     position: u64,
     in_cluster: bool,
     cluster_end: Option<u64>,
     cluster_time: i64,
     cluster_offset: u64,
     tracks: Vec<MkvTrackState>,
+    health: wedeo_core::StreamHealth,
     pending: VecDeque<Packet>,
-    retention: wedeo_core::io::ReplayRetention,
+    retention: Option<wedeo_core::io::ReplayRetention>,
 }
-impl PipeCheckpoint {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn capture(m: &mut MkvDemuxer) -> Option<Self> {
+impl CursorCheckpoint {
+    pub(super) fn capture(m: &mut MkvDemuxer) -> Option<Self> {
+        let retention = if m.io.is_seekable() {
+            None
+        } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                Some(m.io.retain_for_replay(tempfile::spooled_tempfile(1024 * 1024)))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return None;
+            }
+        };
         Some(Self {
             position: m.io.tell(),
             in_cluster: m.in_cluster,
@@ -25,35 +37,35 @@ impl PipeCheckpoint {
             cluster_time: m.cluster_timecode,
             cluster_offset: m.cluster_offset,
             tracks: m.tracks.clone(),
+            health: m.health.clone(),
             pending: m.pending_packets.clone(),
-            retention: m
-                .io
-                .retain_for_replay(tempfile::spooled_tempfile(1024 * 1024)),
+            retention,
         })
     }
-    #[cfg(target_arch = "wasm32")]
-    fn capture(_: &mut MkvDemuxer) -> Option<Self> {
-        None
+    pub(super) fn restore(&self, m: &mut MkvDemuxer) -> Result<()> {
+        m.io.seek_abs(self.position)
+            .map_err(|e| Error::io("mkv/seek", &e))?;
+        m.in_cluster = self.in_cluster;
+        m.cluster_end = self.cluster_end;
+        m.cluster_timecode = self.cluster_time;
+        m.cluster_offset = self.cluster_offset;
+        m.tracks.clone_from(&self.tracks);
+        m.health.clone_from(&self.health);
+        m.pending_packets.clone_from(&self.pending);
+        Ok(())
     }
 }
-impl Drop for PipeCheckpoint {
+impl Drop for CursorCheckpoint {
     fn drop(&mut self) {
-        self.retention.release();
+        if let Some(retention) = &self.retention {
+            retention.release();
+        }
     }
 }
 impl MkvDemuxer {
-    fn rewind_copy(&mut self, pos: u64, checkpoint: Option<&PipeCheckpoint>) -> Result<()> {
+    fn rewind_copy(&mut self, pos: u64, checkpoint: Option<&CursorCheckpoint>) -> Result<()> {
         if let Some(c) = checkpoint.filter(|c| pos < c.position) {
-            self.io
-                .seek_abs(c.position)
-                .map_err(|e| Error::io("mkv/seek", &e))?;
-            self.in_cluster = c.in_cluster;
-            self.cluster_end = c.cluster_end;
-            self.cluster_timecode = c.cluster_time;
-            self.cluster_offset = c.cluster_offset;
-            self.tracks.clone_from(&c.tracks);
-            self.pending_packets.clone_from(&c.pending);
-            Ok(())
+            c.restore(self)
         } else {
             self.restart_cluster(pos)
         }
@@ -86,7 +98,7 @@ impl MkvDemuxer {
             .first_cluster_offset
             .ok_or_else(|| Error::not_found("mkv/seek", "no cluster for packet seek"))?;
         let checkpoint = if self.initial_pipe {
-            let Some(checkpoint) = PipeCheckpoint::capture(self) else {
+            let Some(checkpoint) = CursorCheckpoint::capture(self) else {
                 return Ok(false);
             };
             Some(checkpoint)

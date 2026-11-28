@@ -39,6 +39,8 @@ use crate::ebml::{
 
 #[path = "copy_seek.rs"]
 mod copy_seek;
+#[path = "probe.rs"]
+mod probe;
 
 /// Internal per-track state tracked by [`MkvDemuxer`].
 #[derive(Debug, Clone)]
@@ -90,6 +92,14 @@ impl MkvDemuxer {
     /// Open a Matroska/WebM stream and parse its `EBML` header, `Segment` info, `Tracks`,
     /// `Chapters`, `Attachments`, `Tags`, and `Cues`.
     pub fn open(source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Self> {
+        Self::open_with_probe(source, policy, None)
+    }
+
+    fn open_with_probe(
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        limits: Option<wedeo_core::ProbeLimits>,
+    ) -> Result<Self> {
         let mut demuxer = Self {
             io: BufByteSource::new(source),
             policy,
@@ -110,7 +120,8 @@ impl MkvDemuxer {
             pending_packets: VecDeque::new(),
         };
         demuxer.read_container_header()?;
-        demuxer.probe_audio_tracks()?;
+        let competing = demuxer.header.tracks.len() > 1;
+        demuxer.probe_audio_tracks(limits.filter(|_| competing))?;
         demuxer.initial_pipe = !demuxer.io.is_seekable();
         Ok(demuxer)
     }
@@ -118,7 +129,7 @@ impl MkvDemuxer {
     // WavPack integer/float precision and AC-3 speaker assignments live in coded headers.
     // Inspect the coded flags before a transcode chooses its encoder format.
     // Keep lookahead bounded for delayed tracks and replay everything on pipes.
-    fn probe_audio_tracks(&mut self) -> Result<()> {
+    fn probe_audio_tracks(&mut self, limits: Option<wedeo_core::ProbeLimits>) -> Result<()> {
         let mut waiting: Vec<_> = self
             .header
             .tracks
@@ -143,11 +154,27 @@ impl MkvDemuxer {
             track.packet_presence = Some(false);
         }
         let mut replay = VecDeque::new();
-        let mut bytes = 0;
+        let mut bytes = 0u64;
+        const REPLAY_BYTES: u64 = 8 * 1024 * 1024;
+        let mut checkpoint = None;
+        let byte_limit = limits.map_or(REPLAY_BYTES, |l| l.bytes);
+        let mut streams = limits.map(|_| vec![probe::Stream::default(); self.header.tracks.len()]);
         while (!waiting.is_empty() || !origins.is_empty())
-            && replay.len() < 128
-            && bytes < 8 * 1024 * 1024
+            && (limits.is_some() || replay.len() < 128)
+            && bytes < byte_limit
         {
+            if limits.is_some()
+                && checkpoint.is_none()
+                && bytes.saturating_add((replay.len() * std::mem::size_of::<Packet>()) as u64)
+                    >= REPLAY_BYTES
+            {
+                checkpoint = Some(copy_seek::CursorCheckpoint::capture(self).ok_or_else(|| {
+                    Error::unsupported(
+                        "mkv/probe",
+                        "stream discovery requires replay storage beyond 8 MiB",
+                    )
+                })?);
+            }
             let RecvStatus::Ready(packet) = self.read_packet()? else {
                 break;
             };
@@ -213,8 +240,22 @@ impl MkvDemuxer {
                 t.observe_first_pcm_packet(packet.len() as u64);
                 origins.swap_remove(i);
             }
-            bytes += packet.len();
-            replay.push_back(packet);
+            let i = packet.track_id.0 as usize;
+            let reached = streams
+                .as_mut()
+                .zip(limits)
+                .is_some_and(|(s, l)| s[i].reached(&packet, &self.header.tracks[i], l.duration_us));
+            // Even a packet with an empty payload consumes replay storage.
+            bytes = bytes.saturating_add(packet.len().max(1) as u64);
+            if checkpoint.is_none() {
+                replay.push_back(packet);
+            }
+            if reached {
+                break;
+            }
+        }
+        if let Some(checkpoint) = checkpoint {
+            checkpoint.restore(self)?;
         }
         self.header.update_start_from_tracks();
         replay.append(&mut self.pending_packets);
@@ -2007,6 +2048,20 @@ impl DemuxerFactory for MkvDemuxerFactory {
             return 25;
         }
         0
+    }
+
+    fn open_with_probe(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        _purpose: wedeo_core::DemuxPurpose,
+        limits: wedeo_core::ProbeLimits,
+    ) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(MkvDemuxer::open_with_probe(
+            source,
+            policy,
+            Some(limits),
+        )?))
     }
 
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
