@@ -295,7 +295,7 @@ impl OggOpusClock {
                 || count.saturating_sub(u64::from(sym.trim_end())),
                 |end| end.saturating_sub(start).min(count),
             );
-        let skip_start = self.keep_from.saturating_sub(start).min(keep) as u32;
+        let skip_start = self.keep_from.saturating_sub(start).min(count) as u32;
         let skip_end = (count - keep) as u32;
         pkt.pts = Timestamp::new((start as i64).saturating_sub(self.pre_skip as i64));
         pkt.dts = pkt.pts;

@@ -495,8 +495,19 @@ impl Reader {
             t.next = t.next.saturating_add(duration);
             page_dur += duration;
             let mut skip_end = 0;
+            if desc.codec_id == CodecId::Opus && h[5] & 4 != 0 && gp >= 0 {
+                // Every completed packet on an EOS page is bounded by the same
+                // terminal granule, including packets entirely past that bound.
+                skip_end = page_dur
+                    .saturating_sub(gp.saturating_sub(t.previous_granule))
+                    .clamp(0, duration);
+                if skip_end > 0 {
+                    pkt.duration = (duration - skip_end).max(1);
+                    t.next = pkt.pts.get().unwrap().saturating_add(pkt.duration);
+                }
+            }
             if p.last_in_page() && gp >= 0 {
-                if p.last_in_stream() && desc.codec_id != CodecId::Flac {
+                if p.last_in_stream() && desc.codec_id == CodecId::Vorbis {
                     skip_end =
                         (page_dur.saturating_sub(gp.saturating_sub(t.previous_granule))).max(0);
                 }
@@ -507,9 +518,6 @@ impl Reader {
             }
             let skip_start = t.opus_remaining.min(duration);
             t.opus_remaining -= skip_start;
-            if desc.codec_id == CodecId::Opus {
-                pkt.duration -= skip_end.min(duration);
-            }
             if skip_start != 0 || skip_end != 0 {
                 pkt.side_data.push(SideData::SampleTrim {
                     skip_start: skip_start as u32,
