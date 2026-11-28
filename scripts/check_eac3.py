@@ -85,6 +85,25 @@ def main():
                         from_movie=pcm(decoded)
                         run(*wd, "-i", out, "-c:a", "pcm_f32le", decoded)
                         assert pcm(decoded)==from_movie and pcm(movie)==pcm(out,True)
+        # MOV finalizes a group on the presentation clock before parsing its
+        # syncframes. One EOF-only syncframe can have no known packet duration.
+        for rate, bps, count, delay in [
+            (32000, 192000, 192, "0"), (48000, 192000, 288, "0.015"),
+            (48000, 2500000, 16700, "0.015"), (44100, 192000, 15343, "0.117"),
+        ]:
+            samples = signal(count, rate, 1)
+            data = samples.tobytes() if sys.byteorder == "little" else swapped(samples)
+            run(*ff, "-itsoffset", delay, "-f", "s16le", "-ar", str(rate), "-ac", "1",
+                "-i", "pipe:0", "-c:a", "eac3", "-b:a", str(bps), "-movie_timescale", str(rate),
+                "-f", "mp4", ref, data=data)
+            fields = ["-v", "error", "-show_entries",
+                      "packet=pts,dts,duration,size:packet_side_data=skip_samples,discard_padding",
+                      "-of", "json", ref]
+            assert json.loads(run(args.wedeo, "ffprobe", *fields))["packets"] == packets(ref)
+            opts = ["-i", ref, "-f", "s16le", "-"]
+            x, y = (sample_array("h", run(*prog, *opts)) for prog in (ff, wd))
+            assert len(x) == len(y) and x and max(abs(a-b) for a,b in zip(x,y)) <= 1, (rate,bps,count,delay)
+
         # These one-frame elementary files also resemble AV1 when only a
         # few bytes are considered. Probe stdin with no extension hint.
         for count, bps, frames in [(1, 192000, 1536), (255, 2500000, 512), (256, 2500000, 512)]:

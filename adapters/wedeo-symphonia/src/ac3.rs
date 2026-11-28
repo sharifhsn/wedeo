@@ -171,7 +171,10 @@ impl Ac3Decoder {
             );
             // For a leading empty edit the MP4 demuxer resolves the
             // terminal discard in presentation ticks (as in mov.c).
-            if edit.duration > 0 && (delay == 0 || pts >= stop) {
+            if (!self.enhanced || p.duration > 0)
+                && edit.duration > 0
+                && (delay == 0 || pts >= stop)
+            {
                 end = end.max(
                     n - rescale_q(stop.saturating_sub(pts), p.time_base, samples).clamp(0, n as i64)
                         as usize,

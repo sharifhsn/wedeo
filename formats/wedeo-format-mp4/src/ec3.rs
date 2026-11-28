@@ -99,9 +99,24 @@ pub(crate) fn samples(mut data: &[u8]) -> Result<u32> {
 pub(crate) fn split(
     desc: &TrackDescriptor,
     p: Packet,
-    final_sample: bool,
+    final_group_count: Option<usize>,
 ) -> Result<std::collections::VecDeque<Packet>> {
     let mut units = std::collections::VecDeque::new();
+    let edit = desc.single_media_edit().filter(|(_, e)| e.duration > 0);
+    // mov_finalize_packet bounds the final indexed group in presentation
+    // time. demux.c then applies that discard to each parsed syncframe.
+    let discard_window = edit
+        .filter(|(delay, _)| final_group_count.is_some() && *delay > 0)
+        .map(|(delay, media)| {
+            let start = p
+                .pts
+                .raw()
+                .saturating_sub(media.media_time.raw())
+                .saturating_add(delay);
+            let limit = desc.duration.min(delay.saturating_add(media.duration));
+            let keep = p.duration.min(limit.saturating_sub(start).max(0));
+            (start, start.saturating_add(keep), limit)
+        });
     let mut at = 0;
     let mut samples = 0;
     while at < p.len() {
@@ -127,16 +142,48 @@ pub(crate) fn split(
             .ok_or_else(|| Error::invalid_data("mp4/ec3", "invalid syncframe range"))?;
         unit.pos = p.pos.map(|v| v + at as u64);
         unit.duration = rescale_q(h.blocks as i64 * 256, tb, p.time_base);
+        // Without a following sync word the E-AC-3 parser releases its
+        // first frame at EOF before learning a packet duration. Its decoded
+        // block still contains the full number of samples in the header.
+        if final_group_count == Some(1)
+            && at == 0
+            && end == p.len()
+            && desc.indexed_gapless().is_none()
+        {
+            unit.duration = 0;
+            if let Some((_, media)) = edit {
+                let first = media.media_time.raw();
+                // mov_fix_index uses the edit duration as the last index
+                // interval when it has no following timestamp.
+                if first > 0 && first >= media.duration {
+                    unit.pts = unit.pts.checked_add(first).unwrap_or_default();
+                    unit.dts = unit.dts.checked_add(first).unwrap_or_default();
+                    unit.side_data.push(SideData::SampleTrim {
+                        skip_start: media.duration.clamp(0, i64::from(u32::MAX)) as u32,
+                        skip_end: 0,
+                    });
+                }
+            }
+            units.push_back(unit);
+            break;
+        }
         // An interior stts interval can be a rounded Matroska or 90 kHz tick.
         // Only the last sample duration or a real presentation edit can trim PCM.
-        let mut keep = if (final_sample && p.duration > 0)
+        let mut keep = if (final_group_count.is_some() && p.duration > 0)
             || matches!(desc.audio_extent, Some(wedeo_core::AudioExtent::OpenEdit))
         {
             (p.duration - offset).clamp(0, unit.duration)
         } else {
             unit.duration
         };
-        if let Some((_, edit)) = desc.single_media_edit().filter(|(_, e)| e.duration > 0) {
+        if let Some((start, first_discard, limit)) = discard_window {
+            let pts = start.saturating_add(offset);
+            keep = if pts < limit && first_discard != 0 {
+                first_discard.saturating_sub(pts).clamp(0, unit.duration)
+            } else {
+                unit.duration
+            };
+        } else if let Some((_, edit)) = edit {
             let edit_end = rescale_q(
                 edit.media_time.raw().saturating_add(edit.duration),
                 edit.time_base,

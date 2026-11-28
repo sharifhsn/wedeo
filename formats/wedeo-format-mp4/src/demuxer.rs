@@ -1424,12 +1424,7 @@ impl Mp4Demuxer {
                     && pkt.duration > 0
                 {
                     let mut keep_ticks = pkt.duration;
-                    if let Some((delay, edit)) = desc.single_media_edit()
-                        && (matches!(desc.codec_id, CodecId::Aac | CodecId::Mp2 | CodecId::Mp3)
-                            || delay > 0
-                            || self.probe_order
-                            || self.copy_seek_active)
-                    {
+                    if let Some((delay, edit)) = desc.single_media_edit() {
                         keep_ticks = gapless::classic_keep(
                             desc,
                             &pkt,
@@ -1838,7 +1833,7 @@ impl Demuxer for Mp4Demuxer {
         if track.present_sequence
             && let Some(seq) = &track.sequence
         {
-            self.ec3_units = crate::ec3::split(desc, p.clone(), false)?;
+            self.ec3_units = crate::ec3::split(desc, p.clone(), None)?;
             seq.project_ec3(
                 &track.samples,
                 track.current_sample - 1,
@@ -1849,7 +1844,8 @@ impl Demuxer for Mp4Demuxer {
             );
         } else {
             let final_sample = !self.is_fragmented && track.current_sample == track.samples.len();
-            self.ec3_units = crate::ec3::split(desc, p, final_sample)?;
+            self.ec3_units =
+                crate::ec3::split(desc, p, final_sample.then_some(track.samples.len()))?;
         }
         Ok(RecvStatus::Ready(self.ec3_units.pop_front().unwrap()))
     }

@@ -179,7 +179,11 @@ impl ProbeClock {
         }
         if self.media_start > 0 {
             // mov_fix_index accumulates skip_samples in edit-list track ticks.
-            if self.first && t.params.audio().is_some() && t.codec_id != CodecId::Vorbis {
+            if self.first
+                && skip == 0
+                && t.params.audio().is_some()
+                && t.codec_id != CodecId::Vorbis
+            {
                 skip = self
                     .media_start
                     .saturating_sub(pkt.pts.get().unwrap_or(0))
