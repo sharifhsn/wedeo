@@ -486,9 +486,22 @@ pub fn build(
         }
     }
     let mut opened = Vec::new();
-    for (input, demux) in spec.inputs.iter().zip(demuxers) {
+    let mut enabled = vec![BTreeSet::new(); demuxers.len()];
+    for &(_, file, port) in &physical {
+        enabled[file].insert(port);
+    }
+    for stage in &plan.stages {
+        if let Some(chain) = &stage.chain {
+            for input in &chain.inputs {
+                if let Input::Track(file, port) = input {
+                    enabled[*file].insert(*port);
+                }
+            }
+        }
+    }
+    for ((input, demux), ports) in spec.inputs.iter().zip(demuxers).zip(enabled) {
         let trim_clock = input.clock.trim_clock(demux.header());
-        let demux = input.clock.apply(demux)?;
+        let demux = input.clock.apply(demux, ports.into_iter())?;
         let mut header = demux.header().clone();
         input.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {

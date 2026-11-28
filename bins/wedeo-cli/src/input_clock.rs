@@ -335,19 +335,44 @@ impl InputClock {
         }))
     }
 
-    pub(crate) fn apply(&self, demux: Box<dyn Demuxer>) -> Result<Box<dyn Demuxer>> {
+    pub(crate) fn apply(
+        &self,
+        demux: Box<dyn Demuxer>,
+        selected: impl Iterator<Item = usize>,
+    ) -> Result<Box<dyn Demuxer>> {
         let source = demux.header();
         let origin = source
             .start_time
             .rescale(source.time_base, TIME_BASE_Q, Rounding::NearInf)
             .get()
             .unwrap_or(0);
-        let offset = self
-            .offset_us
-            .checked_sub(if self.keep_origin { 0 } else { origin })
-            .ok_or_else(|| {
-                Error::invalid_argument("input clock", "offset exceeds timestamp range")
-            })?;
+        // ffmpeg_opt.c:correct_input_start_times uses enabled streams for
+        // discontinuous inputs. The physical seek still uses the file origin.
+        let selected_start = if source.format_name == "mpegts" {
+            selected
+                .filter_map(|i| source.tracks.get(i))
+                .filter_map(|t| {
+                    t.start_time
+                        .rescale(t.time_base, TIME_BASE_Q, Rounding::NearInf)
+                        .get()
+                })
+                .min()
+                .unwrap_or(origin)
+        } else {
+            origin
+        };
+        let base = if self.keep_origin {
+            0
+        } else if self.copy_ts {
+            selected_start
+        } else if selected_start != origin {
+            origin.max(selected_start.saturating_sub(self.seek_us.unwrap_or(0)))
+        } else {
+            origin
+        };
+        let offset = self.offset_us.checked_sub(base).ok_or_else(|| {
+            Error::invalid_argument("input clock", "offset exceeds timestamp range")
+        })?;
 
         let mut header = source.clone();
         let mut shifts = Vec::new();

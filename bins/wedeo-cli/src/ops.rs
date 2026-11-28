@@ -2227,8 +2227,11 @@ fn build_transcode_graph(
         }
     }
     let mut stored_ports = BTreeMap::new();
-    let (in_hdr, sources) = if let Some(spec) = &req.input_graph {
-        crate::complex_audio::build(req, spec, reg, policy, &mut builder, &out_fmt)?
+    let (in_hdr, sources, selected) = if let Some(spec) = &req.input_graph {
+        let (header, sources) =
+            crate::complex_audio::build(req, spec, reg, policy, &mut builder, &out_fmt)?;
+        let selected = transcode_tracks(req, &header, &out_fmt)?;
+        (header, sources, selected)
     } else {
         let clock = req.ffmpeg_input_clock.as_ref();
         let mut demuxer = crate::input_clock::open_input(
@@ -2239,13 +2242,22 @@ fn build_transcode_graph(
             policy,
             req.input_purpose(clock),
         )?;
+        let selected = if let Some(layouts) = req
+            .ffmpeg_input_layouts
+            .as_ref()
+            .filter(|l| l.has_layout_override())
+        {
+            let mut header = demuxer.header().clone();
+            layouts.apply_input(&mut header)?;
+            transcode_tracks(req, &header, &out_fmt)?
+        } else {
+            transcode_tracks(req, demuxer.header(), &out_fmt)?
+        };
         let mut copy_window = None;
         if let Some(clock) = clock.filter(|c| c.seek_us.is_some())
             && let Some(clip) = req.input_audio_clip
         {
             let header = demuxer.header();
-            let selected = crate::stream_map::resolve(&req.stream_maps, [header])?
-                .unwrap_or_else(|| (0..header.tracks.len()).map(|i| (0, i)).collect());
             let mut audio = 0;
             let copy_only =
                 selected
@@ -2275,8 +2287,6 @@ fn build_transcode_graph(
             && demuxer.header().tracks.iter().any(&stores_edits)
         {
             let h = demuxer.header();
-            let selected = crate::stream_map::resolve(&req.stream_maps, [h])?
-                .unwrap_or_else(|| (0..h.tracks.len()).map(|i| (0, i)).collect());
             let mut copy = std::collections::BTreeSet::new();
             let mut decode = std::collections::BTreeSet::new();
             for (ordinal, track) in selected
@@ -2307,7 +2317,7 @@ fn build_transcode_graph(
             .map(|c| c.trim_clock(demuxer.header()))
             .unwrap_or_default();
         let demuxer = if let Some(c) = clock {
-            c.apply(demuxer)?
+            c.apply(demuxer, selected.iter().map(|&(_, i)| i))?
         } else {
             demuxer
         };
@@ -2331,7 +2341,7 @@ fn build_transcode_graph(
                 copy_window,
             })
             .collect();
-        (hdr, ports)
+        (hdr, ports, selected)
     };
     let mut out_header = ContainerHeader::new(muxer_desc.name);
     out_header.time_base = in_hdr.time_base;
@@ -2351,45 +2361,11 @@ fn build_transcode_graph(
     let mut pending_mux_edges: Vec<(NodeId, usize)> = Vec::new();
 
     let mut flac_blocks = Vec::new();
-    let mut seen_video = false;
-    let mut seen_audio = false;
     let pool = BufferPool::new();
 
     let trim_clip = build_clip_range_from_sec(req.start_sec, req.duration_sec)?;
     let mut clipped_copy = false;
 
-    let explicit = crate::stream_map::resolve(&req.stream_maps, [&in_hdr])?;
-    let automatic = explicit.is_none()
-        && req
-            .input_graph
-            .as_ref()
-            .is_none_or(|g| g.graph.is_none() && g.physical.is_empty());
-    let selected = explicit.unwrap_or_else(|| {
-        if automatic
-            && (out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(&out_fmt).is_some())
-        {
-            // FFmpeg's auto-audio choice first honors the default disposition,
-            // then channel count. An earlier stream wins a tie.
-            in_hdr
-                .tracks
-                .iter()
-                .enumerate()
-                .rev()
-                .filter_map(|(i, t)| {
-                    Some((
-                        i,
-                        t.disposition.contains(TrackDisposition::DEFAULT),
-                        t.params.audio()?.channel_layout.nb_channels,
-                    ))
-                })
-                .max_by_key(|(_, default, ch)| (*default, *ch))
-                .map(|(i, _, _)| (0, i))
-                .into_iter()
-                .collect()
-        } else {
-            (0..in_hdr.tracks.len()).map(|port| (0, port)).collect()
-        }
-    });
     for (_, index) in selected {
         let in_track = &in_hdr.tracks[index];
         let src = &sources[index];
@@ -2427,17 +2403,6 @@ fn build_transcode_graph(
                 && req.output_audio_clip.is_some();
         match in_track.params.media_type() {
             MediaType::Video => {
-                if req.no_video {
-                    continue;
-                }
-                if !muxer_supports_media(&out_fmt, MediaType::Video) {
-                    continue;
-                }
-                if !req.preserve_all && seen_video {
-                    continue;
-                }
-                seen_video = true;
-
                 let out_id = TrackId(out_header.tracks.len() as u32);
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
@@ -2591,17 +2556,6 @@ fn build_transcode_graph(
                 out_header.tracks.push(out_track);
             }
             MediaType::Audio => {
-                if req.no_audio {
-                    continue;
-                }
-                if !muxer_supports_media(&out_fmt, MediaType::Audio) {
-                    continue;
-                }
-                if automatic && !req.preserve_all && seen_audio {
-                    continue;
-                }
-                seen_audio = true;
-
                 let out_id = TrackId(out_header.tracks.len() as u32);
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
@@ -3948,31 +3902,16 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
         for id in stored {
             demuxer.preserve_track_edits(id)?;
         }
-        let demuxer = if let Some(c) = clock {
-            c.apply(demuxer)?
-        } else {
-            demuxer
-        };
-        let in_hdr = demuxer.header().clone();
-        if req.preserve_all {
-            for (k, v) in in_hdr.metadata.iter() {
-                if out_header.metadata.get(k).is_none() {
-                    out_header.metadata.set(k, v);
-                }
-            }
-            out_header.chapters.extend(in_hdr.chapters.clone());
-            out_header.attachments.extend(in_hdr.attachments.clone());
-        }
-
-        let n_demux = builder.add_demuxer(demuxer);
-        opened.push((path, filter, in_hdr, n_demux));
+        opened.push((path, filter, demuxer));
     }
-    let explicit = crate::stream_map::resolve(&req.stream_maps, opened.iter().map(|v| &v.2))?;
+    let explicit =
+        crate::stream_map::resolve(&req.stream_maps, opened.iter().map(|v| v.2.header()))?;
     let selected = if let Some(v) = explicit {
         v
     } else {
         let mut v = Vec::new();
-        for (source, (path, filter, header, _)) in opened.iter().enumerate() {
+        for (source, (path, filter, demuxer)) in opened.iter().enumerate() {
+            let header = demuxer.header();
             let start = v.len();
             for (port, t) in header.tracks.iter().enumerate() {
                 let mt = t.params.media_type();
@@ -3993,8 +3932,35 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
         }
         v
     };
+    let mut enabled = vec![Vec::new(); opened.len()];
+    for &(file, port) in &selected {
+        let kind = opened[file].2.header().tracks[port].params.media_type();
+        if !(req.no_audio && kind == MediaType::Audio || req.no_video && kind == MediaType::Video) {
+            enabled[file].push(port);
+        }
+    }
+    let mut inputs = Vec::with_capacity(opened.len());
+    for (i, ((_, _, demuxer), ports)) in opened.into_iter().zip(enabled).enumerate() {
+        let demuxer = if let Some(clock) = req.input_clocks.get(i) {
+            clock.apply(demuxer, ports.into_iter())?
+        } else {
+            demuxer
+        };
+        let in_hdr = demuxer.header().clone();
+        if req.preserve_all {
+            for (k, v) in in_hdr.metadata.iter() {
+                if out_header.metadata.get(k).is_none() {
+                    out_header.metadata.set(k, v);
+                }
+            }
+            out_header.chapters.extend(in_hdr.chapters.clone());
+            out_header.attachments.extend(in_hdr.attachments.clone());
+        }
+
+        inputs.push((in_hdr, builder.add_demuxer(demuxer)));
+    }
     for (source, in_port) in selected {
-        let (_, _, in_hdr, n_demux) = &opened[source];
+        let (in_hdr, n_demux) = &inputs[source];
         let in_track = &in_hdr.tracks[in_port];
         let mt = in_track.params.media_type();
         if mt == MediaType::Audio && req.no_audio || mt == MediaType::Video && req.no_video {
@@ -4322,6 +4288,64 @@ pub(crate) fn audio_edit_tracks(
     Ok(move |track: &TrackDescriptor| {
         movie || mpeg && track.codec_id == CodecId::Mp3 && track.single_media_edit().is_some()
     })
+}
+
+fn transcode_tracks(
+    req: &TranscodeReq,
+    in_hdr: &ContainerHeader,
+    out_fmt: &str,
+) -> Result<Vec<(usize, usize)>> {
+    let explicit = crate::stream_map::resolve(&req.stream_maps, [in_hdr])?;
+    let automatic = explicit.is_none()
+        && req
+            .input_graph
+            .as_ref()
+            .is_none_or(|g| g.graph.is_none() && g.physical.is_empty());
+    let mut selected = explicit.unwrap_or_else(|| {
+        if automatic
+            && (out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(out_fmt).is_some())
+        {
+            // FFmpeg's auto-audio choice first honors the default disposition,
+            // then channel count. An earlier stream wins a tie.
+            in_hdr
+                .tracks
+                .iter()
+                .enumerate()
+                .rev()
+                .filter_map(|(i, t)| {
+                    Some((
+                        i,
+                        t.disposition.contains(TrackDisposition::DEFAULT),
+                        t.params.audio()?.channel_layout.nb_channels,
+                    ))
+                })
+                .max_by_key(|(_, default, ch)| (*default, *ch))
+                .map(|(i, _, _)| (0, i))
+                .into_iter()
+                .collect()
+        } else {
+            (0..in_hdr.tracks.len()).map(|port| (0, port)).collect()
+        }
+    });
+    let mut seen_video = false;
+    let mut seen_audio = false;
+    selected.retain(|&(_, i)| {
+        let kind = in_hdr.tracks[i].params.media_type();
+        if !muxer_supports_media(out_fmt, kind) {
+            return false;
+        }
+        match kind {
+            MediaType::Video if !req.no_video => {
+                req.preserve_all || !std::mem::replace(&mut seen_video, true)
+            }
+            MediaType::Audio if !req.no_audio => {
+                !automatic || req.preserve_all || !std::mem::replace(&mut seen_audio, true)
+            }
+            MediaType::Subtitle => true,
+            _ => false,
+        }
+    });
+    Ok(selected)
 }
 
 fn copied_track(

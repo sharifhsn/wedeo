@@ -476,7 +476,6 @@ impl Muxer for Mp4Muxer {
             if h.swapped {
                 packet.data = wedeo_core::Buffer::from_slice(&bytes);
             }
-            packet.duration = rescale_q(1536, Rational::new(1, h.rate as i32), packet.time_base);
             return self.write_media_packet(&packet);
         }
         if let Some(packet) = crate::ec3::Group::push(&mut t.ec3_group, p, h, &bytes)? {
@@ -1043,7 +1042,18 @@ impl Mp4Muxer {
         } else {
             None
         };
-        let duration = if track.codec_id == CodecId::Eac3 {
+        let duration = if track.codec_id == CodecId::Eac3
+            && self.clipped_copy
+            && pkt.duration == 0
+            && pkt
+                .side_data
+                .iter()
+                .any(|sd| matches!(sd, wedeo_core::SideData::MpegTsStreamId(_)))
+        {
+            // Preserve the unknown parser duration on an isolated transport
+            // access unit. The coded syncframe still decodes in full.
+            0
+        } else if track.codec_id == CodecId::Eac3 {
             // The final group can be shorter than 1536 samples. Converting its
             // coded length through Matroska milliseconds a second time loses
             // real samples even when the edit list uses an exact sample tick.

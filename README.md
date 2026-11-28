@@ -32,6 +32,14 @@ In the source checkout, an input-side `-ss` starts decoding at the container's i
 target/debug/wedeo transcode -i soundtrack.mkv --from 0.4 --duration 0.15 --no-video --audio pcm_s16le -o cut.wav
 ```
 
+For a seekable MPEG transport stream, the FFmpeg interface seeks to the PES packet containing the decoder preroll. This example cuts a 150 ms soundtrack from a recording:
+
+```sh
+target/debug/wedeo ffmpeg -ss 0.4 -i recording.ts -t 0.15 -map 0:a:0 -c:a pcm_s16le cut.wav
+```
+
+When copying compressed audio from TS on stdin, input-side `-ss` can retain preceding packets in the output. Place `-ss` after `-i pipe:0` for output-side packet selection.
+
 The source checkout also supports piped input for transcoding. To decode a
 streamed Ogg Opus file, run either command after building the CLI:
 

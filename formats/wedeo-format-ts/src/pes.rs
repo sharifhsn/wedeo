@@ -1,7 +1,7 @@
 //! Reassemble PES and assign its timestamps to the access units that start in it.
 use crate::framing::{Framer, Unit};
 use crate::{CLOCK, bad, psi::Stream};
-use mpeg2ts_reader::pes::{PesContents, PesError, PesHeader, PtsDts};
+use mpeg2ts_reader::pes::{PesContents, PesError, PesHeader, PesParsedContents, PtsDts};
 use std::collections::VecDeque;
 use wedeo_core::*;
 
@@ -19,6 +19,8 @@ pub(crate) struct PesStream {
     video_duration: i64,
     pub stream: Stream,
     framer: Framer,
+    seek_clock: Option<i64>,
+    output_from: Option<u64>,
     pes: Vec<u8>,
     pes_pos: Option<u64>,
     es: Vec<u8>,
@@ -31,7 +33,7 @@ pub(crate) struct PesStream {
 pub(crate) fn unwrap_clock(value: u64, previous: Option<i64>) -> i64 {
     let raw = value as i64;
     if let Some(p) = previous {
-        p + (raw - p + WRAP / 2).rem_euclid(WRAP) - WRAP / 2
+        p.saturating_add(raw.wrapping_sub(p).wrapping_add(WRAP / 2).rem_euclid(WRAP) - WRAP / 2)
     } else if raw >= WRAP - 60 * 90000 {
         raw - WRAP
     } else {
@@ -45,6 +47,61 @@ fn advance(ts: i64, duration: i64, tb: Rational) -> i64 {
     let i = rescale_q(ts, CLOCK, step);
     ts + rescale_q(i + 1, step, CLOCK) - rescale_q(i, step, CLOCK)
 }
+fn timestamps(fields: &PesParsedContents<'_>) -> Result<(Option<u64>, Option<u64>)> {
+    Ok(match fields.pts_dts() {
+        Ok(PtsDts::PtsOnly(Ok(p))) => (Some(p.value()), Some(p.value())),
+        Ok(PtsDts::Both {
+            pts: Ok(p),
+            dts: Ok(d),
+        }) => (Some(p.value()), Some(d.value())),
+        Err(PesError::FieldNotPresent) | Ok(PtsDts::None) => (None, None),
+        _ => return Err(bad("invalid PES timestamp")),
+    })
+}
+/// Collect just the optional PES header across TS packets during file probes.
+#[derive(Default)]
+pub(super) struct TimestampProbe {
+    pub start: Option<u64>,
+    header: Vec<u8>,
+}
+
+impl TimestampProbe {
+    pub fn observe(&mut self, pusi: bool, pos: u64, payload: &[u8]) -> Option<(u64, u64, u64)> {
+        if pusi {
+            self.start = Some(pos);
+            self.header.clear();
+        }
+        let start = self.start?;
+        self.header
+            .extend_from_slice(&payload[..payload.len().min(264 - self.header.len())]);
+        if self.header.len() < 9 || self.header.len() < 9 + usize::from(self.header[8]) {
+            return None;
+        }
+        self.start = None;
+        let pes = PesHeader::from_bytes(&self.header)?;
+        let PesContents::Parsed(Some(fields)) = pes.contents() else {
+            return None;
+        };
+        let (pts, dts) = timestamps(&fields).ok()?;
+        Some((start, pts?, dts?))
+    }
+}
+
+/// demux.c:update_wrap_reference fixes a 33-bit timestamp epoch from the
+/// first stream clock. A far beyond-end request must not choose the epoch.
+pub(super) fn indexed_clock(raw: u64, first: i64) -> i64 {
+    let ts = raw as i64;
+    let origin = first.rem_euclid(WRAP);
+    let threshold = origin - 60 * 90000;
+    if origin >= WRAP - 60 * 90000 {
+        if ts >= threshold { ts - WRAP } else { ts }
+    } else if ts < threshold {
+        ts + WRAP
+    } else {
+        ts
+    }
+}
+
 impl PesStream {
     pub fn new(stream: Stream, report: bool) -> Result<(Self, TrackDescriptor)> {
         let framer = Framer::new(stream.codec_kind, stream.pid, report)?;
@@ -62,6 +119,8 @@ impl PesStream {
                 video_duration: 0,
                 batches_seen: 0,
                 framer,
+                seek_clock: None,
+                output_from: None,
                 pes: Vec::new(),
                 pes_pos: None,
                 es: Vec::new(),
@@ -73,6 +132,25 @@ impl PesStream {
             },
             desc,
         ))
+    }
+
+    /// Drop position-dependent assembly state, retaining discovered codec configuration.
+    pub(super) fn restart_at(&mut self, clock: i64) {
+        self.pes.clear();
+        self.pes_pos = None;
+        self.es.clear();
+        self.offset = 0;
+        self.anchors.clear();
+        self.stream_id = None;
+        self.pts = None;
+        self.dts = None;
+        self.seek_clock = Some(clock);
+        self.batches_seen = 0;
+        self.output_from = None;
+    }
+
+    pub(super) fn output_from(&mut self, pos: u64) {
+        self.output_from = Some(pos);
     }
 
     pub fn report_codec(&self) -> Option<&'static str> {
@@ -136,22 +214,14 @@ impl PesStream {
         let PesContents::Parsed(Some(fields)) = pes.contents() else {
             return Err(bad("invalid PES header"));
         };
-        let (pts, dts) = match fields.pts_dts() {
-            Ok(PtsDts::PtsOnly(Ok(p))) => (Some(p.value()), Some(p.value())),
-            Ok(PtsDts::Both {
-                pts: Ok(p),
-                dts: Ok(d),
-            }) => (Some(p.value()), Some(d.value())),
-            Err(PesError::FieldNotPresent) | Ok(PtsDts::None) => (None, None),
-            _ => return Err(bad("invalid PES timestamp")),
-        };
+        let (pts, dts) = timestamps(&fields)?;
         if !fields.payload().is_empty() {
             self.anchors.push_back(Anchor {
                 offset: self.offset + self.es.len() as u64,
                 position,
                 stream_id: data[3],
-                pts: pts.map(|v| unwrap_clock(v, self.pts)),
-                dts: dts.map(|v| unwrap_clock(v, self.dts)),
+                pts: pts.map(|v| unwrap_clock(v, self.pts.or(self.seek_clock))),
+                dts: dts.map(|v| unwrap_clock(v, self.dts.or(self.seek_clock))),
             });
             self.es.extend_from_slice(fields.payload());
         }
@@ -229,7 +299,15 @@ impl PesStream {
             };
             self.pts = self.pts.map(next);
             self.dts = self.dts.map(next);
-            out.push_back(pkt);
+            if self
+                .output_from
+                .is_some_and(|cut| pkt.pos.is_some_and(|p| p >= cut))
+            {
+                self.output_from = None;
+            }
+            if self.output_from.is_none() {
+                out.push_back(pkt);
+            }
             consumed += size;
         }
         self.es.drain(..consumed);

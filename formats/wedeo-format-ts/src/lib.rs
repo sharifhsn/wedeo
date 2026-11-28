@@ -7,6 +7,7 @@ mod framing;
 mod mpa;
 mod pes;
 mod psi;
+mod seek;
 pub mod write;
 
 use mpeg2ts_reader::packet::Packet as TsPacket;
@@ -80,6 +81,7 @@ struct Reader {
     queue: VecDeque<Packet>,
     previous: BTreeMap<u16, [u8; 188]>,
     eof: bool,
+    unread: bool,
     sealed: bool,
     report: bool,
     seek_targets: BTreeMap<u32, SeekTarget>,
@@ -107,6 +109,7 @@ impl Reader {
             queue: VecDeque::new(),
             previous: BTreeMap::new(),
             eof: false,
+            unread: true,
             sealed: false,
             report,
             seek_targets: BTreeMap::new(),
@@ -196,7 +199,7 @@ impl Reader {
             self.source.seek_abs(first).map_err(io_error)?;
             let mut tail = vec![0; (size - first) as usize];
             self.source.read_exact(&mut tail).map_err(io_error)?;
-            let mut partial: BTreeMap<u16, Vec<u8>> = BTreeMap::new();
+            let mut partial = BTreeMap::<u16, pes::TimestampProbe>::new();
             let mut counts = BTreeMap::new();
             for raw in tail.chunks_exact(self.layout.stride) {
                 let Some(p) = TsPacket::try_new(&raw[self.layout.prefix..self.layout.prefix + 188])
@@ -214,31 +217,17 @@ impl Reader {
                 let Some(data) = p.payload() else {
                     continue;
                 };
-                if p.payload_unit_start_indicator() {
-                    partial.entry(pid).or_default().clear();
+                if let Some((_, pts, _)) = partial.entry(pid).or_default().observe(
+                    p.payload_unit_start_indicator(),
+                    0,
+                    data,
+                ) {
+                    let time = pes::unwrap_clock(pts, Some(start));
+                    ends.entry(index)
+                        .and_modify(|v: &mut i64| *v = (*v).max(time))
+                        .or_insert(time);
+                    *counts.entry(index).or_insert(0usize) += 1;
                 }
-                let Some(header) = partial.get_mut(&pid) else {
-                    continue;
-                };
-                header.extend_from_slice(&data[..data.len().min(264 - header.len())]);
-                if header.len() < 9 || header.len() < 9 + usize::from(header[8]) {
-                    continue;
-                }
-                if let Some(pes) = mpeg2ts_reader::pes::PesHeader::from_bytes(header)
-                    && let mpeg2ts_reader::pes::PesContents::Parsed(Some(fields)) = pes.contents()
-                {
-                    use mpeg2ts_reader::pes::PtsDts;
-                    if let Ok(PtsDts::PtsOnly(Ok(p)) | PtsDts::Both { pts: Ok(p), .. }) =
-                        fields.pts_dts()
-                    {
-                        let time = pes::unwrap_clock(p.value(), Some(start));
-                        ends.entry(index)
-                            .and_modify(|v: &mut i64| *v = (*v).max(time))
-                            .or_insert(time);
-                        *counts.entry(index).or_insert(0usize) += 1;
-                    }
-                }
-                partial.remove(&pid);
             }
             // Seek farther back for sparse PIDs and reordered pictures whose
             // highest presentation time can precede the final PES in file order.
@@ -447,6 +436,7 @@ impl Demuxer for Reader {
         &self.health
     }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        self.unread = false;
         loop {
             if let Some(mut p) = self.queue.pop_front() {
                 if let Some(target) = self.seek_targets.get(&p.track_id.0)
@@ -480,6 +470,14 @@ impl Demuxer for Reader {
             self.step()?;
         }
     }
+    fn indexed_decode_seek(&self) -> bool {
+        self.source.is_seekable() || self.unread
+    }
+
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        self.seek_transport(movie_us)
+    }
+
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.source.is_seekable() {
             return Err(Error::not_seekable("mpegts", "forward-only input"));
@@ -502,18 +500,7 @@ impl Demuxer for Reader {
         }
         // Decode from the start to rebuild codec overlap and implicit SBR, then
         // trim the actual decoded samples. Streaming reads need no seek index.
-        self.source.seek_abs(0).map_err(io_error)?;
-        self.prefix = Cursor::default();
-        self.pos = 0;
-        self.eof = false;
-        self.previous.clear();
-        self.queue.clear();
-        for section in self.sections.values_mut() {
-            section.reset();
-        }
-        for a in &mut self.tracks {
-            *a = pes::PesStream::new(a.stream.clone(), self.report)?.0;
-        }
+        self.reset_transport(0, None)?;
         self.seek_targets = self
             .header
             .tracks

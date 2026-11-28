@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check_ac3 import run
+from check_ac3 import run, sample_array
 from check_alac import source
 
 
@@ -94,6 +94,46 @@ def main():
                 assert clocks[0] == clocks[1], (rate, n)
                 expected = len(clocks[0]) * frame * 2
                 assert len(decode(ff, native)) == len(decode(wd, native)) == len(decode(ff, reference)) == expected
+
+        # Reference files group multiple Dolby syncframes in each PES.
+        # An input seek starts a fresh decoder at that transport position.
+        seek_wav = root / "seek-source.wav"
+        source(seek_wav, 16, 4, 2 * 48000 + 93, 48000)
+        for codec in ("ac3", "eac3"):
+            run(*ff, "-i", seek_wav, "-c:a", codec, "-pes_payload_size", "2930", "-f", "mpegts", reference)
+            options = ["-ss", "0.4", "-i", reference, "-t", "0.15", "-map", "0:a"]
+            gold = sample_array("h", run(*ff, "-threads", "1", *options, "-f", "s16le", "-"))
+            actual = sample_array("h", run(*wd, *options, "-f", "s16le", "-"))
+            assert gold and len(actual) == len(gold), codec
+            assert max(abs(a-b) for a,b in zip(gold, actual)) <= 1, codec
+            fields = ["-show_packets", "-show_entries", "packet=pts,dts,duration,data_hash",
+                      "-show_data_hash", "sha256", "-of", "json"]
+            results = []
+            for tool, file in ((ff, root/"ref-cut.mp4"), (wd, root/"cut.mp4")):
+                run(*tool, *options, "-c", "copy", file)
+                results.append(json.loads(run(*fp, *fields, file))["packets"])
+            assert results[0] and results[0] == results[1], codec
+            if codec == "eac3":
+                # A forward-only input retains the discovery prefix. Compare
+                # the entire packet sequence, with the native writer open.
+                wire = reference.read_bytes()
+                pipe_opts = ["-ss", "0.4", "-i", "pipe:0", "-t", "0.15", "-c", "copy"]
+                ff_cut, wd_cut = root/"ref-pipe.mp4", root/"pipe.mp4"
+                run(*ff, *pipe_opts, ff_cut, data=wire)
+                proc = subprocess.Popen([*wd, *pipe_opts, wd_cut], stdin=subprocess.PIPE,
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                try:
+                    proc.stdin.write(wire[:len(wire)//188*3//4*188])
+                    proc.stdin.flush()
+                    assert proc.wait(timeout=5) == 0, proc.stderr.read()
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                    proc.stdin.close()
+                    proc.stderr.close()
+                assert json.loads(run(*fp, *fields, wd_cut)) == json.loads(run(*fp, *fields, ff_cut))
+                assert decode(ff, wd_cut) == decode(ff, ff_cut)
 
         for codec in ("mp2", "mp3", "ac3", "eac3", "dependent"):
             if codec == "dependent":

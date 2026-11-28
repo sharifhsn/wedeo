@@ -78,6 +78,17 @@ def main():
             assert pcm(ff, remux, select=f"0:a:{i}") == pcm(ff, source_ts, select=f"0:a:{1-i}")
         # Compare all coded payloads and clocks with a separately authored MP4.
         asset = Path(__file__).resolve().parents[1]/"web/samples/h264_aac_320x240.mp4"
+        # An explicitly mapped soundtrack can begin after the picture. The
+        # enabled PID determines the presentation origin; the seek still
+        # selects a transport position using the reference video stream.
+        mapped = root / "delayed.ts"
+        run(*ff, "-i", asset, "-itsoffset", "0.125", "-i", mono, "-map", "0:v", "-map", "1:a",
+            "-c:v", "copy", "-c:a", "aac", mapped)
+        for start in ("0", "0.025", "0.4"):
+            opts = ["-ss", start, "-i", mapped, "-t", "0.15", "-map", "0:a", "-f", "s16le", "-"]
+            gold = sample_array("h", run(*ff, "-threads", "1", *opts))
+            actual = sample_array("h", run(*wd, *opts))
+            assert gold and len(gold) == len(actual) and max(abs(a-b) for a,b in zip(gold,actual)) <= 1, start
         run(*ff, "-stream_loop", "2", "-i", asset, "-map", "0:v:0", "-map", "0:a:0", "-c", "copy", source_ts)
         reference = root/"reference.mp4"
         run(*ff, "-i", source_ts, "-map", "0", "-c", "copy", reference)

@@ -44,6 +44,10 @@ pub struct LayoutOptions {
     guess_limits: Vec<(Stream, u32)>,
 }
 impl LayoutOptions {
+    pub fn has_layout_override(&self) -> bool {
+        !self.labels.is_empty()
+    }
+
     pub fn set(&mut self, key: &str, selector: &str, value: &str) -> Result<()> {
         let stream = Stream::parse(selector)?;
         if key == "guess_layout_max" {
