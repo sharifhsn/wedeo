@@ -2384,6 +2384,16 @@ fn build_transcode_graph(
                 demuxer.preserve_track_edits(TrackId(id))?;
             }
         }
+        let source_delays: Vec<_> = demuxer
+            .header()
+            .tracks
+            .iter()
+            .map(|track| {
+                clock.and_then(|_| {
+                    matroska_copy_padding(track, demuxer.header().format_name, &out_fmt)
+                })
+            })
+            .collect();
         let trim_clock = clock
             .map(|c| c.trim_clock(demuxer.header()))
             .unwrap_or_default();
@@ -2406,6 +2416,7 @@ fn build_transcode_graph(
                 node,
                 port,
                 format: hdr.format_name,
+                copy_padding: source_delays[port],
                 decoded: false,
                 input_clip: req.input_audio_clip,
                 trim_clock,
@@ -2493,7 +2504,8 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
-                    let mut out_track = copied_track(in_track, out_id, src.format, &out_fmt);
+                    let mut out_track =
+                        copied_track(in_track, out_id, src.format, &out_fmt, src.copy_padding);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2667,7 +2679,8 @@ fn build_transcode_graph(
                         .get(&in_track.id.0)
                         .map_or((in_track, n_demux, in_port), |(t, n, p)| (t, *n, *p));
                     let in_pkt_contract = packet_contract_from_track(in_track);
-                    let mut out_track = copied_track(in_track, out_id, src.format, &out_fmt);
+                    let mut out_track =
+                        copied_track(in_track, out_id, src.format, &out_fmt, src.copy_padding);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -3768,7 +3781,7 @@ fn run_mixed_smart_cut(
             pending_mux_edges.push((n_smart, 0));
             out_header.tracks.push(out_track);
         } else if muxer_supports_media(&out_fmt, in_track.params.media_type()) {
-            let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
+            let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt, None);
             let pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
             let mut remap = PacketTransformNode::new(
                 format!("cut_audio_copy({})", out_id.0),
@@ -3967,6 +3980,15 @@ fn configured_muxer(
     clipped_copy: bool,
     limited_encoders: Vec<TrackId>,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
+    let timestamp_policy = || {
+        options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "avoid_negative_ts")
+            .map(|(_, v)| wedeo::core::AvoidNegativeTs::parse(v))
+            .transpose()
+            .map(Option::unwrap_or_default)
+    };
     if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
     } else if out_fmt == "latm" {
@@ -3983,17 +4005,16 @@ fn configured_muxer(
             .unwrap_or(20);
         wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)
     } else if matches!(out_fmt, "ogg" | "oga") && !limited_encoders.is_empty() {
-        let mode = options
-            .iter()
-            .rev()
-            .find(|(k, _)| k == "avoid_negative_ts")
-            .map(|(_, v)| wedeo::core::AvoidNegativeTs::parse(v))
-            .transpose()?
-            .unwrap_or_default();
+        let mode = timestamp_policy()?;
         Ok(wedeo::codecs::symphonia::frame_limited_vorbis_muxer(
             sink,
             limited_encoders,
             mode,
+        ))
+    } else if ffmpeg && matches!(out_fmt, "mkv" | "matroska" | "webm") {
+        let mode = timestamp_policy()?;
+        Ok(Box::new(
+            wedeo::formats::mkv::MkvMuxer::with_timestamp_policy(sink, out_fmt == "webm", mode),
         ))
     } else if out_fmt == "mp3" {
         wedeo::codecs::symphonia::mp3::create_muxer(sink, options)
@@ -4132,6 +4153,16 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     }
     let mut inputs = Vec::with_capacity(opened.len());
     for (i, ((_, _, demuxer), ports)) in opened.into_iter().zip(enabled).enumerate() {
+        let padding: Vec<_> = demuxer
+            .header()
+            .tracks
+            .iter()
+            .map(|track| {
+                req.input_clocks.get(i).and_then(|_| {
+                    matroska_copy_padding(track, demuxer.header().format_name, &out_fmt)
+                })
+            })
+            .collect();
         let demuxer = if let Some(clock) = req.input_clocks.get(i) {
             clock.apply(demuxer, ports.into_iter(), true)?
         } else {
@@ -4148,10 +4179,10 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             out_header.attachments.extend(in_hdr.attachments.clone());
         }
 
-        inputs.push((in_hdr, builder.add_demuxer(demuxer)));
+        inputs.push((in_hdr, builder.add_demuxer(demuxer), padding));
     }
     for (source, in_port) in selected {
-        let (in_hdr, n_demux) = &inputs[source];
+        let (in_hdr, n_demux, padding) = &inputs[source];
         let in_track = &in_hdr.tracks[in_port];
         let mt = in_track.params.media_type();
         if mt == MediaType::Audio && req.no_audio || mt == MediaType::Video && req.no_video {
@@ -4164,7 +4195,13 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             ));
         }
         let out_id = TrackId(out_header.tracks.len() as u32);
-        let out_track = copied_track(in_track, out_id, in_hdr.format_name, &out_fmt);
+        let out_track = copied_track(
+            in_track,
+            out_id,
+            in_hdr.format_name,
+            &out_fmt,
+            padding[in_port],
+        );
 
         let in_pkt_contract = packet_contract_from_track(in_track);
         let out_pkt_contract = packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
@@ -4533,11 +4570,45 @@ fn transcode_tracks(
     Ok(selected)
 }
 
+/// Capture the input decoder delay before timestamps are shifted or a packet
+/// cut removes a movie edit. Elementary MP3 carries its LAME skip on packets.
+pub(crate) fn matroska_copy_padding(
+    input: &TrackDescriptor,
+    input_format: &str,
+    output_format: &str,
+) -> Option<u32> {
+    if !matches!(output_format, "mkv" | "matroska" | "webm") {
+        return None;
+    }
+    let a = input.params.audio()?;
+    if input_format == "mp3" && input.codec_id == CodecId::Mp3 {
+        return Some(0);
+    }
+    if input_format == "mp4"
+        && matches!(
+            input.codec_id,
+            CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3
+        )
+        && let Some((_, edit)) = input.single_media_edit()
+    {
+        return Some(
+            rescale_q(
+                edit.media_time.raw(),
+                edit.time_base,
+                Rational::new(1, a.sample_rate.max(1) as i32),
+            )
+            .clamp(0, i64::from(u32::MAX)) as u32,
+        );
+    }
+    None
+}
+
 fn copied_track(
     input: &TrackDescriptor,
     id: TrackId,
     input_format: &str,
     output_format: &str,
+    copy_padding: Option<u32>,
 ) -> TrackDescriptor {
     let mut output = input.clone();
     output.id = id;
@@ -4547,6 +4618,9 @@ fn copied_track(
         && output.params.audio().is_some()
     {
         output.language = Some("und".to_owned());
+    }
+    if let (Some(delay), StreamParams::Audio(a)) = (copy_padding, &mut output.params) {
+        a.initial_padding = delay;
     }
     // One ACM packet may aggregate several codec blocks. CAF describes a
     // fixed packet span; copying from WAV/MOV/MKV does not establish one.
@@ -4647,6 +4721,7 @@ struct CopyWindow {
     ended: bool,
     last_output: Timestamp,
     mux_time_base: Rational,
+    allow_equal_dts: bool,
     exit_on_error: bool,
 }
 impl CopyWindow {
@@ -4711,13 +4786,13 @@ impl CopyWindow {
         // nonmonotonic DTS by one output tick after making the cut.
         let mux_dts = pkt.dts.rescale(tb, self.mux_time_base, Rounding::NearInf);
         if let Some(last) = self.last_output.get()
-            && mux_dts.raw() <= last
+            && (mux_dts.raw() < last || !self.allow_equal_dts && mux_dts.raw() == last)
         {
             if self.exit_on_error {
                 return Err(Error::invalid_data("copy clip", "non-monotonic output DTS"));
             }
             let next = last
-                .checked_add(1)
+                .checked_add(i64::from(!self.allow_equal_dts))
                 .ok_or_else(|| Error::invalid_data("copy clip", "DTS overflow"))?;
             let pts = pkt
                 .pts
@@ -4831,11 +4906,16 @@ impl PacketTransformNode {
                 reorder: vec![None; reorder],
                 decoder_delay,
                 last_output: Timestamp::NONE,
-                mux_time_base: track
-                    .params
-                    .audio()
-                    .filter(|a| a.sample_rate != 0 && matches!(output_format, "mov" | "mp4"))
-                    .map_or(track.time_base, |a| Rational::new(1, a.sample_rate as i32)),
+                allow_equal_dts: matches!(output_format, "mkv" | "matroska" | "webm"),
+                mux_time_base: if matches!(output_format, "mkv" | "matroska" | "webm") {
+                    Rational::new(1, 1000)
+                } else {
+                    track
+                        .params
+                        .audio()
+                        .filter(|a| a.sample_rate != 0 && matches!(output_format, "mov" | "mp4"))
+                        .map_or(track.time_base, |a| Rational::new(1, a.sample_rate as i32))
+                },
                 exit_on_error: matches!(output_format, "mov" | "mp4")
                     && req.pcm_errors.is_some_and(|e| e.exit_on_error),
                 ended: false,

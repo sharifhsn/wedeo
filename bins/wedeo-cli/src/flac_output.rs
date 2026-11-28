@@ -175,7 +175,11 @@ struct Writer {
     limits: Vec<(TrackId, QueueLimit)>,
 }
 impl Writer {
-    fn start(&mut self) -> Result<()> {
+    fn start(
+        &mut self,
+        current: Option<&Packet>,
+        upcoming: &mut dyn Iterator<Item = &Packet>,
+    ) -> Result<()> {
         if let Some(mut header) = self.header.take() {
             for (id, choice) in &self.choices {
                 let track = header
@@ -196,8 +200,24 @@ impl Writer {
                 block_sizes.copy_from_slice(&[size[0], size[1], size[0], size[1]]);
             }
             self.inner.write_header(&header)?;
-            for p in std::mem::take(&mut self.pending) {
-                self.inner.write_packet(&p)?;
+            let pending = std::mem::take(&mut self.pending);
+            if pending.is_empty() {
+                if let Some(p) = current {
+                    self.inner.write_interleaved_packet(p, upcoming)?;
+                }
+            } else {
+                let mut packets: Vec<&Packet> = pending.iter().collect();
+                packets.extend(current);
+                let ready = packets.len();
+                for p in upcoming {
+                    packets.push(p);
+                }
+                for i in 0..ready {
+                    self.inner.write_interleaved_packet(
+                        packets[i],
+                        &mut packets[i + 1..].iter().copied(),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -212,6 +232,13 @@ impl Muxer for Writer {
         Ok(())
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
+        self.write_interleaved_packet(packet, &mut std::iter::empty())
+    }
+    fn write_interleaved_packet(
+        &mut self,
+        packet: &Packet,
+        queued: &mut dyn Iterator<Item = &Packet>,
+    ) -> Result<()> {
         if self.header.is_some() {
             if self.choices.iter().any(|(_, c)| c.get().is_none()) {
                 let (_, limit) = self
@@ -223,12 +250,12 @@ impl Muxer for Writer {
                 self.pending.push(packet.clone());
                 return Ok(());
             }
-            self.start()?;
+            return self.start(Some(packet), queued);
         }
-        self.inner.write_packet(packet)
+        self.inner.write_interleaved_packet(packet, queued)
     }
     fn finalize(mut self: Box<Self>) -> Result<()> {
-        self.start()?;
+        self.start(None, &mut std::iter::empty())?;
         self.inner.finalize()
     }
 }

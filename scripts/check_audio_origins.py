@@ -126,6 +126,33 @@ def check_edit_packets(root, ff, wd, probe):
                 assert run(*wd, *opts) == run(*ff, *opts), (case, "copy")
 
 
+def check_matroska_origin(root, ff, wd, probe):
+    wav = root / "edit-source.wav"
+    aac, opus = root / "primed.mp4", root / "primed.ogg"
+    run(*ff, "-i", wav, "-c:a", "aac", aac)
+    run(*ff, "-i", wav, "-c:a", "libopus", opus)
+    video = Path(__file__).resolve().parents[1] / "web/samples/h264_aac_320x240.mp4"
+    # With unequal codec delays the first DTS and lowest stored PTS can
+    # belong to different tracks. A reordered picture distinguishes PTS from DTS.
+    for inputs, mapping in [
+        (["-i", aac, "-itsoffset", "-0.004", "-i", opus], ["0:a", "1:a"]),
+        (["-itsoffset", "0.1", "-i", aac, "-itsoffset", "0.09", "-i", opus], ["1:a", "0:a"]),
+        (["-itsoffset", "-0.1015", "-i", video, "-itsoffset", "-0.104", "-i", aac], ["0:v", "1:a"]),
+        (["-ss", "0.035", "-i", aac], ["0:a"]),
+    ]:
+        for mode in ("auto", "disabled", "make_non_negative", "make_zero"):
+            reports = []
+            for tool, name in ((ff, "reference"), (wd, "native")):
+                movie = root / (name + ".mkv")
+                run(*tool, *inputs, *(arg for track in mapping for arg in ("-map", track)),
+                    "-t", "0.25", "-c", "copy", "-avoid_negative_ts", mode, movie)
+                data = run(probe, "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                           "-show_entries", "packet=stream_index,pts,dts,duration,data_hash:packet_side_data",
+                           "-of", "json", movie)
+                reports.append(json.loads(data)["packets"])
+            assert reports[0] and reports[0] == reports[1], (mapping, mode)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wedeo", required=True, type=Path)
@@ -151,6 +178,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         check_edit_packets(root, ff, wd, probe)
+        check_matroska_origin(root, ff, wd, probe)
         inputs = []
         for i, frames in enumerate((8631, 7211)):
             wav = root / f"{i}.wav"

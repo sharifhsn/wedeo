@@ -9,8 +9,8 @@ use std::io::SeekFrom;
 use wedeo_core::{
     ByteSink, ChromaLocation, CodecId, ColorDesc, ColorPrimaries, ColorRange, ContainerHeader,
     CropRect, Error, MatrixCoefficients, MediaType, Muxer, MuxerDescriptor, MuxerFactory, Packet,
-    PacketFlags, Rational, Result, Rounding, SideData, StreamParams, Timestamp, TrackDisposition,
-    TrackId, TransferCharacteristic, rescale_q,
+    PacketFlags, Rational, Result, Rounding, SideData, StreamParams, TrackDisposition, TrackId,
+    TransferCharacteristic, rescale_q,
 };
 
 use crate::demuxer::CueEntry;
@@ -57,6 +57,17 @@ struct MuxTrackState {
     flac_info_offset: Option<u64>,
 }
 
+impl MuxTrackState {
+    fn presentation_ticks(&self, ts: i64, time_base: Rational) -> i64 {
+        let ts = if let Some((offset, tb)) = self.edit_offset {
+            ts.saturating_add(rescale_q(offset, tb, time_base))
+        } else {
+            ts
+        };
+        rescale_q(ts, time_base, SEGMENT_TIME_BASE).saturating_add(self.codec_delay_ticks)
+    }
+}
+
 struct PendingCluster {
     timecode: i64,
     body: Vec<u8>,
@@ -67,6 +78,8 @@ struct PendingCluster {
 pub struct MkvMuxer {
     sink: Box<dyn ByteSink>,
     webm_only: bool,
+    negative_ts: Option<wedeo_core::AvoidNegativeTs>,
+    origin: Option<i64>,
     sink_pos: u64,
     header_written: bool,
     segment_size_offset: u64,
@@ -99,6 +112,8 @@ impl MkvMuxer {
         Self {
             sink,
             webm_only,
+            negative_ts: None,
+            origin: None,
             sink_pos: 0,
             header_written: false,
             segment_size_offset: 0,
@@ -114,6 +129,52 @@ impl MkvMuxer {
             pending_cluster: None,
             cues: Vec::new(),
             max_end_pts_ticks: 0,
+        }
+    }
+
+    /// Apply the FFmpeg output timestamp policy. All Matroska tracks share
+    /// the same millisecond clock, including their respective codec delays.
+    pub fn with_timestamp_policy(
+        sink: Box<dyn ByteSink>,
+        webm: bool,
+        mode: wedeo_core::AvoidNegativeTs,
+    ) -> Self {
+        let mut muxer = Self::with_mode(sink, webm);
+        muxer.negative_ts = Some(mode);
+        muxer.origin = (mode == wedeo_core::AvoidNegativeTs::Disabled).then_some(0);
+        muxer
+    }
+
+    fn choose_origin(&mut self, first: &Packet, queued: &mut dyn Iterator<Item = &Packet>) {
+        let Some(mode) = self.negative_ts else { return };
+        if self.origin.is_some() {
+            return;
+        }
+        let clock = |p: &Packet| {
+            // matroska_init selects presentation timestamps for the automatic
+            // policy. Explicit libavformat policies use decode timestamps.
+            let ts = if mode == wedeo_core::AvoidNegativeTs::Auto {
+                p.pts.get().or(p.dts.get())
+            } else {
+                p.dts.get().or(p.pts.get())
+            }?;
+            let track = self.tracks.iter().find(|t| t.track_id == p.track_id)?;
+            Some(track.presentation_ticks(
+                ts,
+                if p.time_base.is_valid() {
+                    p.time_base
+                } else {
+                    SEGMENT_TIME_BASE
+                },
+            ))
+        };
+        if let Some(first) = clock(first) {
+            let earliest = queued.filter_map(clock).fold(first, i64::min);
+            self.origin = Some(if mode == wedeo_core::AvoidNegativeTs::Auto {
+                earliest.min(0)
+            } else {
+                mode.explicit_origin(earliest)
+            });
         }
     }
 
@@ -218,6 +279,19 @@ impl MkvMuxer {
 }
 
 impl Muxer for MkvMuxer {
+    fn needs_dts_order(&self) -> bool {
+        self.negative_ts.is_some()
+    }
+
+    fn write_interleaved_packet(
+        &mut self,
+        pkt: &Packet,
+        queued: &mut dyn Iterator<Item = &Packet>,
+    ) -> Result<()> {
+        self.choose_origin(pkt, queued);
+        self.write_packet(pkt)
+    }
+
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
         if self.header_written {
             return Err(Error::invalid_argument(
@@ -263,6 +337,9 @@ impl Muxer for MkvMuxer {
             .then(|| track.single_media_edit())
             .flatten();
             let padding = track.params.audio().map_or(0, |a| {
+                if self.negative_ts.is_some() {
+                    return a.initial_padding;
+                }
                 edit.map_or(a.initial_padding, |(_, seg)| {
                     rescale_q(
                         seg.media_time.raw(),
@@ -754,17 +831,12 @@ impl Muxer for MkvMuxer {
             };
             *next = sample.saturating_add(advance);
         }
-        let raw_ts = Timestamp::new(raw_ts.unwrap_or(0));
-        let raw_ts = if let Some((offset, tb)) = self.tracks[track_idx].edit_offset {
-            Timestamp::new(raw_ts.raw().saturating_add(rescale_q(offset, tb, pkt_tb)))
-        } else {
-            raw_ts
-        };
-        let pts_ticks = raw_ts
-            .rescale(pkt_tb, SEGMENT_TIME_BASE, Rounding::NearInf)
-            .get()
-            .unwrap_or(0)
-            .saturating_add(self.tracks[track_idx].codec_delay_ticks);
+        if self.origin.is_none() {
+            self.choose_origin(pkt, &mut std::iter::empty());
+        }
+        let pts_ticks = self.tracks[track_idx]
+            .presentation_ticks(raw_ts.unwrap_or(0), pkt_tb)
+            .saturating_sub(self.origin.unwrap_or(0));
         let dur_ticks = if codec_id == CodecId::Alac && fixed_samples > 0 {
             let n = wedeo_syntax::alac::packet_frames(pkt.data.data(), fixed_samples)?;
             rescale_q(

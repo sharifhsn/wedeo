@@ -452,7 +452,7 @@ impl SymphoniaDemuxer {
             && magic.is_some_and(|m| {
                 m.starts_with(b"ID3") || rusty_mp3::header::FrameHeader::parse(m).is_ok()
             });
-        let mut header = ContainerHeader::new("symphonia");
+        let mut header = ContainerHeader::new(if elementary_mp3 { "mp3" } else { "symphonia" });
         header.tracks = tracks;
         header.metadata = metadata;
 

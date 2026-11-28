@@ -260,6 +260,15 @@ pub trait Muxer: Send {
 
     fn write_header(&mut self, header: &ContainerHeader) -> Result<()>;
     fn write_packet(&mut self, pkt: &Packet) -> Result<()>;
+    /// Write a packet selected by the interleaver. Containers that choose a
+    /// common presentation origin can inspect the rest of its bounded queue.
+    fn write_interleaved_packet(
+        &mut self,
+        pkt: &Packet,
+        _queued: &mut dyn Iterator<Item = &Packet>,
+    ) -> Result<()> {
+        self.write_packet(pkt)
+    }
     fn write_empty_ogg_link(&mut self, _link: &EmptyOggLink) -> Result<()> {
         Err(crate::Error::unsupported(
             "muxer",

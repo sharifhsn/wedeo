@@ -8,18 +8,19 @@ use wedeo_core::{
 
 struct TimedPacket {
     adjusted_dts: i64,
+    time_base: Rational,
     packet: Packet,
 }
 impl TimedPacket {
     fn compare(&self, other: &Self) -> Ordering {
-        let a = self.packet.time_base;
-        let b = other.packet.time_base;
+        let a = self.time_base;
+        let b = other.time_base;
         let left = i128::from(self.adjusted_dts) * i128::from(a.num) * i128::from(b.den);
         let right = i128::from(other.adjusted_dts) * i128::from(b.num) * i128::from(a.den);
         left.cmp(&right)
     }
     fn micros(&self) -> i64 {
-        rescale_q(self.adjusted_dts, self.packet.time_base, TIME_BASE_Q)
+        rescale_q(self.adjusted_dts, self.time_base, TIME_BASE_Q)
     }
 }
 struct Stream {
@@ -30,6 +31,7 @@ struct Stream {
 }
 pub(crate) struct Interleaver {
     streams: Vec<Stream>,
+    output_clock: Option<Rational>,
     bytes: usize,
     count: usize,
 }
@@ -54,6 +56,8 @@ impl Interleaver {
             .collect();
         Some(Self {
             streams,
+            output_clock: (requested && matches!(header.format_name, "matroska" | "mkv" | "webm"))
+                .then_some(Rational::new(1, 1000)),
             bytes: 0,
             count: 0,
         })
@@ -78,8 +82,10 @@ impl Interleaver {
         let delta = rescale_q(stream.delay, stream.time_base, packet.time_base);
         self.bytes += packet.len();
         self.count += 1;
+        let time_base = self.output_clock.unwrap_or(packet.time_base);
         stream.queue.push_back(TimedPacket {
-            adjusted_dts: ts.saturating_add(delta),
+            adjusted_dts: rescale_q(ts.saturating_add(delta), packet.time_base, time_base),
+            time_base,
             packet,
         });
         self.drain(muxer, false)
@@ -114,7 +120,11 @@ impl Interleaver {
             let p = self.streams[port].queue.pop_front().unwrap().packet;
             self.bytes -= p.len();
             self.count -= 1;
-            muxer.write_packet(&p)?;
+            let mut queued = self
+                .streams
+                .iter()
+                .flat_map(|s| s.queue.iter().map(|q| &q.packet));
+            muxer.write_interleaved_packet(&p, &mut queued)?;
             written += 1;
         }
         Ok(written)
