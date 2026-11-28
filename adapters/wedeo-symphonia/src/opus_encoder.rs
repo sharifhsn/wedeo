@@ -44,15 +44,22 @@ fn backend(e: opus1::Error) -> Error {
 }
 impl Config {
     pub fn from_options(opts: &[(String, String)]) -> Result<Self> {
+        Self::from_stream_options(opts, 0, 0)
+    }
+    pub fn from_stream_options(
+        opts: &[(String, String)],
+        stream: usize,
+        ordinal: usize,
+    ) -> Result<Self> {
         let mut c = Self::default();
-        for (k, v) in opts {
-            let fail = || bad(format!("invalid {k}: {v}"));
-            let flag = || match v.as_str() {
-                "1" | "true" | "on" => Ok(true),
-                "0" | "false" | "off" => Ok(false),
-                _ => Err(fail()),
-            };
-            match k.strip_suffix(":a").unwrap_or(k) {
+        let mut seen = std::collections::BTreeSet::new();
+        for (k, v) in crate::audio_options(opts, stream, ordinal).rev() {
+            if !seen.insert(k) {
+                continue;
+            }
+            let fail = || Error::invalid_argument("ffmpeg/codec", format!("invalid {k}: {v}"));
+            let flag = || parse_bool_option(v).ok_or_else(fail);
+            match k {
                 "frame_duration" => {
                     let ticks = v.parse::<f64>().map_err(|_| fail())? * 48.0;
                     if ![120, 240, 480, 960, 1920, 2880, 3840, 4800, 5760]
@@ -64,7 +71,7 @@ impl Config {
                     c.frame_ticks = ticks as u32;
                 }
                 "application" => {
-                    c.application = match v.as_str() {
+                    c.application = match v {
                         "audio" | "2049" => Application::Audio,
                         "voip" | "2048" => Application::Voip,
                         "lowdelay" | "2051" => Application::RestrictedLowDelay,
@@ -72,7 +79,7 @@ impl Config {
                     }
                 }
                 "vbr" => {
-                    c.vbr = match v.as_str() {
+                    c.vbr = match v {
                         "off" | "0" => 0,
                         "on" | "1" => 1,
                         "constrained" | "2" => 2,
@@ -110,9 +117,9 @@ impl Config {
                         _ => None,
                     }
                 }
+                "apply_phase_inv" => c.phase = flag()?,
                 "fec" => c.fec = flag()?,
                 "dtx" => c.dtx = flag()?,
-                "apply_phase_inv" => c.phase = flag()?,
                 _ => {}
             }
         }

@@ -1,7 +1,7 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
 mod edits;
 mod transport;
-pub(crate) use edits::SourceTiming;
+pub(crate) use edits::SourceAudio;
 use wedeo::core::*;
 
 use wedeo::formats::wav::raw_pcm::RawPcm;
@@ -57,6 +57,7 @@ pub(crate) fn duration_us(text: &str) -> Result<i64> {
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct InputClock {
+    pub opus_phase_options: Vec<(crate::stream_map::Rule, String)>,
     pub raw: Option<RawInput>,
     pub demux_options: DemuxOptions,
     pub keep_origin: bool,

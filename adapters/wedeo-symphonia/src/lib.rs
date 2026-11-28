@@ -55,13 +55,12 @@ mod wavpack;
 use wedeo_core::Registry;
 
 /// Last matching global, absolute-stream, or audio-ordinal encoder option.
-fn audio_option<'a>(
-    options: &'a [(String, String)],
-    keys: &[&str],
+fn audio_options(
+    options: &[(String, String)],
     stream: usize,
     ordinal: usize,
-) -> Option<&'a str> {
-    options.iter().rev().find_map(|(name, value)| {
+) -> impl DoubleEndedIterator<Item = (&str, &str)> {
+    options.iter().filter_map(move |(name, value)| {
         let (base, selector) = name.split_once(':').unwrap_or((name, ""));
         let applies = matches!(selector, "" | "a")
             || selector.parse::<usize>().ok() == Some(stream)
@@ -69,8 +68,19 @@ fn audio_option<'a>(
                 .strip_prefix("a:")
                 .and_then(|s| s.parse::<usize>().ok())
                 == Some(ordinal);
-        (applies && keys.contains(&base)).then_some(value.as_str())
+        applies.then_some((base, value.as_str()))
     })
+}
+
+fn audio_option<'a>(
+    options: &'a [(String, String)],
+    keys: &[&str],
+    stream: usize,
+    ordinal: usize,
+) -> Option<&'a str> {
+    audio_options(options, stream, ordinal)
+        .rev()
+        .find_map(|(name, value)| keys.contains(&name).then_some(value))
 }
 
 /// Register the Symphonia fallback demuxer (`"symphonia"`) and all supported Symphonia /

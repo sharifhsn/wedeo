@@ -20,19 +20,13 @@ impl Precision {
         channels: u32,
     ) -> Result<Self> {
         let get = |name| option(opts, name, track.0, "a", ordinal);
-        let format = match get("sample_fmt") {
-            None => None,
-            Some("s16") => Some(SampleFormat::S16),
-            Some("s32") => Some(SampleFormat::S32),
-            Some("s16p") if channels == 1 => Some(SampleFormat::S16),
-            Some("s32p") if channels == 1 => Some(SampleFormat::S32),
-            Some(fmt) => {
-                return Err(Error::invalid_argument(
-                    "flac",
-                    format!("unsupported sample format {fmt}"),
-                ));
-            }
-        };
+        let format = crate::stream_map::packed_sample_format(
+            opts,
+            track,
+            ordinal,
+            channels,
+            &[SampleFormat::S16, SampleFormat::S32],
+        )?;
         let bits = get("bits_per_raw_sample")
             .unwrap_or("0")
             .parse()

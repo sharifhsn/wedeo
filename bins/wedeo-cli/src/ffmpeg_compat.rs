@@ -242,6 +242,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 }
                 codec_options
                     .retain(|(k, _)| !matches!(k.split(':').next(), Some("strict" | "sample_fmt")));
+                let opus_phase_options = codec_options
+                    .extract_if(.., |(key, _)| {
+                        key.split(':').next() == Some("apply_phase_inv")
+                    })
+                    .map(|(key, value)| Ok((Rule::for_codec_option(&key)?, value)))
+                    .collect::<Result<Vec<_>>>()?;
                 let input_layouts = std::mem::take(&mut layouts);
                 let offset = offset_us.take().unwrap_or(0);
                 let path = strip_file_proto(&raw);
@@ -288,6 +294,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         no_audio,
                         no_video,
                         clock: InputClock {
+                            opus_phase_options,
                             raw,
                             demux_options,
                             keep_origin: false,
@@ -822,18 +829,8 @@ fn parse_frame_limit(value: &str) -> Result<i64> {
 }
 
 pub(crate) fn parse_editlist_bool(s: &str) -> Result<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" | "y" | "yes" | "enable" | "enabled" | "on" => Ok(true),
-        "false" | "n" | "no" | "disable" | "disabled" | "off" => Ok(false),
-        _ => match s.trim_start().parse::<i64>() {
-            Ok(0) => Ok(false),
-            Ok(1) => Ok(true),
-            _ => Err(Error::invalid_argument(
-                "mov",
-                "invalid value for ignore_editlist",
-            )),
-        },
-    }
+    wedeo::core::parse_bool_option(s)
+        .ok_or_else(|| Error::invalid_argument("mov", "invalid value for ignore_editlist"))
 }
 
 // libavutil/eval.c: av_strtod applies an SI prefix, optional binary i,

@@ -21,7 +21,12 @@ static OPUS_DECODER_DESCRIPTOR: DecoderDescriptor = DecoderDescriptor {
     media_type: MediaType::Audio,
 };
 
-static OPUS_DECODER_OPTIONS: &[OptionSchema] = &[];
+static OPUS_DECODER_OPTIONS: &[OptionSchema] = &[OptionSchema {
+    name: "apply_phase_inv",
+    kind: wedeo_core::OptionKind::Bool,
+    default: "true",
+    help: "Apply CELT intensity stereo phase inversion",
+}];
 
 /// Maximum Opus packet duration is 120 ms (5760 samples/ch at 48 kHz).
 const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
@@ -33,7 +38,7 @@ const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
 pub struct OpusDecoderWrapper {
     inner: OpusStreams,
     timeline: Option<super::opus_silk::Timeline>,
-    ffmpeg_compatibility: bool,
+    ffmpeg_phase_inversion: Option<bool>,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -70,13 +75,13 @@ pub(crate) const VORBIS_ORDER: [&[usize]; 8] = [
 
 impl OpusDecoderWrapper {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Result<Self> {
-        Self::with_compatibility(track, ctx, false)
+        Self::with_compatibility(track, ctx, None)
     }
 
     fn with_compatibility(
         track: &TrackDescriptor,
         ctx: CodecContext,
-        ffmpeg_compatibility: bool,
+        ffmpeg_phase_inversion: Option<bool>,
     ) -> Result<Self> {
         let Some(audio) = track.params.audio() else {
             return Err(Error::invalid_argument(
@@ -116,8 +121,9 @@ impl OpusDecoderWrapper {
                 };
                 let mut dec = opus1::OpusDecoder::new(opus_rate, count).map_err(init_error)?;
                 dec.set_gain(gain);
-                dec.set_channel_first_anticollapse(ffmpeg_compatibility);
-                if ffmpeg_compatibility {
+                if let Some(enabled) = ffmpeg_phase_inversion {
+                    dec.set_channel_first_anticollapse(true);
+                    dec.set_phase_inversion_disabled(!enabled);
                     dec.enable_silk_layers();
                 }
                 (
@@ -139,12 +145,12 @@ impl OpusDecoderWrapper {
                 let mut dec = MultistreamDecoder::from_mapping_table(opus_rate, &table)
                     .map_err(init_error)?;
                 dec.set_gain(gain);
-                for i in 0..dec.layout().streams() {
-                    if let Some(stream) = dec.stream_decoder_mut(i) {
-                        stream.set_channel_first_anticollapse(ffmpeg_compatibility);
-                        if ffmpeg_compatibility {
-                            stream.enable_silk_layers();
-                        }
+                if let Some(enabled) = ffmpeg_phase_inversion {
+                    for i in 0..dec.layout().streams() {
+                        let stream = dec.stream_decoder_mut(i).unwrap();
+                        stream.set_channel_first_anticollapse(true);
+                        stream.set_phase_inversion_disabled(!enabled);
+                        stream.enable_silk_layers();
                     }
                 }
                 // RFC 7845 family 1 has a fixed speaker assignment for each count.
@@ -173,7 +179,7 @@ impl OpusDecoderWrapper {
         Ok(Self {
             inner,
             timeline: None,
-            ffmpeg_compatibility,
+            ffmpeg_phase_inversion,
             pending_packets: VecDeque::new(),
             drained: false,
             sample_rate,
@@ -224,7 +230,7 @@ impl OpusDecoderWrapper {
                 _ => None,
             }) {
                 let fresh =
-                    Self::with_compatibility(track, self.ctx.clone(), self.ffmpeg_compatibility)?;
+                    Self::with_compatibility(track, self.ctx.clone(), self.ffmpeg_phase_inversion)?;
                 self.inner = fresh.inner;
                 self.header_skip = fresh.header_skip;
                 self.skip_left = None;
@@ -259,7 +265,7 @@ impl OpusDecoderWrapper {
             };
 
             let n = samples_per_channel;
-            if self.ffmpeg_compatibility {
+            if self.ffmpeg_phase_inversion.is_some() {
                 let split = match &self.inner {
                     OpusStreams::Single(d) => d.has_silk_layers(),
                     OpusStreams::Mapped(d) => (0..d.layout().streams())
@@ -333,11 +339,12 @@ impl Decoder for OpusDecoderWrapper {
             let key = (pkt.pos, pkt.pts);
             let first = *self.first_packet.get_or_insert(key) == key;
             let (packet_skip, trim_end) = extract_sample_trim(&pkt);
-            let trim_end = if self.ffmpeg_compatibility && trim_end > samples_per_channel {
-                0
-            } else {
-                trim_end
-            };
+            let trim_end =
+                if self.ffmpeg_phase_inversion.is_some() && trim_end > samples_per_channel {
+                    0
+                } else {
+                    trim_end
+                };
             let mut skip = self
                 .skip_left
                 .unwrap_or(if first { self.header_skip } else { 0 });
@@ -413,6 +420,19 @@ impl Decoder for OpusDecoderWrapper {
 
 pub struct OpusDecoderFactory;
 
+/// Open the native Opus decoder with FFmpeg reconstruction and the selected CELT intensity stereo mode.
+pub fn open_ffmpeg(
+    track: &TrackDescriptor,
+    ctx: CodecContext,
+    apply_phase_inversion: bool,
+) -> Result<Box<dyn Decoder>> {
+    Ok(Box::new(OpusDecoderWrapper::with_compatibility(
+        track,
+        ctx,
+        Some(apply_phase_inversion),
+    )?))
+}
+
 impl DecoderFactory for OpusDecoderFactory {
     fn descriptor(&self) -> &DecoderDescriptor {
         &OPUS_DECODER_DESCRIPTOR
@@ -423,9 +443,7 @@ impl DecoderFactory for OpusDecoderFactory {
     }
 
     fn open_ffmpeg(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
-        Ok(Box::new(OpusDecoderWrapper::with_compatibility(
-            track, ctx, true,
-        )?))
+        open_ffmpeg(track, ctx, true)
     }
 
     fn options(&self) -> &'static [OptionSchema] {

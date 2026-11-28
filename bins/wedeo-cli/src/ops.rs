@@ -2389,11 +2389,8 @@ fn build_transcode_graph(
                 demuxer.preserve_track_edits(TrackId(id))?;
             }
         }
-        let source_timing = crate::input_clock::SourceTiming::for_input(
-            demuxer.header(),
-            &out_fmt,
-            clock.is_some(),
-        );
+        let source_timing =
+            crate::input_clock::SourceAudio::for_input(demuxer.header(), &out_fmt, visible, clock)?;
         let trim_clock = clock
             .map(|c| c.trim_clock(demuxer.header()))
             .unwrap_or_default();
@@ -2416,7 +2413,7 @@ fn build_transcode_graph(
                 node,
                 port,
                 format: hdr.format_name,
-                timing: source_timing[port],
+                timing: source_timing[port].clone(),
                 decoded: false,
                 input_clip: req.input_audio_clip,
                 trim_clock,
@@ -2818,7 +2815,18 @@ fn build_transcode_graph(
                     )
                 })
                 .transpose()?;
-                let requested_format = flac_precision.as_ref().and_then(|p| p.format);
+                let requested_format =
+                    if out_codec_id == CodecId::Opus && req.ffmpeg_input_clock.is_some() {
+                        crate::stream_map::packed_sample_format(
+                            &req.codec_options,
+                            out_id,
+                            ordinal,
+                            dst_layout.nb_channels,
+                            &[SampleFormat::S16, SampleFormat::F32],
+                        )?
+                    } else {
+                        flac_precision.as_ref().and_then(|p| p.format)
+                    };
                 if let Some(format) = requested_format {
                     dst_fmt = format;
                 }
@@ -2898,9 +2906,12 @@ fn build_transcode_graph(
                 let vorbis_config;
                 let enc_factory: &dyn wedeo::core::EncoderFactory = if out_codec_id == CodecId::Opus
                 {
-                    opus_config = wedeo::codecs::symphonia::opus_encoder::Config::from_options(
-                        &req.codec_options,
-                    )?;
+                    opus_config =
+                        wedeo::codecs::symphonia::opus_encoder::Config::from_stream_options(
+                            &req.codec_options,
+                            out_id.0 as usize,
+                            ordinal,
+                        )?;
                     opus_config.configure(&mut out_ap, requested_bitrate.unwrap_or(0))?;
                     &opus_config
                 } else if out_codec_id == CodecId::Aac {
@@ -4185,11 +4196,12 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     }
     let mut inputs = Vec::with_capacity(opened.len());
     for (i, ((_, _, demuxer), ports)) in opened.into_iter().zip(enabled).enumerate() {
-        let timing = crate::input_clock::SourceTiming::for_input(
+        let timing = crate::input_clock::SourceAudio::for_input(
             demuxer.header(),
             &out_fmt,
-            req.input_clocks.get(i).is_some(),
-        );
+            demuxer.header().tracks.len(),
+            req.input_clocks.get(i),
+        )?;
         let demuxer = if let Some(clock) = req.input_clocks.get(i) {
             clock.apply(demuxer, ports.into_iter(), true)?
         } else {

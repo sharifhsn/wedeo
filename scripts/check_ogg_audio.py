@@ -39,6 +39,46 @@ def check_opus_transients(wav, ff, wd):
             assert len(actual) == len(expected) == samples * channels
             peak = max(abs(a - b) for a, b in zip(actual, expected))
             assert peak <= 1, (channels, application, cutoff, peak)
+            if application == "lowdelay":
+                disabled = ["-apply_phase_inv:a:0", "off", *opts]
+                gold = sample_array("h", run(*ff, *disabled, data=wire))
+                native = sample_array("h", run(*wd, *disabled, data=wire))
+                assert gold != expected and len(gold) == len(native) == len(expected)
+                assert max(abs(a - b) for a,b in zip(gold,native)) <= 1
+                if channels == 2:
+                    # File groups have independent decoder settings even when the
+                    # streams are mapped in reverse order.
+                    other = wav.with_suffix(".opus")
+                    other.write_bytes(wire)
+                    dest = wav.with_suffix(".mkv")
+                    run(*wd, "-apply_phase_inv", "0", "-i", "pipe:0", "-i", other,
+                        "-map", "1:a", "-map", "0:a", "-c:a", "pcm_s16le", dest, data=wire)
+                    for ordinal, reference in enumerate((expected, gold)):
+                        got = sample_array("h", run(*ff, "-i", dest, "-map", f"0:a:{ordinal}", "-f", "s16le", "-"))
+                        assert len(got) == len(reference) and max(abs(a-b) for a,b in zip(got,reference)) <= 1
+                    # An encoder-private option must select its output stream.
+                    # Compare payloads to two standalone encodes of the same PCM.
+                    probe = ff[0].with_name("ffprobe")
+                    def payloads(i):
+                        data = run(probe, "-v", "error", "-select_streams", f"a:{i}", "-show_entries",
+                                   "packet=data_hash", "-show_data_hash", "sha256", "-of", "json", dest)
+                        return [packet["data_hash"] for packet in json.loads(data)["packets"]]
+                    settings = ["-c:a", "libopus", "-b:a", "40000", "-application", "lowdelay"]
+                    for key, values in (("apply_phase_inv", ("0","1")), ("frame_duration", ("5","20"))):
+                        single = []
+                        for val in values:
+                            run(*wd, "-i", wav, *settings, "-" + key, val, dest)
+                            single.append(payloads(0))
+                        run(*wd, "-i", wav, "-map", "0:a", "-map", "0:a", *settings,
+                            "-" + key, values[1], "-" + key + ":a:0", values[0], dest)
+                        assert single[0] != single[1] and [payloads(0),payloads(1)] == single, key
+                    for tool in (ff,wd):
+                        bad = subprocess.run([*tool, "-i", wav, *settings, "-sample_fmt", "fltp", dest],
+                                             capture_output=True, timeout=20)
+                        assert bad.returncode == 234, bad.stderr
+                    bad = subprocess.run([*wd, "-apply_phase_inv:7", "0", *opts], input=wire,
+                                         capture_output=True, timeout=20)
+                    assert bad.returncode == 234 and not bad.stdout
             if channels == 2 and cutoff == 4000:
                 # The input seek resets FFmpeg's only audio page on this short pipe.
                 seek = ["-ss", "0.025", "-i", "pipe:0", "-t", "0.145", "-f", "s16le", "pipe:1"]

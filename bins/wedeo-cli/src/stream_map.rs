@@ -18,6 +18,33 @@ pub(crate) fn output_option<'a>(
         .map(|(_, s)| s.as_str())
 }
 
+/// Encoders accepting packed samples also accept the matching planar format
+/// for a single channel (libavcodec/encode.c).
+pub(crate) fn packed_sample_format(
+    opts: &[(String, String)],
+    track: wedeo::TrackId,
+    ordinal: usize,
+    channels: u32,
+    supported: &[wedeo::SampleFormat],
+) -> Result<Option<wedeo::SampleFormat>> {
+    output_option(opts, "sample_fmt", track.0, "a", ordinal)
+        .map(|name| {
+            supported
+                .iter()
+                .copied()
+                .find(|format| {
+                    format.name() == name || channels == 1 && format.planar().name() == name
+                })
+                .ok_or_else(|| {
+                    Error::invalid_argument(
+                        "ffmpeg/codec",
+                        format!("unsupported sample format {name}"),
+                    )
+                })
+        })
+        .transpose()
+}
+
 /// These Wedeo muxers accept exactly one audio stream.
 pub(crate) fn single_audio_output(format: &str) -> bool {
     matches!(
@@ -84,14 +111,31 @@ pub(crate) struct Rule {
 }
 impl Rule {
     pub fn parse(spec: &str) -> Result<Self> {
+        Self::parse_spec(spec, true)
+    }
+
+    pub(crate) fn for_codec_option(name: &str) -> Result<Self> {
+        // An AVOption selector is local to its file group; the trailing '?'
+        // syntax belongs to -map and is literal in metadata values here.
+        let file_spec = name
+            .split_once(':')
+            .map_or_else(|| "0".to_owned(), |(_, suffix)| format!("0:{suffix}"));
+        Self::parse_spec(&file_spec, false).map_err(|_| {
+            Error::invalid_argument("ffmpeg/codec", format!("invalid stream selector in {name}"))
+        })
+    }
+
+    fn parse_spec(spec: &str, allow_optional: bool) -> Result<Self> {
         let bad = || Error::invalid_argument("ffmpeg", format!("unsupported stream map '{spec}'"));
         let remove = spec.starts_with('-');
-        let optional = spec.ends_with('?');
-        let mut parts = spec
-            .trim_start_matches('-')
-            .trim_end_matches('?')
-            .split(':')
-            .peekable();
+        let optional = allow_optional && spec.ends_with('?');
+        let body = spec.trim_start_matches('-');
+        let body = if optional {
+            body.trim_end_matches('?')
+        } else {
+            body
+        };
+        let mut parts = body.split(':').peekable();
         let input = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
         let exclude_art = parts.peek().copied() == Some("V");
         let kind = match parts.peek().copied() {
@@ -134,6 +178,20 @@ impl Rule {
             original: spec.to_string(),
         })
     }
+    pub(crate) fn matching_ports<'a>(
+        &'a self,
+        tracks: &'a [TrackDescriptor],
+    ) -> impl Iterator<Item = usize> + 'a {
+        let (skip, count) = self.index.map_or((0, usize::MAX), |index| (index, 1));
+        tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| self.matches(track))
+            .map(|(port, _)| port)
+            .skip(skip)
+            .take(count)
+    }
+
     fn matches(&self, t: &TrackDescriptor) -> bool {
         if self.exclude_art && t.disposition.contains(TrackDisposition::ATTACHED_PIC) {
             return false;
@@ -184,17 +242,10 @@ pub(crate) fn ordered_enabled<'a>(
         let header = headers.get(rule.input).ok_or_else(|| {
             Error::invalid_argument("ffmpeg", format!("invalid input index {}", rule.input))
         })?;
-        let mut candidates = header
-            .tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| rule.matches(t))
-            .map(|(i, _)| (rule.input, i));
-        let mut selection: Vec<_> = if let Some(index) = rule.index {
-            candidates.nth(index).into_iter().collect()
-        } else {
-            candidates.collect()
-        };
+        let mut selection: Vec<_> = rule
+            .matching_ports(&header.tracks)
+            .map(|port| (rule.input, port))
+            .collect();
         if rule.remove {
             // A negative map operates on preceding output mappings. FFmpeg
             // accepts a no-op removal when a preceding map exists.

@@ -26,6 +26,19 @@ pub struct OptionSchema {
     pub help: &'static str,
 }
 
+/// FFmpeg boolean AVOptions whose accepted numeric range is zero through one.
+pub fn parse_bool_option(value: &str) -> Option<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "true" | "y" | "yes" | "enable" | "enabled" | "on" => Some(true),
+        "false" | "n" | "no" | "disable" | "disabled" | "off" | "" => Some(false),
+        _ => match value.trim_start().parse::<i64>().ok()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        },
+    }
+}
+
 /// Static descriptor for a container demuxer implementation.
 #[derive(Debug, Clone, Copy)]
 pub struct DemuxerDescriptor {

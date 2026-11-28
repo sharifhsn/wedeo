@@ -101,7 +101,7 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
     )
 }
 struct OpenInput {
-    timing: Vec<crate::input_clock::SourceTiming>,
+    timing: Vec<crate::input_clock::SourceAudio>,
     trim_clock: crate::input_clock::InputTrimClock,
     header: ContainerHeader,
     packets: split::Source,
@@ -371,7 +371,7 @@ pub(crate) struct Port {
     pub port: usize,
     pub decoded: bool,
     pub format: &'static str,
-    pub timing: crate::input_clock::SourceTiming,
+    pub timing: crate::input_clock::SourceAudio,
     pub input_clip: Option<wedeo::graph::ClipRange>,
     pub trim_clock: crate::input_clock::InputTrimClock,
     pub copy_window: Option<wedeo::graph::ClipRange>,
@@ -551,7 +551,12 @@ pub fn build(
         spec.inputs.iter().zip(demuxers).zip(enabled).zip(copy_only)
     {
         let source = demux.header();
-        let timing = crate::input_clock::SourceTiming::for_input(source, out_fmt, true);
+        let timing = crate::input_clock::SourceAudio::for_input(
+            source,
+            out_fmt,
+            headers[opened.len()].tracks.len(),
+            Some(&input.clock),
+        )?;
         let trim_clock = input.clock.trim_clock(source);
         let demux = input.clock.apply(demux, ports.into_iter(), copy)?;
         let mut header = demux.header().clone();
@@ -619,7 +624,7 @@ pub fn build(
                         port,
                         decoded: false,
                         format: input.header.format_name,
-                        timing: input.timing[p],
+                        timing: input.timing[p].clone(),
                         input_clip: clip(&spec.inputs[i])?,
                         trim_clock: compiler.opened[i].trim_clock,
                         copy_window: copy_windows[i],

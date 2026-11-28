@@ -1,23 +1,48 @@
 use wedeo::core::*;
 
-/// A movie edit describes the source samples to present. Offsetting their
-/// timestamps must not move the decoder's media in-point into that audio.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct SourceTiming {
+/// Decoder settings and original media edits bound to one physical input track.
+#[derive(Clone, Default)]
+pub(crate) struct SourceAudio {
     edit: Option<(i64, EditSegment)>,
+    opus_phase_inversion: Option<String>,
     pub copy_padding: Option<u32>,
 }
 
-impl SourceTiming {
-    pub fn for_input(header: &ContainerHeader, output: &str, ffmpeg: bool) -> Vec<Self> {
-        if !ffmpeg || header.format_name != "mp4" {
-            return vec![Self::default(); header.tracks.len()];
+impl SourceAudio {
+    pub fn for_input(
+        header: &ContainerHeader,
+        output: &str,
+        visible: usize,
+        clock: Option<&super::InputClock>,
+    ) -> Result<Vec<Self>> {
+        let mut tracks = if clock.is_some() && header.format_name == "mp4" {
+            header
+                .tracks
+                .iter()
+                .map(|track| Self::from_movie(track, output))
+                .collect()
+        } else {
+            vec![Self::default(); header.tracks.len()]
+        };
+        if let Some(clock) = clock.filter(|c| !c.opus_phase_options.is_empty()) {
+            for (rule, value) in &clock.opus_phase_options {
+                let matches = rule.matching_ports(&header.tracks[..visible]);
+                let mut used = false;
+                for port in matches {
+                    if header.tracks[port].codec_id == CodecId::Opus {
+                        tracks[port].opus_phase_inversion = Some(value.clone());
+                        used = true;
+                    }
+                }
+                if !used {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg/codec",
+                        "apply_phase_inv does not select an Opus input",
+                    ));
+                }
+            }
         }
-        header
-            .tracks
-            .iter()
-            .map(|track| Self::from_movie(track, output))
-            .collect()
+        Ok(tracks)
     }
 
     fn from_movie(track: &TrackDescriptor, output: &str) -> Self {
@@ -60,19 +85,32 @@ impl SourceTiming {
         Self {
             edit: Some((delay, media)),
             copy_padding,
+            ..Default::default()
         }
     }
 
     pub fn open_decoder(
-        self,
+        &self,
         factory: &dyn DecoderFactory,
         track: &TrackDescriptor,
         ctx: CodecContext,
     ) -> Result<Box<dyn Decoder>> {
+        let open = |track: &TrackDescriptor, ctx| match &self.opus_phase_inversion {
+            Some(value) => {
+                let enabled = parse_bool_option(value).ok_or_else(|| {
+                    Error::invalid_argument(
+                        "ffmpeg/codec",
+                        format!("invalid apply_phase_inv: {value}"),
+                    )
+                })?;
+                wedeo::codecs::symphonia::opus::open_ffmpeg(track, ctx, enabled)
+            }
+            None => factory.open_ffmpeg(track, ctx),
+        };
         let Some(((delay, media), (presentation, shifted))) =
             self.edit.zip(track.single_media_edit())
         else {
-            return factory.open_ffmpeg(track, ctx);
+            return open(track, ctx);
         };
         let offset = presentation.saturating_sub(delay).saturating_add(
             media
@@ -81,7 +119,7 @@ impl SourceTiming {
                 .saturating_sub(shifted.media_time.raw()),
         );
         if presentation == delay && media.media_time == shifted.media_time {
-            return factory.open_ffmpeg(track, ctx);
+            return open(track, ctx);
         }
         // Packet copies express the input shift in a movie edit. A decoder
         // must apply the source edit, then shift the frames that it emits.
@@ -95,7 +133,7 @@ impl SourceTiming {
             });
         }
         source.edit_list.push(media);
-        let inner = factory.open_ffmpeg(&source, ctx)?;
+        let inner = open(&source, ctx)?;
         if offset == 0 {
             return Ok(inner);
         }

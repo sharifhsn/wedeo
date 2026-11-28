@@ -41,7 +41,7 @@ pub(crate) fn exit_code(error: &Error) -> i32 {
     match error.component {
         RATE_ERROR => 69,
         // movenc header errors and fatal nonmonotonic DTS return AVERROR(EINVAL).
-        "ffmpeg/mux" if error.kind == ErrorKind::InvalidArgument => -22,
+        "ffmpeg/mux" | "ffmpeg/codec" if error.kind == ErrorKind::InvalidArgument => -22,
         // AVERROR_INVALIDDATA returned by ffmpeg's command-line main.
         FIRST_ERROR => -i32::from_le_bytes(*b"INDA"),
         _ => 1,
