@@ -622,4 +622,11 @@ impl DemuxerFactory for OpusFactory {
     fn open(&self, s: Box<dyn ByteSource>, p: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
         open(s, Backend::Symphonia, p)
     }
+    fn open_for_packet_copy_seek(
+        &self,
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        open(src, Backend::Pages, policy)
+    }
 }

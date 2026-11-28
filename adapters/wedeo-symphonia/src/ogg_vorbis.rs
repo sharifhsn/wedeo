@@ -1,4 +1,5 @@
 //! Page-backed Ogg audio packetization, stream headers, clocks and seek preroll.
+mod copy_seek;
 use ::ogg::reading::{BasePacketReader, PageParser};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -174,6 +175,68 @@ impl Reader {
         }
         self.sealed = true;
         Ok(())
+    }
+    fn rewind(&mut self) -> Result<()> {
+        let header = self.header.clone();
+        self.src.seek_abs(0).map_err(bad)?;
+        self.split = BasePacketReader::new();
+        self.pending.clear();
+        self.tracks.clear();
+        self.sealed = false;
+        self.partial.clear();
+        self.header = ContainerHeader::new("ogg");
+        self.headers()?;
+        self.header = header;
+        Ok(())
+    }
+    fn reset_at_page(&mut self, serial: u32, pts: i64) {
+        self.pending.clear();
+        self.split.update_after_seek();
+        self.partial.clear();
+        let t = self.tracks.get_mut(&serial).unwrap();
+        t.previous_granule = pts;
+        t.next_sequence = None;
+        t.eos = false;
+        t.next = pts;
+        t.first = false;
+        t.opus_remaining = 0;
+        if let Some(c) = &mut t.clock {
+            c.reset();
+        }
+    }
+    fn position_before(&mut self, tick: i64, rate: i64, opus: bool) -> Result<bool> {
+        // Bisect by granule on long single-stream files. Discard one whole
+        // anchor page to reestablish clock and previous-mode state. EOS alone
+        // cannot supply the previous granule needed to determine tail trim.
+        let mut anchored = false;
+        self.pending.clear();
+        if self.tracks.len() == 1 && tick > 2 * rate {
+            let serial = *self.tracks.keys().next().unwrap();
+            let mut index = ::ogg::reading::PacketReader::new(SeekIo(&mut self.src));
+            if index
+                .seek_absgp(Some(serial), (tick - 2 * rate) as u64)
+                .unwrap_or(false)
+            {
+                self.reset_at_page(serial, 0);
+                if self.page().is_ok() {
+                    let t = self.tracks.get_mut(&serial).unwrap();
+                    if t.previous_granule > 0 && t.previous_granule < tick - 8192 {
+                        t.next = t.previous_granule
+                            - if opus {
+                                i64::from(u16::from_le_bytes([t.ident[10], t.ident[11]]))
+                            } else {
+                                0
+                            };
+                        anchored = true;
+                    }
+                }
+                self.pending.clear();
+            }
+        }
+        if !anchored {
+            self.rewind()?;
+        }
+        Ok(anchored)
     }
     fn lengths(&mut self) -> Result<()> {
         if !self.src.is_seekable() {
@@ -528,6 +591,9 @@ impl Demuxer for Reader {
             }
         }
     }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        self.copy_seek(movie_us)
+    }
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.src.is_seekable() {
             return Err(Error::not_seekable("ogg", "stream is forward only"));
@@ -548,56 +614,7 @@ impl Demuxer for Reader {
         let opus = desc.codec_id == CodecId::Opus;
         let vorbis = desc.codec_id == CodecId::Vorbis;
         let flac = desc.codec_id == CodecId::Flac;
-        // Bisect by granule on long single-stream files. Discard one whole
-        // anchor page to reestablish clock and previous-mode state. EOS alone
-        // cannot supply the previous granule needed to determine tail trim.
-        let mut anchored = false;
-        self.pending.clear();
-        if self.tracks.len() == 1 && tick > 2 * rate {
-            let serial = *self.tracks.keys().next().unwrap();
-            let mut index = ::ogg::reading::PacketReader::new(SeekIo(&mut self.src));
-            if index
-                .seek_absgp(Some(serial), (tick - 2 * rate) as u64)
-                .unwrap_or(false)
-            {
-                self.split.update_after_seek();
-                self.partial.clear();
-                let t = self.tracks.get_mut(&serial).unwrap();
-                t.previous_granule = 0;
-                t.next_sequence = None;
-                t.eos = false;
-                t.next = 0;
-                t.first = false;
-                t.opus_remaining = 0;
-                if let Some(c) = &mut t.clock {
-                    c.reset();
-                }
-                if self.page().is_ok() {
-                    let t = self.tracks.get_mut(&serial).unwrap();
-                    if t.previous_granule > 0 && t.previous_granule < tick - 8192 {
-                        t.next = t.previous_granule
-                            - if opus {
-                                i64::from(u16::from_le_bytes([t.ident[10], t.ident[11]]))
-                            } else {
-                                0
-                            };
-                        anchored = true;
-                    }
-                }
-                self.pending.clear();
-            }
-        }
-        if !anchored {
-            let header = self.header.clone();
-            self.src.seek(SeekFrom::Start(0)).map_err(bad)?;
-            self.split = BasePacketReader::new();
-            self.tracks.clear();
-            self.sealed = false;
-            self.partial.clear();
-            self.header = ContainerHeader::new("ogg");
-            self.headers()?;
-            self.header = header;
-        }
+        self.position_before(tick, rate, opus)?;
         let mut warm = VecDeque::new();
         while let RecvStatus::Ready(mut p) = self.read_packet()? {
             if p.track_id != id {

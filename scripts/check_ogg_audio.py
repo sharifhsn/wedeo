@@ -103,6 +103,22 @@ def main():
                 run(*wd, "-i", ref, "-c:a", "copy", "-f", "mp4", copied)
                 assert [p["data_hash"] for p in packets(ref)] == [p["data_hash"] for p in packets(copied)]
                 assert pcm(ref) == pcm(copied), (fmt, rate, mask, n)
+        # Input-side copy starts from a physical Ogg page. Compare the
+        # complete packet sequence and decoded sound, including its preroll.
+        source(wav, 16, 4, 48000 * 6 + 137, 48000)
+        for encoder, page_us, start in [
+            ("libopus", "200000", "0.4"),
+            ("libvorbis", "1000000", "5.65"),
+            ("flac", "1000000", "1.041"),
+        ]:
+            run(*ff, "-i", wav, "-c:a", encoder, "-page_duration", page_us, "-f", "ogg", ref)
+            cut = ["-ss", start, "-i", ref, "-t", "0.15", "-map", "0:a", "-c", "copy", "-f", "mp4"]
+            run(*ff, *cut, out)
+            run(*wd, *cut, copied)
+            expected = packets(out)
+            sound = pcm(out)
+            assert expected and any(sound)
+            assert packets(copied) == expected and pcm(copied) == sound, (encoder, start)
         # Generate a stock reference file as an independent input to Wedeo.
         source(wav, 16, 4, 16037, 16000)
         run(*ff, "-i", wav, "-c:a", "libvorbis", "-f", "mp4", ref)
