@@ -11,6 +11,7 @@ description = "Native Matroska and WebM EBML demuxer and muxer"
 workspace = true
 
 [dependencies]
+opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, features = ["adpcm", "alac", "wavpack","ac3", "flac"] }
 

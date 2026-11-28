@@ -874,6 +874,15 @@ impl Muxer for MkvMuxer {
                     !(interval / u64::from(sample_rate)..=interval.div_ceil(u64::from(sample_rate)))
                         .contains(&(dur_ticks as u64))
                 }));
+        // matroskaenc also compares an Opus presentation interval with the
+        // duration in the TOC when there is no track default to compare with.
+        let explicit_duration = explicit_duration
+            || (codec_id == CodecId::Opus
+                && pkt.duration > 0
+                && opus1::packet::nb_samples(pkt.data.data(), opus1::SampleRate::Hz48000)
+                    .is_ok_and(|n| {
+                        rescale_q(n as i64, Rational::new(1, 48000), SEGMENT_TIME_BASE) != dur_ticks
+                    }));
         if explicit_duration || discard_padding_ns.is_some() {
             let mut block_data = Vec::with_capacity(4 + payload.len());
             write_vint_size(&mut block_data, track_number);

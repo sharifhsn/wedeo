@@ -2834,6 +2834,7 @@ dependencies = [
 name = "wedeo-format-mkv"
 version = "0.3.1"
 dependencies = [
+ "opus1",
  "tempfile",
  "wedeo-core",
  "wedeo-syntax",
