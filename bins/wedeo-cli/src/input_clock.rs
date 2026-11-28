@@ -175,7 +175,10 @@ pub(crate) struct InputTrimClock {
 
 impl InputTrimClock {
     pub fn filter(self, mut range: wedeo::graph::ClipRange) -> impl wedeo::graph::AudioFilter {
-        let shift = rescale_q(self.origin_us, TIME_BASE_Q, range.time_base);
+        // The FFmpeg input timestamp offset also applies before time zero.
+        // Keep the signed origin when rebasing a negative input-side seek.
+        let origin = self.origin_us.saturating_add(self.decoder_origin_us.min(0));
+        let shift = rescale_q(origin, TIME_BASE_Q, range.time_base);
         range.start = Timestamp::new(range.start.raw().saturating_add(shift));
         range.end = Timestamp::new(range.end.raw().saturating_add(shift));
         recording_trim(range, self.mode, Default::default())
@@ -355,6 +358,7 @@ impl InputClock {
         &self,
         demux: Box<dyn Demuxer>,
         selected: impl Iterator<Item = usize>,
+        copy_only: bool,
     ) -> Result<Box<dyn Demuxer>> {
         let source = demux.header();
         let origin = source
@@ -364,13 +368,16 @@ impl InputClock {
             .unwrap_or(0);
         // ffmpeg_opt.c:correct_input_start_times uses enabled streams for
         // discontinuous inputs. The physical seek still uses the file origin.
-        let transport = (source.format_name == "mpegts").then(|| {
+        let transport = (source.format_name == "mpegts"
+            || source.format_name == "ogg" && self.seek_us.is_some())
+        .then(|| {
             transport::TransportClock::new(
                 source,
                 selected,
                 self.dts_delta_threshold_us.unwrap_or(10_000_000),
                 self.copy_ts,
                 self.decoder_origin_us(),
+                copy_only,
             )
         });
         let selected_start = transport

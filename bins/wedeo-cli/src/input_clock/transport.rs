@@ -1,4 +1,4 @@
-//! Packet timestamp correction for FFmpeg-compatible discontinuous TS inputs.
+//! Packet timestamp correction for FFmpeg inputs with discontinuous clocks.
 //! The file offset is shared across PIDs; each enabled stream predicts its own DTS.
 use std::collections::BTreeMap;
 use wedeo::core::*;
@@ -7,12 +7,15 @@ struct Stream {
     last: Option<i64>,
     next: Option<i64>,
     audio_step: Option<i64>,
+    missing_ticks: Option<i64>,
     video_step: i64,
 }
 
 pub(super) struct TransportClock {
     streams: BTreeMap<u32, Stream>,
     pub start_us: Option<i64>,
+    wrap_33bit: bool,
+    copy_only: bool,
     previous: i64,
     seek_us: i64,
     offset: i64,
@@ -27,6 +30,7 @@ impl TransportClock {
         threshold: i64,
         copy_ts: bool,
         seek_us: i64,
+        copy_only: bool,
     ) -> Self {
         let mut streams = BTreeMap::new();
         let mut start_us: Option<i64> = None;
@@ -63,6 +67,7 @@ impl TransportClock {
                 t.id.0,
                 Stream {
                     last: None,
+                    missing_ticks: None,
                     next: None,
                     audio_step,
                     video_step,
@@ -72,6 +77,8 @@ impl TransportClock {
         Self {
             streams,
             start_us,
+            wrap_33bit: header.format_name == "mpegts",
+            copy_only,
             previous: 0,
             seek_us,
             offset: 0,
@@ -86,6 +93,7 @@ impl TransportClock {
         for s in self.streams.values_mut() {
             s.last = None;
             s.next = None;
+            s.missing_ticks = None;
         }
     }
 
@@ -115,7 +123,8 @@ impl TransportClock {
             // ffmpeg's file clock starts at zero in the rebased time domain.
             let expected = s.next.unwrap_or(self.previous);
             let delta = now.saturating_sub(expected);
-            let wrapped = s.next.is_some()
+            let wrapped = self.wrap_33bit
+                && s.next.is_some()
                 && self.copy_ts
                 && micros(dts.saturating_add(1i64 << 33)).abs_diff(expected)
                     < delta.unsigned_abs() / 10;
@@ -145,6 +154,22 @@ impl TransportClock {
         });
         s.last = Some(current);
         s.next = Some(current.saturating_add(step));
+        if !self.wrap_33bit && !p.pts.is_known() && !p.dts.is_known() {
+            // A reset Ogg reader can emit a page without a granule anchor.
+            // ffmpeg starts those packets at output time zero. A decoder
+            // advances its sample clock; stream copy uses ist_dts_update.
+            let origin = seek;
+            let ticks = s.missing_ticks.unwrap_or(origin);
+            p.pts = Timestamp::new(ticks);
+            p.dts = p.pts;
+            s.missing_ticks = Some(ticks.saturating_add(if self.copy_only {
+                rescale_q(step, TIME_BASE_Q, tb)
+            } else {
+                p.duration
+            }));
+        } else {
+            s.missing_ticks = None;
+        }
         Ok(())
     }
 }

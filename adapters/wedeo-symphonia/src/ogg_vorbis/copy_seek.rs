@@ -15,6 +15,9 @@ impl Reader {
         let codec = track.codec_id;
         let rate = i64::from(track.time_base.den);
         self.unread = false;
+        if let Some(window) = self.seek_window.take() {
+            return self.seek_forward(tick, codec, &window);
+        }
         if seekable && codec == CodecId::Flac && self.seek_flac_page(tick)? {
             return Ok(true);
         }
@@ -111,7 +114,7 @@ struct Anchor {
     pts: i64,
 }
 
-const PAGE_MAX: u64 = 27 + 255 + 255 * 255;
+const PAGE_MAX: u64 = super::super::ogg_chain::MAX_PAGE_BYTES as u64;
 
 impl Reader {
     // From the middle of a page, locate the next complete CRC-checked page.

@@ -2322,28 +2322,27 @@ fn build_transcode_graph(
             transcode_tracks(req, demuxer.header(), &out_fmt)?
         };
         let mut copy_window = None;
+        let mut copy_only = false;
         if let Some(clock) = clock.filter(|c| c.seek_us.is_some())
             && let Some(clip) = req.input_audio_clip
         {
             let header = demuxer.header();
             let mut audio = 0;
-            let copy_only =
-                selected
-                    .iter()
-                    .all(|&(_, i)| match header.tracks[i].params.media_type() {
-                        MediaType::Audio if !req.no_audio => {
-                            let copy = req.audio_encoder(audio) == Some("copy");
-                            audio += 1;
-                            copy
-                        }
-                        MediaType::Video
-                            if !req.no_video
-                                && muxer_supports_media(&out_fmt, MediaType::Video) =>
-                        {
-                            copy_video
-                        }
-                        _ => true,
-                    });
+            copy_only = selected
+                .iter()
+                .all(|&(_, i)| match header.tracks[i].params.media_type() {
+                    MediaType::Audio if !req.no_audio => {
+                        let copy = req.audio_encoder(audio) == Some("copy");
+                        audio += 1;
+                        copy
+                    }
+                    MediaType::Video
+                        if !req.no_video && muxer_supports_media(&out_fmt, MediaType::Video) =>
+                    {
+                        copy_video
+                    }
+                    _ => true,
+                });
             copy_window = clock.position_input(demuxer.as_mut(), clip, copy_only)?;
         }
         let visible = demuxer.header().tracks.len();
@@ -2389,7 +2388,7 @@ fn build_transcode_graph(
             .map(|c| c.trim_clock(demuxer.header()))
             .unwrap_or_default();
         let demuxer = if let Some(c) = clock {
-            c.apply(demuxer, selected.iter().map(|&(_, i)| i))?
+            c.apply(demuxer, selected.iter().map(|&(_, i)| i), copy_only)?
         } else {
             demuxer
         };
@@ -4134,7 +4133,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     let mut inputs = Vec::with_capacity(opened.len());
     for (i, ((_, _, demuxer), ports)) in opened.into_iter().zip(enabled).enumerate() {
         let demuxer = if let Some(clock) = req.input_clocks.get(i) {
-            clock.apply(demuxer, ports.into_iter())?
+            clock.apply(demuxer, ports.into_iter(), true)?
         } else {
             demuxer
         };

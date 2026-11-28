@@ -103,22 +103,35 @@ pub fn open_demuxer_with_options(
     purpose: DemuxPurpose,
     options: DemuxOptions,
 ) -> Result<Box<dyn Demuxer>> {
-    let mut head = Vec::with_capacity(PROBE_BYTES);
-    let mut buf = [0u8; 4096];
-    while head.len() < PROBE_BYTES {
-        let want = (PROBE_BYTES - head.len()).min(buf.len());
-        match source.read(&mut buf[..want]) {
+    // FFmpeg's streamed AVIO opens with one 64 KiB read. Preserve the actual
+    // first fill on input-side seeks; never wait to fill that window on a pipe.
+    let seek_probe = !source.is_seekable()
+        && matches!(
+            purpose,
+            DemuxPurpose::PacketCopySeek | DemuxPurpose::DecodeInputSeek
+        );
+    let capacity = if seek_probe { 64 * 1024 } else { PROBE_BYTES };
+    let mut head = vec![0; capacity];
+    let mut filled = 0;
+    while filled < PROBE_BYTES {
+        let limit = if filled == 0 && seek_probe {
+            capacity
+        } else {
+            (filled + 4096).min(PROBE_BYTES)
+        };
+        match source.read(&mut head[filled..limit]) {
             Ok(0) => break,
-            Ok(n) => head.extend_from_slice(&buf[..n]),
+            Ok(n) => filled += n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(Error::io("wedeo::open_demuxer", &e)),
         }
     }
-
+    head.truncate(filled);
+    let probe = &head[..filled.min(PROBE_BYTES)];
     let factory = if purpose == DemuxPurpose::PacketReport {
-        reg.choose_demuxer(|f| f.probe_for_report(&head, ext))
+        reg.choose_demuxer(|f| f.probe_for_report(probe, ext))
     } else {
-        reg.probe_demuxer(&head, ext)
+        reg.probe_demuxer(probe, ext)
     }
     .ok_or_else(|| {
         Error::not_found(

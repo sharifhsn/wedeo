@@ -1,5 +1,6 @@
 //! Page-backed Ogg audio packetization, stream headers, clocks and seek preroll.
 mod copy_seek;
+mod forward_seek;
 use ::ogg::reading::{BasePacketReader, PageParser};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -25,8 +26,14 @@ pub(super) fn open_pages(
     src: Box<dyn ByteSource>,
     policy: ErrorPolicy,
     replacement_pts: Option<i64>,
+    seek_window: Option<super::ogg_chain::SeekWindow>,
 ) -> Result<Box<dyn Demuxer>> {
-    Ok(Box::new(Reader::new(src, policy, replacement_pts)?))
+    Ok(Box::new(Reader::new(
+        src,
+        policy,
+        replacement_pts,
+        seek_window,
+    )?))
 }
 pub(crate) struct Factory;
 impl DemuxerFactory for Factory {
@@ -96,6 +103,20 @@ impl DemuxerFactory for Factory {
             self.probe(b, ext)
         }
     }
+    fn open_for_decode_seek(
+        &self,
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        super::ogg_chain::open(src, super::ogg_chain::Backend::InputSeek, policy)
+    }
+    fn open_for_packet_copy_seek(
+        &self,
+        src: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        super::ogg_chain::open(src, super::ogg_chain::Backend::InputSeek, policy)
+    }
     fn open_for_probe(
         &self,
         src: Box<dyn ByteSource>,
@@ -142,6 +163,7 @@ struct Reader {
     pending: VecDeque<Packet>,
     sealed: bool,
     unread: bool,
+    seek_window: Option<super::ogg_chain::SeekWindow>,
     partial: BTreeMap<u32, PartialPacket>,
     policy: ErrorPolicy,
     replacement_pts: Option<i64>,
@@ -151,6 +173,7 @@ impl Reader {
         src: Box<dyn ByteSource>,
         policy: ErrorPolicy,
         replacement_pts: Option<i64>,
+        seek_window: Option<super::ogg_chain::SeekWindow>,
     ) -> Result<Self> {
         let mut r = Self {
             src: BufByteSource::new(src),
@@ -161,6 +184,7 @@ impl Reader {
             pending: VecDeque::new(),
             sealed: false,
             unread: true,
+            seek_window,
             partial: BTreeMap::new(),
             replacement_pts,
             policy,
@@ -248,7 +272,7 @@ impl Reader {
             return Ok(());
         };
         let saved = self.src.tell();
-        let n = size.min(2 * 65307) as usize;
+        let n = size.min(2 * super::ogg_chain::MAX_PAGE_BYTES as u64) as usize;
         self.src.seek_abs(size - n as u64).map_err(bad)?;
         let mut tail = vec![0; n];
         self.src.read_exact(&mut tail).map_err(bad)?;

@@ -15,23 +15,29 @@ fn lock<T>(s: &Shared<T>) -> std::sync::MutexGuard<'_, T> {
     s.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+pub(super) const MAX_PAGE_BYTES: usize = 27 + 255 + 255 * 255;
+pub(super) type SeekWindow = Arc<std::sync::atomic::AtomicU64>;
+
 #[derive(Clone, Copy)]
 pub(super) enum Backend {
     Pages,
+    InputSeek,
     PacketReport,
     Symphonia,
 }
 impl Backend {
     fn open(
-        self,
+        &self,
         src: Box<dyn ByteSource>,
         policy: ErrorPolicy,
         replacement_pts: Option<i64>,
+        window: Option<SeekWindow>,
     ) -> Result<Box<dyn Demuxer>> {
         match self {
             Self::Pages | Self::PacketReport => {
-                super::ogg_vorbis::open_pages(src, policy, replacement_pts)
+                super::ogg_vorbis::open_pages(src, policy, replacement_pts, None)
             }
+            Self::InputSeek => super::ogg_vorbis::open_pages(src, policy, replacement_pts, window),
             Self::Symphonia => Ok(Box::new(super::demuxer::SymphoniaDemuxer::open(
                 src, policy,
             )?)),
@@ -131,6 +137,7 @@ impl ByteSource for Section {
 // Preserve incremental input: only a page header and lacing table are retained.
 // The final page's payload is delivered before EOF becomes visible to the inner reader.
 struct Pipe {
+    seek_window: Option<std::sync::Weak<std::sync::atomic::AtomicU64>>,
     input: BufByteSource,
     active: BTreeSet<u32>,
     prefix: std::io::Cursor<Vec<u8>>,
@@ -139,6 +146,20 @@ struct Pipe {
 }
 impl Pipe {
     fn next_page(&mut self) -> io::Result<bool> {
+        if let Some(window) = self.seek_window.as_ref().and_then(std::sync::Weak::upgrade) {
+            // ogg_read_page asks AVIO to retain a full maximum-length page
+            // immediately after its capture pattern. Retain the resulting
+            // lower seek bound, measured on this pipe's actual buffered read.
+            let start = self.input.tell();
+            let available = self.input.buffered_len()?;
+            if available < MAX_PAGE_BYTES + 4 {
+                window.fetch_max(start + 4, std::sync::atomic::Ordering::Relaxed);
+            } else if available == 64 * 1024 {
+                window.fetch_max(start, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else {
+            self.seek_window = None;
+        }
         let Some(h) = header(&mut self.input)? else {
             return Ok(false);
         };
@@ -278,7 +299,7 @@ fn terminal_page(input: &mut BufByteSource, size: u64) -> Result<Option<(bool, O
     let first = header(input)
         .map_err(|e| Error::io("ogg/chain", &e))?
         .ok_or_else(|| bad("empty input"))?;
-    let start = size.saturating_sub(65307);
+    let start = size.saturating_sub(MAX_PAGE_BYTES as u64);
     input
         .seek_abs(start)
         .map_err(|e| Error::io("ogg/chain", &e))?;
@@ -332,14 +353,21 @@ pub(super) fn open(
     backend: Backend,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
-    let mut input = BufByteSource::new(src);
+    let (mut input, window) = if !src.is_seekable() && matches!(backend, Backend::InputSeek) {
+        (
+            BufByteSource::with_capacity(src, 64 * 1024),
+            Some(Arc::default()),
+        )
+    } else {
+        (BufByteSource::new(src), None)
+    };
     let mut report_ticks = None;
     let source = if input.is_seekable()
         && let Some(size) = input.size_hint()
     {
         if let Some((single, granule)) = terminal_page(&mut input, size)? {
             if single {
-                return backend.open(Box::new(input), policy, None);
+                return backend.open(Box::new(input), policy, None, None);
             }
             // libavformat/oggdec.c:ogg_get_length uses the last physical
             // granule for reporting. It is not the decoded length of a chain.
@@ -350,7 +378,7 @@ pub(super) fn open(
         let spans = index(&mut input, size)?;
         input.seek_abs(0).map_err(|e| Error::io("ogg/chain", &e))?;
         if spans.len() == 1 {
-            return backend.open(Box::new(input), policy, None);
+            return backend.open(Box::new(input), policy, None, None);
         }
         Source::File {
             input: Arc::new(Mutex::new(input)),
@@ -358,6 +386,7 @@ pub(super) fn open(
         }
     } else {
         Source::Pipe(Arc::new(Mutex::new(Pipe {
+            seek_window: window.as_ref().map(Arc::downgrade),
             input,
             active: BTreeSet::new(),
             prefix: std::io::Cursor::default(),
@@ -372,7 +401,7 @@ pub(super) fn open(
         Backend::Symphonia => Backend::Pages,
         other => other,
     };
-    let first = backend.open(source.section(0).unwrap(), policy, None)?;
+    let first = backend.open(source.section(0).unwrap(), policy, None, window)?;
     let mut header = first.header().clone();
     if matches!(source, Source::File { .. }) {
         header.duration = None;
@@ -425,9 +454,14 @@ impl Chain {
         pos: u64,
     ) -> Result<()> {
         let reporting = matches!(self.backend, Backend::PacketReport);
-        let inner = self
-            .backend
-            .open(src, self.policy, (reporting && link > 0).then_some(base))?;
+        // A replacement link has its own header and origin. It is already
+        // positioned; the initial physical input probe belongs to link zero.
+        let inner = self.backend.open(
+            src,
+            self.policy,
+            (reporting && link > 0).then_some(base),
+            None,
+        )?;
         let [new] = inner.header().tracks.as_slice() else {
             return Err(Error::unsupported(
                 "ogg/chain",
@@ -672,13 +706,13 @@ impl DemuxerFactory for OpusFactory {
         src: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
-        self.open_for_packet_copy_seek(src, policy)
+        open(src, Backend::InputSeek, policy)
     }
     fn open_for_packet_copy_seek(
         &self,
         src: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
-        open(src, Backend::Pages, policy)
+        open(src, Backend::InputSeek, policy)
     }
 }

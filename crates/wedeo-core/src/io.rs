@@ -262,6 +262,14 @@ impl BufByteSource {
         self.inner.size_hint()
     }
 
+    /// Bytes available after at most one read, without advancing the logical cursor.
+    pub fn buffered_len(&mut self) -> io::Result<usize> {
+        if self.pos == self.len {
+            self.refill()?;
+        }
+        Ok(self.len - self.pos)
+    }
+
     fn refill(&mut self) -> io::Result<usize> {
         self.pos = 0;
         self.len = self.inner.read(&mut self.buf)?;

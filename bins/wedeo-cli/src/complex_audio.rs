@@ -544,9 +544,11 @@ pub fn build(
             }
         }
     }
-    for ((input, demux), ports) in spec.inputs.iter().zip(demuxers).zip(enabled) {
+    for (((input, demux), ports), copy) in
+        spec.inputs.iter().zip(demuxers).zip(enabled).zip(copy_only)
+    {
         let trim_clock = input.clock.trim_clock(demux.header());
-        let demux = input.clock.apply(demux, ports.into_iter())?;
+        let demux = input.clock.apply(demux, ports.into_iter(), copy)?;
         let mut header = demux.header().clone();
         input.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {

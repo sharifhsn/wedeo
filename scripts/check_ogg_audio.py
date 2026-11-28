@@ -40,6 +40,9 @@ def check_opus_transients(wav, ff, wd):
             peak = max(abs(a - b) for a, b in zip(actual, expected))
             assert peak <= 1, (channels, application, cutoff, peak)
             if channels == 2 and cutoff == 4000:
+                # The input seek resets FFmpeg's only audio page on this short pipe.
+                seek = ["-ss", "0.025", "-i", "pipe:0", "-t", "0.145", "-f", "s16le", "pipe:1"]
+                assert run(*ff, *seek, data=wire) == run(*wd, *seek, data=wire) == b""
                 # One complete audio packet, followed by a separate delayed frame.
                 # Use page framing so encoder thread count cannot change the fixture.
                 pages = run(*ff, "-i", wav, "-c:a", "libopus", "-application", "voip",
@@ -193,17 +196,24 @@ def main():
             assert packets(copied) == expected and pcm(copied) == sound, (encoder, start)
             if encoder == "libopus" and start == "0.4":
                 wire = ref.read_bytes()
-                run(*wd, "-ss", start, "-i", "pipe:0", *cut[4:], copied, data=wire)
-                assert packets(copied) == expected and pcm(copied) == sound
+                pipe_reference, pipe_copy = root / "reference-pipe.mp4", root / "copied-pipe.mp4"
+                for tool, movie in ((ff, pipe_reference), (wd, pipe_copy)):
+                    run(*tool, "-ss", start, "-i", "pipe:0", *cut[4:], movie, data=wire)
+                assert packets(pipe_copy) == packets(pipe_reference) and pcm(pipe_copy) == pcm(pipe_reference)
+                # A copied Opus tail can have a different presentation length from its TOC.
+                mkv_cut = ["-ss", "0.025", "-i", "pipe:0", "-c:a", "copy", "-f", "matroska"]
+                for tool, movie in ((ff, pipe_reference), (wd, pipe_copy)):
+                    run(*tool, *mkv_cut, movie.with_suffix(".mkv"), data=wire)
+                assert packets(pipe_copy.with_suffix(".mkv")) == packets(pipe_reference.with_suffix(".mkv"))
                 # A one-sample change at the second page can admit one more
                 # encoder frame at the output deadline. Check every sample.
                 for pos in (9288, 9289):
                     seek = ["-ss", f"{pos / rate:.9f}", "-i"]
                     output = ["-t", "0.1", "-f", "s16le", "-"]
-                    gold = sample_array("h", run(*ff, *seek, ref, *output))
                     for path in (ref, "pipe:0"):
-                        got = sample_array("h", run(*wd, *seek, path, *output,
-                                                   data=wire if path == "pipe:0" else None))
+                        feed = wire if path == "pipe:0" else None
+                        gold = sample_array("h", run(*ff, *seek, path, *output, data=feed))
+                        got = sample_array("h", run(*wd, *seek, path, *output, data=feed))
                         assert gold and len(got) == len(gold), pos
                         assert max(abs(a-b) for a,b in zip(got, gold)) <= 1, pos
                 # Both consumers must flush their selected output while the
@@ -223,9 +233,9 @@ def main():
                         proc.wait()
                     proc.stdin.close()
                     proc.stderr.close()
-                assert packets(live, 0) == expected
+                assert packets(live, 0) == packets(pipe_reference)
                 decoded = sample_array("h", run(*ff, "-i", live, "-map", "0:a:1", "-f", "s16le", "-"))
-                reference = sample_array("h", run(*ff, "-ss", start, "-i", ref, "-t", "0.15", "-f", "s16le", "-"))
+                reference = sample_array("h", run(*ff, "-ss", start, "-i", "pipe:0", "-t", "0.15", "-f", "s16le", "-", data=wire))
                 assert len(decoded) == len(reference) and max(abs(a-b) for a,b in zip(decoded, reference)) <= 1
             # Frame-threaded FFmpeg can distribute leading FLAC skips across
             # workers. Compare each actual decoded sample to one reference decoder.
