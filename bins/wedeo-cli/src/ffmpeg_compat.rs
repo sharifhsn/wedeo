@@ -69,7 +69,7 @@ fn normalize_format_alias(fmt: &str) -> String {
     }
 }
 
-pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
+fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     if args.is_empty() {
         return Ok(FfmpegAction::Usage);
     }
@@ -309,7 +309,6 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                 }
             }
             s if s.starts_with("-metadata:")
-                || s.starts_with("-disposition")
                 || s.starts_with("-bsf")
                 || s.starts_with("-tag:")
                 || s.starts_with("-map_metadata")
@@ -548,7 +547,9 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
                     || k == "smc-interval"
                     || k.split(':').next() == Some("aac_rc")
             });
-        if raw_output.is_some()
+        let output_format = crate::ops::resolve_muxer_name(reg, &out_path, format.as_deref())?;
+        if crate::stream_map::single_audio_output(&output_format)
+            || raw_output.is_some()
             || transform
             || layouts.specified()
             || inputs.iter().any(|i| i.layouts.specified())
@@ -649,7 +650,7 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
 }
 
 pub fn execute_ffmpeg(reg: &Registry, args: &[String]) -> Result<FfmpegResult> {
-    match parse_ffmpeg_args(args)? {
+    match parse_ffmpeg_args(reg, args)? {
         FfmpegAction::Usage => Ok(FfmpegResult::Text(ffmpeg_usage_text())),
         FfmpegAction::Version => Ok(FfmpegResult::Text(ffmpeg_version_text("ffmpeg"))),
         FfmpegAction::ListBsfs => Ok(FfmpegResult::Text(ffmpeg_bsfs_text("ffmpeg"))),

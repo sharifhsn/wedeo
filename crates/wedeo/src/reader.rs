@@ -13,6 +13,7 @@ const PROBE_BYTES: usize = 8192;
 /// delegating to the underlying stream.
 struct PrefixedSource {
     prefix: Vec<u8>,
+    size: Option<u64>,
     pos: usize,
     inner: Box<dyn ByteSource>,
 }
@@ -36,7 +37,7 @@ impl ByteSource for PrefixedSource {
     }
 
     fn size_hint(&self) -> Option<u64> {
-        self.inner.size_hint()
+        self.size
     }
 }
 
@@ -100,6 +101,12 @@ pub fn open_demuxer_with_purpose(
         source
     } else {
         Box::new(PrefixedSource {
+            // A short probe exited on EOF. The source still cannot seek.
+            size: if head.len() < PROBE_BYTES {
+                Some(head.len() as u64)
+            } else {
+                source.size_hint()
+            },
             prefix: head,
             pos: 0,
             inner: source,

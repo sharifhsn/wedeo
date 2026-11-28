@@ -1,6 +1,57 @@
 //! Ordered stream specifiers. FFmpeg appends positive matches and disables
 //! previously selected matches for a negative map (fftools/ffmpeg_opt.c).
-use wedeo::core::{ContainerHeader, Error, MediaType, Result, TrackDescriptor};
+use wedeo::core::{ContainerHeader, Error, MediaType, Result, TrackDescriptor, TrackDisposition};
+
+/// These Wedeo muxers accept exactly one audio stream.
+pub(crate) fn single_audio_output(format: &str) -> bool {
+    matches!(
+        format,
+        "wav"
+            | "au"
+            | "aiff"
+            | "caf"
+            | "ac3"
+            | "eac3"
+            | "mp2"
+            | "mp3"
+            | "adts"
+            | "latm"
+            | "flac"
+            | "wv"
+    ) || wedeo::formats::wav::raw_pcm::RawPcm::named(format).is_some()
+}
+
+/// Prefer streams with packet data. FFmpeg uses DEFAULT to break ties within
+/// an input before comparing channel counts across files. Earlier indices win ties.
+pub(crate) fn best_audio<'a>(
+    headers: impl IntoIterator<Item = &'a ContainerHeader>,
+) -> Option<(usize, usize)> {
+    use std::cmp::Reverse;
+    headers
+        .into_iter()
+        .enumerate()
+        .filter_map(|(file, header)| {
+            header
+                .tracks
+                .iter()
+                .enumerate()
+                .filter_map(|(port, t)| {
+                    let channels = t.params.audio()?.channel_layout.nb_channels;
+                    let default = t.disposition.contains(TrackDisposition::DEFAULT);
+                    Some((
+                        t.packet_presence.unwrap_or(true),
+                        default,
+                        channels,
+                        Reverse(port),
+                    ))
+                })
+                .max()
+                .map(|(present, _, channels, port)| (present, channels, Reverse(file), port))
+        })
+        .max()
+        .map(|(_, _, Reverse(file), Reverse(port))| (file, port))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct Rule {
     input: usize,
@@ -65,10 +116,7 @@ impl Rule {
         })
     }
     fn matches(&self, t: &TrackDescriptor) -> bool {
-        if self.exclude_art
-            && t.disposition
-                .contains(wedeo::core::TrackDisposition::ATTACHED_PIC)
-        {
+        if self.exclude_art && t.disposition.contains(TrackDisposition::ATTACHED_PIC) {
             return false;
         }
         if self.kind.is_some_and(|k| t.params.media_type() != k) {
@@ -142,6 +190,112 @@ pub(crate) fn ordered<'a>(
     Ok(matched.then_some(out))
 }
 
+fn output_selector(selector: &str) -> Result<Rule> {
+    if selector.is_empty() {
+        Rule::parse("0?")
+    } else {
+        Rule::parse(&format!("0:{selector}?"))
+    }
+}
+
+/// Apply the last matching option to the inherited flags, like set_dispositions.
+pub(crate) fn apply_dispositions(
+    header: &mut ContainerHeader,
+    options: &[(String, String)],
+) -> Result<()> {
+    let mut values = vec![None; header.tracks.len()];
+    for (key, value) in options {
+        let (name, selector) = key.split_once(':').unwrap_or((key, ""));
+        if name == "disposition" {
+            let rule = output_selector(selector)?;
+            for (_, index) in resolve(&[rule], [&*header])?.unwrap_or_default() {
+                values[index] = Some(value);
+            }
+        }
+    }
+    if values.iter().any(Option::is_some) {
+        for (t, v) in header.tracks.iter_mut().zip(values) {
+            if let Some(v) = v {
+                t.disposition = parse_disposition(t.disposition, v)?;
+            }
+        }
+    } else {
+        for kind in [MediaType::Audio, MediaType::Video, MediaType::Subtitle] {
+            let tracks = || {
+                header
+                    .tracks
+                    .iter()
+                    .filter(|t| t.params.media_type() == kind)
+            };
+            if tracks().count() > 1
+                && !tracks().any(|t| t.disposition.contains(TrackDisposition::DEFAULT))
+                && let Some(t) = header.tracks.iter_mut().find(|t| {
+                    t.params.media_type() == kind
+                        && !t.disposition.contains(TrackDisposition::ATTACHED_PIC)
+                })
+            {
+                t.disposition.insert(TrackDisposition::DEFAULT);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_disposition(mut current: TrackDisposition, mut value: &str) -> Result<TrackDisposition> {
+    const FLAGS: &[(&str, u32, TrackDisposition)] = &[
+        ("default", 1, TrackDisposition::DEFAULT),
+        ("dub", 2, TrackDisposition::DUB),
+        ("original", 4, TrackDisposition::ORIGINAL),
+        ("captions", 1 << 16, TrackDisposition::CAPTIONS),
+        ("descriptions", 1 << 17, TrackDisposition::DESCRIPTIONS),
+        ("comment", 8, TrackDisposition::COMMENTARY),
+        ("forced", 64, TrackDisposition::FORCED),
+        ("hearing_impaired", 128, TrackDisposition::HEARING_IMPAIRED),
+        ("visual_impaired", 256, TrackDisposition::VISUAL_IMPAIRED),
+        ("attached_pic", 1024, TrackDisposition::ATTACHED_PIC),
+    ];
+    while !value.is_empty() {
+        let op = value.as_bytes()[0];
+        if matches!(op, b'+' | b'-') {
+            value = &value[1..];
+        }
+        let (name, rest) = value.split_at(value.find(['+', '-']).unwrap_or(value.len()));
+        let flag = if name == "none" {
+            TrackDisposition::empty()
+        } else if let Some((_, _, flag)) = FLAGS.iter().find(|(key, _, _)| *key == name) {
+            *flag
+        } else {
+            let bad =
+                || Error::invalid_argument("ffmpeg", format!("unsupported disposition '{name}'"));
+            let bits = if let Some(hex) = name.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16)
+            } else {
+                name.parse::<u32>()
+            }
+            .map_err(|_| bad())?;
+            let mut unknown = bits;
+            let mut flags = TrackDisposition::empty();
+            for &(_, bit, flag) in FLAGS {
+                if bits & bit != 0 {
+                    flags |= flag;
+                    unknown &= !bit;
+                }
+            }
+            if unknown != 0 {
+                return Err(bad());
+            }
+            flags
+        };
+        match op {
+            b'+' => current.insert(flag),
+            b'-' => current.remove(flag),
+            _ => current = flag,
+        }
+        value = rest;
+    }
+    Ok(current)
+}
+
 /// Output stream metadata is evaluated after mapping, in command-line order.
 #[derive(Clone, Debug)]
 pub(crate) struct StreamTag {
@@ -154,13 +308,8 @@ impl StreamTag {
         let (key, value) = assignment.split_once('=').ok_or_else(|| {
             Error::invalid_argument("ffmpeg", "expected key=value for stream metadata")
         })?;
-        let map = if selector.is_empty() {
-            "0?".to_owned()
-        } else {
-            format!("0:{selector}?")
-        };
         Ok(Self {
-            streams: Rule::parse(&map)?,
+            streams: output_selector(selector)?,
             key: key.to_owned(),
             value: value.to_owned(),
         })

@@ -221,6 +221,7 @@ struct TrackParseState {
     timescale: u32,
     duration: u64,
     tkhd_duration: u64,
+    disposition: TrackDisposition,
     width: u32,
     height: u32,
     display_matrix: Option<[i32; 9]>,
@@ -287,6 +288,7 @@ impl TrackParseState {
             timescale: 0,
             duration: 0,
             tkhd_duration: 0,
+            disposition: TrackDisposition::empty(),
             width: 0,
             height: 0,
             display_matrix: None,
@@ -708,9 +710,9 @@ impl Mp4Demuxer {
             }
             desc.nb_frames = nb_frames;
             desc.language = tps.language.clone();
-            if tracks.is_empty() {
-                desc.disposition = TrackDisposition::DEFAULT;
-            }
+            desc.packet_presence =
+                (!is_fragmented || !samples.is_empty()).then_some(!samples.is_empty());
+            desc.disposition = tps.disposition;
             desc.edit_list = tps
                 .elst
                 .iter()
@@ -2398,6 +2400,8 @@ fn parse_trak(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -
                 let tkhd = boxes::parse_tkhd(io)?;
                 tps.track_id = tkhd.track_id;
                 tps.tkhd_duration = tkhd.duration;
+                tps.disposition
+                    .set(TrackDisposition::DEFAULT, tkhd.flags & 1 != 0);
                 tps.width = tkhd.width;
                 tps.height = tkhd.height;
                 tps.display_matrix = tkhd.display_matrix;
@@ -2405,6 +2409,7 @@ fn parse_trak(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -
             b"edts" => {
                 parse_edts(io, box_end, tps)?;
             }
+            b"udta" => crate::track_kind::read_udta(io, box_end, &mut tps.disposition)?,
             b"mdia" => {
                 parse_mdia(io, box_end, tps)?;
             }

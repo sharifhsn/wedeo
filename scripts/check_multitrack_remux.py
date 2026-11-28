@@ -137,7 +137,44 @@ def check_soundtrack_selection(cli, root, oracle):
     for spec, message in [("0:a:8", b"matches no streams"), ("0:a", b"one audio track")]:
         err = subprocess.run([*cli, "ffmpeg", "-y", "-i", source, "-map", spec, "-c", "copy", "-f", "wav", got], capture_output=True)
         assert err.returncode and message in err.stderr, err.stderr
-    print("Ordered, duplicate, negative, language, optional and multi-input audio maps matched the actual reference tracks.")
+    # Reopen a two-soundtrack edit through an independent reader. A commentary
+    # label and an original-language label occupy different Matroska elements.
+    changed = ["-map", "0", "-c", "copy", "-disposition:a:0", "original",
+               "-disposition:a:1", "default+comment+hearing_impaired"]
+    probe = Path(oracle).with_name("ffprobe")
+    def roles(path):
+        report = json.loads(run(probe, "-v", "error", "-show_streams", "-of", "json", path))
+        return [{k for k,v in t["disposition"].items() if v} for t in report["streams"]]
+    for fmt in ("matroska", "mp4", "mov"):
+        opts = ["-y", "-i", source, *changed, "-f", fmt]
+        run(oracle, "-v", "error", *opts, ref)
+        run(*cli, "ffmpeg", *opts, got)
+        assert roles(got) == roles(ref) and streams(got) == streams(ref), fmt
+        expected = pcm(ref, 1)
+        # With two mono streams the indicated default determines the export.
+        for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
+            result = subprocess.check_output([*tool, "-i", got, "-f", "s16le", "-"])
+            assert result == expected, (tool, fmt)
+
+    # A default in an earlier file only settles ties within that file.
+    # The stereo candidate wins across files. Declared tracks without data
+    # receive lower priority than tracks with actual media.
+    stereo = root / "stereo.wav"
+    empty = root / "empty.wav"
+    with wave.open(str(stereo), "wb") as out:
+        out.setparams((2,2,48000,0,"NONE",""))
+        out.writeframes(bytes((12, 0, 35, 0)) * 8019)
+    with wave.open(str(empty), "wb") as out:
+        out.setparams((2,2,48000,0,"NONE",""))
+    partial = root / "partial.mkv"
+    run(oracle, "-v", "error", "-i", first, "-i", empty, "-map", "0", "-map", "1", "-c", "copy",
+        "-disposition:a:0", "0", "-disposition:a:1", "default", partial)
+    for inputs, expected in [(["-i", source, "-i", stereo], pcm(stereo,0)),
+                             (["-i", partial], pcm(first,0))]:
+        for tool in ([oracle, "-v", "error"], [*cli, "ffmpeg"]):
+            run(*tool, "-y", *inputs, "-f", "flac", got)
+            assert pcm(got, 0) == expected, (tool, inputs)
+    print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 
 def main():

@@ -399,7 +399,9 @@ pub fn build(
             policy,
             req.input_purpose(Some(&spec.clock)),
         )?;
-        headers.push(demux.header().clone());
+        let mut header = demux.header().clone();
+        spec.layouts.apply_input(&mut header)?;
+        headers.push(header);
         demuxers.push(demux);
     }
     plan.bind_inputs(&headers)?;
@@ -415,6 +417,11 @@ pub fn build(
         crate::stream_map::ordered(&spec.physical, headers.iter())?.unwrap_or_else(|| {
             if spec.graph.is_some() {
                 Vec::new()
+            } else if crate::stream_map::single_audio_output(out_fmt) {
+                crate::stream_map::best_audio(&headers)
+                    .map(|(file, port)| (0, file, port))
+                    .into_iter()
+                    .collect()
             } else {
                 headers
                     .iter()

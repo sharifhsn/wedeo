@@ -186,6 +186,12 @@ For a valid PNG, inspection reports `format_name: "png"`, `verified: true` and o
 
 In a two-second test clip with one H.264 video track and two distinct AAC audio tracks, FFmpeg 7.1.5 selected one video and one audio track for `-c copy`. Wedeo 0.3.1 copied all three to Matroska. FFmpeg also copied all three with `-map 0 -c copy`. We compared the SHA-256 of every encoded packet in stream order: 48 video packets and 95 packets per audio track. This example checks track selection and payloads; timestamps and container metadata have separate semantics.
 
+For an export that takes one soundtrack, such as WAV, FLAC or ADTS, Wedeo's FFmpeg interface chooses a default track within each input, then compares channel counts across inputs. An earlier input wins a tie. To choose the sound explicitly, use `-map 0:a:1`. To keep both soundtracks and make the second one the playback default, use:
+
+```sh
+wedeo ffmpeg -i source.mkv -map 0 -c copy -disposition:a:0 0 -disposition:a:1 default output.mp4
+```
+
 To reproduce from this checkout with FFmpeg, FFprobe, Python 3, and uv installed, run `python3 scripts/check_multitrack_remux.py`. [User report](https://ffmpeg.org/pipermail/ffmpeg-user/2012-May/006470.html) · [FFmpeg stream selection](https://ffmpeg.org/ffmpeg.html#Automatic-stream-selection)
 
 ## Run the studio locally

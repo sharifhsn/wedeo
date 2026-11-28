@@ -760,6 +760,10 @@ bitflags! {
         const VISUAL_IMPAIRED  = 1 << 3;
         const COMMENTARY       = 1 << 4;
         const ATTACHED_PIC     = 1 << 5;
+        const DUB              = 1 << 6;
+        const ORIGINAL         = 1 << 7;
+        const CAPTIONS         = 1 << 8;
+        const DESCRIPTIONS     = 1 << 9;
     }
 }
 
@@ -825,6 +829,9 @@ pub struct TrackDescriptor {
     pub start_time: Timestamp,
     /// Complete interleaved sample frames in the first PCM packet, when known.
     pub first_pcm_packet_samples: Option<u32>,
+    /// Available packet data seen during discovery or established by input extent.
+    /// None means the demuxer has no evidence yet, as with an open PCM pipe.
+    pub packet_presence: Option<bool>,
     pub indexed_aac_gapless: Option<AacGapless>,
     pub indexed_mpeg_audio_gapless: Option<AudioGapless>,
     pub audio_extent: Option<AudioExtent>,
@@ -916,6 +923,7 @@ impl TrackDescriptor {
             duration: 0,
             start_time: Timestamp::NONE,
             first_pcm_packet_samples: None,
+            packet_presence: None,
             indexed_aac_gapless: None,
             indexed_mpeg_audio_gapless: None,
             audio_extent: None,

@@ -399,6 +399,9 @@ fn write_trak(
         ));
     }
     content.extend_from_slice(&write_mdia(track, fragmented));
+    if !track.quicktime {
+        crate::track_kind::write(&mut content, track.disposition);
+    }
     mp4_box(b"trak", &content)
 }
 
@@ -420,7 +423,7 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
     }
     c.extend_from_slice(&[0u8; 8]); // reserved
     c.extend_from_slice(&0u16.to_be_bytes()); // layer
-    c.extend_from_slice(&0u16.to_be_bytes()); // alternate_group
+    c.extend_from_slice(&track.alternate_group.to_be_bytes()); // alternate_group
     let volume: u16 = if track.media_type == MediaType::Audio {
         0x0100
     } else {
@@ -432,7 +435,7 @@ fn write_tkhd(track: &TrackState, track_id: u32, duration_movie: u64) -> Vec<u8>
     c.extend_from_slice(&write_matrix_bytes(&matrix));
     c.extend_from_slice(&(track.width << 16).to_be_bytes());
     c.extend_from_slice(&(track.height << 16).to_be_bytes());
-    full_box(b"tkhd", version, 0x03, &c)
+    full_box(b"tkhd", version, 0x02 | u32::from(track.enabled), &c)
 }
 
 fn edit_duration(seg: &EditSegment, movie_tb: Rational) -> u64 {

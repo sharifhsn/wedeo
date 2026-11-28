@@ -21,20 +21,20 @@ use crate::ebml::{
     CUE_POINT, CUE_TIME, CUE_TRACK, CUE_TRACK_POSITIONS, CUES, DEFAULT_DURATION, DISCARD_PADDING,
     DISPLAY_HEIGHT, DISPLAY_UNIT, DISPLAY_WIDTH, DURATION, EBML_CRC32, EBML_DOCTYPE, EBML_HEADER,
     EBML_VOID, EDITION_ENTRY, FILE_DATA, FILE_MIME_TYPE, FILE_NAME, FLAG_COMMENTARY, FLAG_DEFAULT,
-    FLAG_FORCED, FLAG_HEARING_IMPAIRED, FLAG_VISUAL_IMPAIRED, INFO, LANGUAGE, LANGUAGE_BCP47,
-    LUMINANCE_MAX, LUMINANCE_MIN, MASTERING_METADATA, MATRIX_COEFFICIENTS, MAX_CLL, MAX_FALL,
-    MUXING_APP, NAME, OUTPUT_SAMPLING_FREQUENCY, PIXEL_CROP_BOTTOM, PIXEL_CROP_LEFT,
-    PIXEL_CROP_RIGHT, PIXEL_CROP_TOP, PIXEL_HEIGHT, PIXEL_WIDTH, PRIMARIES,
-    PRIMARY_B_CHROMATICITY_X, PRIMARY_B_CHROMATICITY_Y, PRIMARY_G_CHROMATICITY_X,
-    PRIMARY_G_CHROMATICITY_Y, PRIMARY_R_CHROMATICITY_X, PRIMARY_R_CHROMATICITY_Y, RANGE,
-    REFERENCE_BLOCK, SAMPLING_FREQUENCY, SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION, SEEK_PRE_ROLL,
-    SEGMENT, SIMPLE_BLOCK, SIMPLE_TAG, SIZE_UNKNOWN, TAG, TAG_NAME, TAG_STRING, TAGS,
-    TARGET_TRACK_UID, TARGETS, TIMECODE_SCALE, TITLE, TRACK_ENTRY, TRACK_NUMBER, TRACK_TYPE,
-    TRACK_TYPE_AUDIO, TRACK_TYPE_SUBTITLE, TRACK_TYPE_VIDEO, TRACK_UID, TRACKS,
-    TRANSFER_CHARACTERISTICS, VIDEO, WHITE_POINT_CHROMATICITY_X, WHITE_POINT_CHROMATICITY_Y,
-    WRITING_APP, codec_id_from_matroska, is_top_level_segment_element, parse_laced_frames,
-    read_bytes, read_element_header, read_float, read_sint, read_string, read_uint, read_vint_data,
-    skip_element,
+    FLAG_FORCED, FLAG_HEARING_IMPAIRED, FLAG_ORIGINAL, FLAG_TEXT_DESCRIPTIONS,
+    FLAG_VISUAL_IMPAIRED, INFO, LANGUAGE, LANGUAGE_BCP47, LUMINANCE_MAX, LUMINANCE_MIN,
+    MASTERING_METADATA, MATRIX_COEFFICIENTS, MAX_CLL, MAX_FALL, MUXING_APP, NAME,
+    OUTPUT_SAMPLING_FREQUENCY, PIXEL_CROP_BOTTOM, PIXEL_CROP_LEFT, PIXEL_CROP_RIGHT,
+    PIXEL_CROP_TOP, PIXEL_HEIGHT, PIXEL_WIDTH, PRIMARIES, PRIMARY_B_CHROMATICITY_X,
+    PRIMARY_B_CHROMATICITY_Y, PRIMARY_G_CHROMATICITY_X, PRIMARY_G_CHROMATICITY_Y,
+    PRIMARY_R_CHROMATICITY_X, PRIMARY_R_CHROMATICITY_Y, RANGE, REFERENCE_BLOCK, SAMPLING_FREQUENCY,
+    SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION, SEEK_PRE_ROLL, SEGMENT, SIMPLE_BLOCK, SIMPLE_TAG,
+    SIZE_UNKNOWN, TAG, TAG_NAME, TAG_STRING, TAGS, TARGET_TRACK_UID, TARGETS, TIMECODE_SCALE,
+    TITLE, TRACK_ENTRY, TRACK_NUMBER, TRACK_TYPE, TRACK_TYPE_AUDIO, TRACK_TYPE_SUBTITLE,
+    TRACK_TYPE_VIDEO, TRACK_UID, TRACKS, TRANSFER_CHARACTERISTICS, VIDEO,
+    WHITE_POINT_CHROMATICITY_X, WHITE_POINT_CHROMATICITY_Y, WRITING_APP, codec_id_from_matroska,
+    is_top_level_segment_element, parse_laced_frames, read_bytes, read_element_header, read_float,
+    read_sint, read_string, read_uint, read_vint_data, skip_element,
 };
 
 #[path = "copy_seek.rs"]
@@ -139,6 +139,9 @@ impl MkvDemuxer {
             .filter(|t| matches!(t.params, StreamParams::Audio(_) | StreamParams::Video(_)))
             .map(|t| t.id)
             .collect();
+        for track in &mut self.header.tracks {
+            track.packet_presence = Some(false);
+        }
         let mut replay = VecDeque::new();
         let mut bytes = 0;
         while (!waiting.is_empty() || !origins.is_empty())
@@ -148,6 +151,7 @@ impl MkvDemuxer {
             let RecvStatus::Ready(packet) = self.read_packet()? else {
                 break;
             };
+            self.header.tracks[packet.track_id.0 as usize].packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
                 if let StreamParams::Audio(a) = &mut track.params {
@@ -600,6 +604,8 @@ impl MkvDemuxer {
         let mut flag_forced = false;
         let mut flag_hearing = false;
         let mut flag_visual = false;
+        let mut original = None;
+        let mut descriptions = false;
         let mut flag_commentary = false;
         let mut default_duration_ns = 0u64;
         let mut name: Option<String> = None;
@@ -642,6 +648,8 @@ impl MkvDemuxer {
                 FLAG_FORCED => flag_forced = read_uint(&mut self.io, child.size)? != 0,
                 FLAG_HEARING_IMPAIRED => flag_hearing = read_uint(&mut self.io, child.size)? != 0,
                 FLAG_VISUAL_IMPAIRED => flag_visual = read_uint(&mut self.io, child.size)? != 0,
+                FLAG_ORIGINAL => original = Some(read_uint(&mut self.io, child.size)? != 0),
+                FLAG_TEXT_DESCRIPTIONS => descriptions = read_uint(&mut self.io, child.size)? != 0,
                 FLAG_COMMENTARY => flag_commentary = read_uint(&mut self.io, child.size)? != 0,
                 DEFAULT_DURATION => default_duration_ns = read_uint(&mut self.io, child.size)?,
                 NAME => name = Some(read_string(&mut self.io, child.size)?),
@@ -714,6 +722,16 @@ impl MkvDemuxer {
         }
         if flag_visual {
             disposition |= TrackDisposition::VISUAL_IMPAIRED;
+        }
+        if let Some(original) = original {
+            disposition |= if original {
+                TrackDisposition::ORIGINAL
+            } else {
+                TrackDisposition::DUB
+            };
+        }
+        if descriptions && track_type == TRACK_TYPE_SUBTITLE {
+            disposition |= TrackDisposition::DESCRIPTIONS;
         }
         if flag_commentary {
             disposition |= TrackDisposition::COMMENTARY;

@@ -714,6 +714,7 @@ impl WavDemuxer {
                 block.packet_frames(data_size)
             });
         }
+        track.packet_presence = file_size.map(|end| end > data_ofs);
         if sample_count > 0 {
             track.duration = sample_count as i64;
             header.duration = Some(rescale_q(sample_count as i64, track.time_base, TIME_BASE_Q));

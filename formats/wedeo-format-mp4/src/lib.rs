@@ -9,6 +9,7 @@ pub mod demuxer;
 mod ec3;
 pub mod muxer;
 mod replay_source;
+mod track_kind;
 
 use std::sync::Arc;
 

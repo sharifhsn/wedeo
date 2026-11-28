@@ -25,6 +25,9 @@ pub struct TrackState {
     pub track_id: TrackId,
     pub codec_id: CodecId,
     pub media_type: MediaType,
+    pub enabled: bool,
+    pub alternate_group: u16,
+    pub disposition: wedeo_core::TrackDisposition,
     pub timescale: u32,
     pub language: Option<String>,
     pub edit_list: Vec<EditSegment>,
@@ -524,6 +527,17 @@ impl Mp4Muxer {
             .collect();
         self.chapters = header.chapters.clone();
 
+        // movenc::enable_tracks chooses a default separately for audio and video.
+        let mut defaults = [0usize; 2];
+        for desc in &header.tracks {
+            if desc
+                .disposition
+                .contains(wedeo_core::TrackDisposition::DEFAULT)
+            {
+                defaults[usize::from(desc.params.audio().is_some())] += 1;
+            }
+        }
+        let separate_groups = defaults.iter().any(|&count| count > 1);
         let mut has_video = false;
         let mut has_audio = false;
 
@@ -579,6 +593,13 @@ impl Mp4Muxer {
                     format!("unsupported PCM channel layout {}", a.channel_layout),
                 ));
             }
+            let audio = desc.params.audio().is_some();
+            let kind = usize::from(audio);
+            let first = if audio { !has_audio } else { !has_video };
+            let enabled = desc
+                .disposition
+                .contains(wedeo_core::TrackDisposition::DEFAULT)
+                || (first && defaults[kind] == 0);
             let mut timescale = compute_timescale(desc);
             if self.clipped_copy && desc.params.video().is_some() {
                 while timescale < 10000 {
@@ -670,6 +691,13 @@ impl Mp4Muxer {
                 codec_id: desc.codec_id,
                 wav_adpcm,
                 media_type,
+                enabled,
+                disposition: desc.disposition,
+                alternate_group: if separate_groups {
+                    i as u16
+                } else {
+                    kind as u16
+                },
                 timescale,
                 language: desc.language.clone(),
                 edit_list: if self.policy.omit_edits {

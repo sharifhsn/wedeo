@@ -645,6 +645,16 @@ impl TrackInspectSummary {
             disp.push("attached_pic".to_string());
         }
 
+        for (flag, name) in [
+            (TrackDisposition::DUB, "dub"),
+            (TrackDisposition::ORIGINAL, "original"),
+            (TrackDisposition::CAPTIONS, "captions"),
+            (TrackDisposition::DESCRIPTIONS, "descriptions"),
+        ] {
+            if t.disposition.contains(flag) {
+                disp.push(name.to_owned());
+            }
+        }
         let mut summary = Self {
             id: t.id.0,
             media_type: t.params.media_type().to_string(),
@@ -3133,6 +3143,9 @@ fn build_transcode_graph(
         req.ffmpeg_input_clock.iter(),
         &req.codec_options,
     );
+    if req.ffmpeg_input_clock.is_some() {
+        crate::stream_map::apply_dispositions(&mut out_header, &req.codec_options)?;
+    }
     apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     let sink: Box<dyn ByteSink> = match destination {
         Destination::File => Box::new(FileSink::create(&req.output)?),
@@ -4014,6 +4027,9 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
         req.input_clocks.iter(),
         &req.codec_options,
     );
+    if !req.input_clocks.is_empty() {
+        crate::stream_map::apply_dispositions(&mut out_header, &req.codec_options)?;
+    }
     apply_ogg_stream_tags(&mut out_header, &req.stream_tags)?;
     for (k, v) in &req.tags {
         out_header.metadata.set(k, v);
@@ -4318,25 +4334,13 @@ fn transcode_tracks(
             .as_ref()
             .is_none_or(|g| g.graph.is_none() && g.physical.is_empty());
     let mut selected = explicit.unwrap_or_else(|| {
-        if automatic
-            && (out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(out_fmt).is_some())
-        {
-            // FFmpeg's auto-audio choice first honors the default disposition,
-            // then channel count. An earlier stream wins a tie.
-            in_hdr
-                .tracks
-                .iter()
-                .enumerate()
-                .rev()
-                .filter_map(|(i, t)| {
-                    Some((
-                        i,
-                        t.disposition.contains(TrackDisposition::DEFAULT),
-                        t.params.audio()?.channel_layout.nb_channels,
-                    ))
-                })
-                .max_by_key(|(_, default, ch)| (*default, *ch))
-                .map(|(i, _, _)| (0, i))
+        let single_audio = if req.ffmpeg_input_clock.is_some() {
+            crate::stream_map::single_audio_output(out_fmt)
+        } else {
+            out_fmt == "wav" || wedeo::formats::wav::raw_pcm::RawPcm::named(out_fmt).is_some()
+        };
+        if automatic && single_audio {
+            crate::stream_map::best_audio([in_hdr])
                 .into_iter()
                 .collect()
         } else {

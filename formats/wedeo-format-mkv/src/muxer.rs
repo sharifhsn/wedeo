@@ -24,15 +24,16 @@ use crate::ebml::{
     EBML_DOCTYPE, EBML_DOCTYPE_READ_VERSION, EBML_DOCTYPE_VERSION, EBML_HEADER, EBML_MAX_ID_LENGTH,
     EBML_MAX_SIZE_LENGTH, EBML_READ_VERSION, EBML_VERSION, EBML_VOID, EDITION_ENTRY, FILE_DATA,
     FILE_MIME_TYPE, FILE_NAME, FILE_UID, FLAG_COMMENTARY, FLAG_DEFAULT, FLAG_ENABLED, FLAG_FORCED,
-    FLAG_HEARING_IMPAIRED, FLAG_VISUAL_IMPAIRED, INFO, LANGUAGE, MATRIX_COEFFICIENTS, MUXING_APP,
-    NAME, PIXEL_CROP_BOTTOM, PIXEL_CROP_LEFT, PIXEL_CROP_RIGHT, PIXEL_CROP_TOP, PIXEL_HEIGHT,
-    PIXEL_WIDTH, PRIMARIES, RANGE, REFERENCE_BLOCK, SAMPLING_FREQUENCY, SEEK, SEEK_HEAD, SEEK_ID,
-    SEEK_POSITION, SEGMENT, SIMPLE_BLOCK, SIMPLE_TAG, SIZE_UNKNOWN, TAG, TAG_NAME, TAG_STRING,
-    TAGS, TARGET_TRACK_UID, TARGETS, TIMECODE_SCALE, TITLE, TRACK_ENTRY, TRACK_NUMBER, TRACK_TYPE,
-    TRACK_TYPE_AUDIO, TRACK_TYPE_SUBTITLE, TRACK_TYPE_VIDEO, TRACK_UID, TRACKS,
-    TRANSFER_CHARACTERISTICS, VIDEO, WRITING_APP, matroska_from_codec_id, write_bytes_element,
-    write_element_id, write_float64_element, write_master_element, write_sint_element,
-    write_string_element, write_uint_element, write_vint_size, write_vint_size_fixed8,
+    FLAG_HEARING_IMPAIRED, FLAG_ORIGINAL, FLAG_TEXT_DESCRIPTIONS, FLAG_VISUAL_IMPAIRED, INFO,
+    LANGUAGE, MATRIX_COEFFICIENTS, MUXING_APP, NAME, PIXEL_CROP_BOTTOM, PIXEL_CROP_LEFT,
+    PIXEL_CROP_RIGHT, PIXEL_CROP_TOP, PIXEL_HEIGHT, PIXEL_WIDTH, PRIMARIES, RANGE, REFERENCE_BLOCK,
+    SAMPLING_FREQUENCY, SEEK, SEEK_HEAD, SEEK_ID, SEEK_POSITION, SEGMENT, SIMPLE_BLOCK, SIMPLE_TAG,
+    SIZE_UNKNOWN, TAG, TAG_NAME, TAG_STRING, TAGS, TARGET_TRACK_UID, TARGETS, TIMECODE_SCALE,
+    TITLE, TRACK_ENTRY, TRACK_NUMBER, TRACK_TYPE, TRACK_TYPE_AUDIO, TRACK_TYPE_SUBTITLE,
+    TRACK_TYPE_VIDEO, TRACK_UID, TRACKS, TRANSFER_CHARACTERISTICS, VIDEO, WRITING_APP,
+    matroska_from_codec_id, write_bytes_element, write_element_id, write_float64_element,
+    write_master_element, write_sint_element, write_string_element, write_uint_element,
+    write_vint_size, write_vint_size_fixed8,
 };
 
 const DEFAULT_TIMECODE_SCALE_NS: u64 = 1_000_000; // 1 ms ticks
@@ -289,8 +290,7 @@ impl Muxer for MkvMuxer {
             write_uint_element(&mut entry, TRACK_UID, track_uid);
             write_uint_element(&mut entry, TRACK_TYPE, u64::from(track_type));
             write_uint_element(&mut entry, FLAG_ENABLED, 1);
-            let is_default = track.disposition.is_empty()
-                || track.disposition.contains(TrackDisposition::DEFAULT);
+            let is_default = track.disposition.contains(TrackDisposition::DEFAULT);
             write_uint_element(&mut entry, FLAG_DEFAULT, u64::from(is_default));
             if track.disposition.contains(TrackDisposition::FORCED) {
                 write_uint_element(&mut entry, FLAG_FORCED, 1);
@@ -306,6 +306,15 @@ impl Muxer for MkvMuxer {
                 .contains(TrackDisposition::VISUAL_IMPAIRED)
             {
                 write_uint_element(&mut entry, FLAG_VISUAL_IMPAIRED, 1);
+            }
+            let original = track.disposition.contains(TrackDisposition::ORIGINAL);
+            if original != track.disposition.contains(TrackDisposition::DUB) {
+                write_uint_element(&mut entry, FLAG_ORIGINAL, u64::from(original));
+            }
+            if media_type == MediaType::Subtitle
+                && track.disposition.contains(TrackDisposition::DESCRIPTIONS)
+            {
+                write_uint_element(&mut entry, FLAG_TEXT_DESCRIPTIONS, 1);
             }
             if track.disposition.contains(TrackDisposition::COMMENTARY) {
                 write_uint_element(&mut entry, FLAG_COMMENTARY, 1);

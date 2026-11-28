@@ -47,7 +47,9 @@ impl PcmReader {
             super::pcm_packet_size(tb.den as u64 * u64::from(align) * 8, align as usize);
         let offset = source.tell();
         header.start_time = Timestamp::new(0);
-        if let Some(bytes) = declared.or_else(|| source.size_hint()?.checked_sub(offset)) {
+        let available = source.size_hint().map(|end| end.saturating_sub(offset));
+        track.packet_presence = available.map(|n| n.min(declared.unwrap_or(u64::MAX)) > 0);
+        if let Some(bytes) = declared.or(available) {
             let samples = bytes / u64::from(align);
             track.duration = i64::try_from(samples).unwrap_or(i64::MAX);
             if bytes.is_multiple_of(u64::from(align)) {
