@@ -485,7 +485,14 @@ impl InputClock {
                 shifts.push((track.id, shift, track.time_base));
             }
         }
-        if offset == 0 && shifts.is_empty() && transport.is_none() {
+        // FFmpeg injects CodecDelay after demuxing the packet. It replaces a
+        // preexisting Skip Samples side datum on that packet (demux.c).
+        let injected_skip = source.format_name == "matroska"
+            && source
+                .tracks
+                .iter()
+                .any(|t| t.params.audio().is_some_and(|a| a.initial_padding != 0));
+        if offset == 0 && shifts.is_empty() && transport.is_none() && !injected_skip {
             return Ok(demux);
         }
         header.start_time = header
@@ -503,10 +510,12 @@ impl InputClock {
             offset,
             shifts,
             transport,
+            injected_skip,
         }))
     }
 }
 struct Shifted {
+    injected_skip: bool,
     transport: Option<transport::TransportClock>,
     demux: Box<dyn Demuxer>,
     header: ContainerHeader,
@@ -522,6 +531,16 @@ impl Demuxer for Shifted {
     }
     fn read_item(&mut self) -> Result<RecvStatus<DemuxItem>> {
         let mut status = self.demux.read_item()?;
+        if self.injected_skip
+            && let RecvStatus::Ready(DemuxItem::Packet(p)) = &mut status
+            && p.side_data
+                .iter()
+                .any(|s| matches!(s, SideData::SampleTrim { skip_start, .. } if *skip_start > 0))
+        {
+            p.side_data.retain(
+                |s| !matches!(s, SideData::SampleTrim { skip_start: 0, skip_end } if *skip_end > 0),
+            );
+        }
         if let RecvStatus::Ready(DemuxItem::EmptyOggLink(link)) = &mut status
             && let Some(&(_, ticks, tb)) =
                 self.shifts.iter().find(|(id, _, _)| *id == link.track_id)

@@ -507,7 +507,7 @@ impl Mp4Muxer {
             } else if (self.fragmented && track.indexed_gapless().is_some())
                 || matches!(
                     track.codec_id,
-                    CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
+                    CodecId::Mp2 | CodecId::Mp3 | CodecId::Ac3 | CodecId::Eac3 | CodecId::Vorbis
                 )
             {
                 u64::from(compute_timescale(track))
@@ -1020,8 +1020,12 @@ impl Mp4Muxer {
         {
             dts = rescale_q(-n, Rational::new(1, track.sample_rate as i32), track_tb);
         }
-        if matches!(track.codec_id, CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3)
-            && track.last_dts.is_none()
+        // Use the exact sample-domain CodecDelay when it rounds to the first
+        // container timestamp. A millisecond clock loses 16 samples at 48 kHz.
+        if matches!(
+            track.codec_id,
+            CodecId::Mp2 | CodecId::Mp3 | CodecId::Ac3 | CodecId::Eac3
+        ) && track.last_dts.is_none()
             && track.edit_list.is_empty()
             && track.initial_audio_padding != 0
             && let Some(ts) = input_dts
@@ -1090,6 +1094,14 @@ impl Mp4Muxer {
                 Rational::new(1, track.sample_rate as i32),
                 track_tb,
             ) as u32
+        } else if track.codec_id == CodecId::Ac3
+            && !self.clipped_copy
+            && track.initial_audio_padding > 0
+            && pkt.time_base != track_tb
+        {
+            // The millisecond BlockDuration can be rounded or already shortened
+            // for DiscardPadding. The stored AC-3 syncframe always spans 1536 samples.
+            rescale_q(1536, Rational::new(1, track.sample_rate as i32), track_tb) as u32
         } else if pkt.duration > 0 {
             rescale_ts(pkt.duration).max(1) as u32
         } else if let Some(frames) = pcm_frames {

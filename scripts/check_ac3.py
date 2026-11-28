@@ -58,6 +58,22 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         raw, wav = folder / "source.ac3", folder / "decoded.wav"
+        # A millisecond Matroska clock rounds both encoder delay and syncframe
+        # duration. A complete MP4 copy must retain the input's decoded samples.
+        from check_alac import source as pcm_source
+        for rate, samples in ((44100, 1281), (48000, 255), (48000, 96093)):
+            pcm_source(wav, 16, 4, samples, rate)
+            mkv, movie = folder / "trimmed.mkv", folder / "trimmed.mp4"
+            run(ff, "-v", "error", "-y", "-i", wav, "-c:a", "ac3", mkv)
+            expected = reference(mkv)
+            run(wd, "ffmpeg", "-y", "-i", "pipe:0", "-c", "copy", movie, data=mkv.read_bytes())
+            assert packets(mkv, "data_hash") == packets(movie, "data_hash") and reference(movie) == expected
+            if samples == 255:
+                # Libavformat replaces this packet's discard padding when it injects
+                # CodecDelay. The typed native reader applies both container trims.
+                assert len(expected) == (1536 - 256) * 4
+                run(wd, "transcode", "-y", "-i", mkv, "--audio", "pcm_f32le", "-o", wav)
+                assert len(reference(wav)) == samples * 4
         worst_snr, worst_peak = float("inf"), 0
         cases = [("mono", 1, 32000, 96), ("stereo", 2, 44100, 192), ("3.0", 3, 48000, 256),
                  ("4.0", 4, 44100, 384), ("quad(side)", 4, 48000, 384),

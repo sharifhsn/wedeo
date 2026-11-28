@@ -85,6 +85,8 @@ pub struct MkvDemuxer {
     cluster_offset: u64,
     initial_pipe: bool,
     cues: Vec<CueEntry>,
+    cue_points: usize,
+    probe_index: Vec<Vec<(i64, u64)>>,
     pending_packets: VecDeque<Packet>,
 }
 
@@ -117,6 +119,8 @@ impl MkvDemuxer {
             cluster_offset: 0,
             initial_pipe: false,
             cues: Vec::new(),
+            cue_points: 0,
+            probe_index: Vec::new(),
             pending_packets: VecDeque::new(),
         };
         demuxer.read_container_header()?;
@@ -154,6 +158,7 @@ impl MkvDemuxer {
             track.packet_presence = Some(false);
         }
         let mut replay = VecDeque::new();
+        self.probe_index.resize_with(self.tracks.len(), Vec::new);
         let mut bytes = 0u64;
         const REPLAY_BYTES: u64 = 8 * 1024 * 1024;
         let mut checkpoint = None;
@@ -178,6 +183,7 @@ impl MkvDemuxer {
             let RecvStatus::Ready(packet) = self.read_packet()? else {
                 break;
             };
+            self.index_probed_keyframe(&packet);
             self.header.tracks[packet.track_id.0 as usize].packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
@@ -899,6 +905,7 @@ impl MkvDemuxer {
                         codec_id,
                         CodecId::Vorbis
                             | CodecId::Aac
+                            | CodecId::Opus
                             | CodecId::Ac3
                             | CodecId::Eac3
                             | CodecId::Mp3
@@ -916,6 +923,7 @@ impl MkvDemuxer {
                     if matches!(
                         codec_id,
                         CodecId::Aac
+                            | CodecId::Opus
                             | CodecId::Ac3
                             | CodecId::Eac3
                             | CodecId::Mp3
@@ -1426,6 +1434,7 @@ impl MkvDemuxer {
             };
             let child_end = child.end_offset().unwrap_or(end_pos).min(end_pos);
             if child.id == CUE_POINT {
+                self.cue_points += 1;
                 let mut cue_time: Option<i64> = None;
                 let mut track_positions: Vec<(u64, u64)> = Vec::new();
                 while self.io.tell() < child_end {
@@ -1493,6 +1502,7 @@ impl MkvDemuxer {
             if matches!(
                 desc.codec_id,
                 CodecId::Aac
+                    | CodecId::Opus
                     | CodecId::Ac3
                     | CodecId::Eac3
                     | CodecId::Mp3

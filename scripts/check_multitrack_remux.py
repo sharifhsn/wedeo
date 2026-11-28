@@ -208,6 +208,13 @@ def check_soundtrack_selection(cli, root, oracle):
             for path, wire in ((delayed, None), ("pipe:0", delayed.read_bytes())):
                 raw = subprocess.check_output([*tool, *flags, "-i", path, "-f", "s16le", "-"], input=wire)
                 assert raw == expected, (flags, path)
+    # Probing this file reads audio key blocks between the sparse cluster cues.
+    # Compare the seeked packet range and the waveform at both clip boundaries.
+    for codec in ("copy", "pcm_s16le"):
+        opts = ["-probesize", "5M", "-ss", "0.125", "-i", delayed, "-map", "0:a:0",
+                "-t", "0.1", "-c:a", codec, "-f", "s16le", "-"]
+        expected = subprocess.check_output([oracle, "-v", "error", *opts])
+        assert expected and subprocess.check_output([*cli, "ffmpeg", *opts]) == expected, codec
     print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 
