@@ -1119,7 +1119,7 @@ impl Mp4Muxer {
                 | CodecId::Mp3
                 | CodecId::Mp2
                 | CodecId::Eac3
-        ) && !self.fragmented
+        ) && (!self.fragmented || self.policy.omit_edits)
             && (track.codec_id != CodecId::Vorbis
                 || track.edit_list.is_empty()
                 || matches!(

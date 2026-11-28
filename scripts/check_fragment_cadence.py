@@ -124,8 +124,14 @@ def main():
                                     input=wire[:last], capture_output=True, timeout=10)
         assert incomplete.returncode and b"before declared media duration" in incomplete.stderr
 
-        # Leading and trailing discard overlap in this one-packet presentation.
         source(wav, 16, 4, 481, 48000)
+        # Disabling edits exposes whole coded windows for a fresh encode too.
+        for flags, path in (([], master), (["-frag_duration", "100000"], output)):
+            run(*wd, "-i", wav, "-c:a", "aac", "-use_editlist", "0", *flags, path)
+        untrimmed = run(*ff, "-i", master, *extract)
+        assert len(untrimmed) == 2048 * 2 and run(*ff, "-i", output, *extract) == untrimmed
+
+        # Leading and trailing discard overlap in this one-packet presentation.
         run(*wd, "-i", wav, "-c:a", "opus", master)
         run(*wd, "-i", video, "-itsoffset", "0.025", "-i", master,
             "-map", "0:v", "-map", "1:a", "-c", "copy", delayed)
