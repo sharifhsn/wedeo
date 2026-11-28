@@ -113,6 +113,16 @@ def main():
                     physical = json.loads(run(probe, "-ignore_editlist", "1", *opts, copy))["packets"]
                     assert [p["data_hash"] for p in physical] == [p["data_hash"] for p in stored]
                     if codec == "alac" and edits[0] == edits[1] and fast:
+                        # A requested origin shift copies the projected edit sequence.
+                        # Compare packet order and decoded samples after reopening.
+                        shifted = []
+                        for tool in (ff, [*wd, "ffmpeg"]):
+                            run(tool, "-y", "-itsoffset", "-0.217", "-i", "pipe:0",
+                                "-c:a", "copy", "-avoid_negative_ts", "make_zero", copy, data=file)
+                            fields = "packet=pts,dts,duration,flags,data_hash:packet_side_data"
+                            shifted.append((json.loads(run(probe, *opts, "-show_entries", fields, copy))["packets"],
+                                            decode([*ff, "-threads:a", "1"], copy)))
+                        assert shifted[0] == shifted[1] and shifted[0][1]
                         # Both branches consume the same pipe. One needs stored
                         # packets and edits, the other needs presented samples.
                         for mapping in (["-map", "0:a", "-map", "0:a"],

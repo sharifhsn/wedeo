@@ -491,7 +491,7 @@ pub fn build(
             }
             let ordinal = audio + outputs.iter().filter(|(pos, _)| pos <= position).count();
             audio += 1;
-            if stores_edits(track)
+            if stores_edits(track, spec.inputs[*i].clock.offset_us != 0)
                 && req.audio_encoder(ordinal) == Some("copy")
                 && clip(&spec.inputs[*i])?.is_none()
             {

@@ -596,7 +596,7 @@ impl Mp4Muxer {
                 && matches!(desc.codec_id, CodecId::Opus | CodecId::Flac)
             {
                 return Err(Error::invalid_argument(
-                    "mov",
+                    "ffmpeg/mux",
                     format!("{} only supported in MP4", desc.codec_id.name()),
                 ));
             }
@@ -1094,11 +1094,7 @@ impl Mp4Muxer {
         !self.fragmented
             && !self.policy.omit_edits
             && self.ffmpeg_copy_tracks.is_some()
-            && matches!(
-                self.policy.timestamp_mode,
-                wedeo_core::AvoidNegativeTs::MakeZero
-                    | wedeo_core::AvoidNegativeTs::MakeNonNegative
-            )
+            && self.policy.shifts_origin()
     }
     fn choose_classic_origin(&mut self, first: &Packet, queued: &mut dyn Iterator<Item = &Packet>) {
         if self.fragment_origin.is_some() || !self.explicit_classic_origin() {
@@ -1234,13 +1230,19 @@ impl Mp4Muxer {
         }
         // A repeated MOV edit can replay audio preroll at an earlier DTS. In
         // an output with no edits, ffmpeg_mux advances the replay by one tick.
-        if (self.policy.omit_edits || track.packet_clock_copy)
+        if (self.policy.omit_edits
+            || (self.ffmpeg_copy_tracks.is_some()
+                && !self.fragmented
+                && track.edit_list.is_empty()))
             && track.media_type == MediaType::Audio
             && let Some(last) = track.last_dts
             && dts <= last
         {
             if self.exit_on_error {
-                return Err(Error::invalid_data("mp4", "non-monotonic output DTS"));
+                return Err(Error::invalid_argument(
+                    "ffmpeg/mux",
+                    "non-monotonic output DTS",
+                ));
             }
             dts = last
                 .checked_add(1)
@@ -1546,7 +1548,9 @@ impl Mp4Muxer {
                 .saturating_add(i64::from(duration))
                 .saturating_sub(track.trailing_media_ticks);
             track.end_pts = Some(track.end_pts.map_or(end, |old| old.max(end)));
-            if !self.clipped_copy || !pkt.flags.contains(PacketFlags::DISCARD) {
+            if !(self.clipped_copy || track.project_edit)
+                || !pkt.flags.contains(PacketFlags::DISCARD)
+            {
                 track.edit_end_pts = track.end_pts;
             }
         }

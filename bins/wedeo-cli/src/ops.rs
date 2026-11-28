@@ -2348,6 +2348,7 @@ fn build_transcode_graph(
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
         let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
+        let shifted = clock.is_some_and(|c| c.offset_us != 0);
         if !req.needs_output_sync(
             selected
                 .iter()
@@ -2355,7 +2356,11 @@ fn build_transcode_graph(
         ) && req.start_sec.is_none()
             && req.duration_sec.is_none()
             && !req.no_audio
-            && demuxer.header().tracks.iter().any(&stores_edits)
+            && demuxer
+                .header()
+                .tracks
+                .iter()
+                .any(|t| stores_edits(t, shifted))
         {
             let h = demuxer.header();
             let mut copy = std::collections::BTreeSet::new();
@@ -2366,7 +2371,7 @@ fn build_transcode_graph(
                 .filter(|t| t.params.audio().is_some())
                 .enumerate()
             {
-                if !stores_edits(track) {
+                if !stores_edits(track, shifted) {
                     continue;
                 }
                 if req.audio_encoder(ordinal) == Some("copy") {
@@ -4135,7 +4140,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             .header()
             .tracks
             .iter()
-            .filter(|t| stores_edits(t))
+            .filter(|t| stores_edits(t, clock.is_some_and(|c| c.offset_us != 0)))
             .map(|t| t.id)
             .collect();
         for id in stored {
@@ -4539,13 +4544,21 @@ fn encoded_packet_contract(fmt: &str, codec_id: CodecId, extradata: Vec<u8>) -> 
 pub(crate) fn audio_edit_tracks(
     format: &str,
     options: &[(String, String)],
-) -> Result<impl Fn(&TrackDescriptor) -> bool + use<>> {
-    let movie = matches!(format, "mov" | "mp4")
-        && wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?
-            .is_none_or(|p| p.writes_edits());
+) -> Result<impl Fn(&TrackDescriptor, bool) -> bool + use<>> {
+    let movie = matches!(format, "mov" | "mp4");
+    let policy = if movie {
+        wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?
+    } else {
+        None
+    };
+    let movie = movie && policy.is_none_or(|p| p.writes_edits());
+    let shared_origin = policy.is_some_and(|p| p.shifts_origin());
     let mpeg = matches!(format, "mp3" | "matroska");
-    Ok(move |track: &TrackDescriptor| {
-        movie || mpeg && track.codec_id == CodecId::Mp3 && track.single_media_edit().is_some()
+    Ok(move |track: &TrackDescriptor, shifted: bool| {
+        // When the caller moves the timeline, consume the demuxer's projected
+        // packet sequence. Restoring the physical edits would replay the old clock.
+        movie && (!(shifted || shared_origin) || !track.edit_list.is_empty())
+            || mpeg && track.codec_id == CodecId::Mp3 && track.single_media_edit().is_some()
     })
 }
 
@@ -4783,7 +4796,10 @@ impl CopyWindow {
             && (mux_dts.raw() < last || !self.allow_equal_dts && mux_dts.raw() == last)
         {
             if self.exit_on_error {
-                return Err(Error::invalid_data("copy clip", "non-monotonic output DTS"));
+                return Err(Error::invalid_argument(
+                    "ffmpeg/mux",
+                    "non-monotonic output DTS",
+                ));
             }
             let next = last
                 .checked_add(i64::from(!self.allow_equal_dts))

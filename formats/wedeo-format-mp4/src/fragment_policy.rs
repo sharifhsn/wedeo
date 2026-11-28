@@ -93,6 +93,13 @@ impl FragmentPolicy {
             .then_some(policy))
     }
 
+    pub fn shifts_origin(self) -> bool {
+        matches!(
+            self.timestamp_mode,
+            wedeo_core::AvoidNegativeTs::MakeZero | wedeo_core::AvoidNegativeTs::MakeNonNegative
+        )
+    }
+
     pub fn writes_edits(self) -> bool {
         !self.omit_edits
     }

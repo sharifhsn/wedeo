@@ -51,6 +51,7 @@ def main():
         record = ["-show_data_hash", "sha256", "-show_entries", "packet=pts,dts,duration,size,data_hash"]
         compare(*record, lace)
         copies = []
+        failures = []
         for tool, name in ((ff, "oracle"), ([args.wedeo.resolve(), "ffmpeg"], "native")):
             dest = d / (name + ".mp4")
             run(tool, "-i", lace, "-c", "copy", dest)
@@ -58,6 +59,8 @@ def main():
             bad = subprocess.run([*tool, "-y", "-xerror", "-i", lace, "-c", "copy", dest],
                                  capture_output=True, timeout=20)
             assert bad.returncode and b"monoton" in bad.stderr.lower(), (name, bad.stderr)
+            failures.append(bad.returncode)
+        assert failures[0] == failures[1]
         assert len(copies[0]) == 20 and copies[0] == copies[1]
 
         raw = d / "signal.bin"
