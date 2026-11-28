@@ -1,7 +1,7 @@
 //! FFmpeg MOV fragment cutting rules (movenc.c). Durations are microseconds
 //! at the output stream clock; size limits count compressed media bytes.
 use super::Mp4Muxer;
-use wedeo_core::{ByteSink, Error, Result};
+use wedeo_core::{ByteSink, Error, Rational, Result, rescale_q};
 
 #[derive(Default, Clone, Copy)]
 pub struct FragmentPolicy {
@@ -10,6 +10,7 @@ pub struct FragmentPolicy {
     bytes: u32,
     flags: u8,
     pub(super) separate_origins: bool,
+    pub(super) omit_edits: bool,
 }
 
 const FASTSTART: u8 = 1;
@@ -29,10 +30,21 @@ impl FragmentPolicy {
                 "min_frag_duration" => policy.min_us = integer(key, value)?,
                 "frag_size" => policy.bytes = integer(key, value)?,
                 "use_editlist" => {
-                    edit_lists = match value.as_str() {
-                        "1" | "true" => Some(true),
-                        "0" | "false" => Some(false),
-                        _ => None,
+                    edit_lists = match value.to_ascii_lowercase().as_str() {
+                        "true" | "y" | "yes" | "enable" | "enabled" | "on" => Some(true),
+                        "" | "false" | "n" | "no" | "disable" | "disabled" | "off" => Some(false),
+                        "auto" if value == "auto" => None,
+                        _ => match value.trim_start().parse::<i32>() {
+                            Ok(-1) => None,
+                            Ok(0) => Some(false),
+                            Ok(1) => Some(true),
+                            _ => {
+                                return Err(Error::invalid_argument(
+                                    "mp4",
+                                    "invalid use_editlist value",
+                                ));
+                            }
+                        },
                     }
                 }
                 "avoid_negative_ts" => {
@@ -66,11 +78,18 @@ impl FragmentPolicy {
                 _ => {}
             }
         }
+        policy.omit_edits = edit_lists == Some(false);
         policy.separate_origins = !make_zero || edit_lists.unwrap_or(policy.flags & DELAY != 0);
-        Ok(
-            (policy.flags != 0 || policy.max_us != 0 || policy.min_us != 0 || policy.bytes != 0)
-                .then_some(policy),
-        )
+        Ok((policy.omit_edits
+            || policy.flags != 0
+            || policy.max_us != 0
+            || policy.min_us != 0
+            || policy.bytes != 0)
+            .then_some(policy))
+    }
+
+    pub fn writes_edits(self) -> bool {
+        !self.omit_edits
     }
 
     pub fn open(self, sink: Box<dyn ByteSink>, quicktime: bool) -> Mp4Muxer {
@@ -81,6 +100,21 @@ impl FragmentPolicy {
         let mut muxer = Mp4Muxer::with_fragmentation(sink, quicktime, fragmented);
         muxer.policy = self;
         muxer
+    }
+
+    /// movenc starts each track at zero without an edit list. With make_zero,
+    /// a later track carries the common clock offset in its first sample.
+    pub(super) fn first_sample_lead(
+        self,
+        first: i64,
+        tb: Rational,
+        origin: Option<(i64, Rational)>,
+    ) -> Result<u32> {
+        let Some((at, clock)) = origin.filter(|_| !self.separate_origins) else {
+            return Ok(0);
+        };
+        u32::try_from(first.saturating_sub(rescale_q(at, clock, tb)).max(0))
+            .map_err(|_| Error::invalid_data("mp4", "initial sample delay exceeds 32-bit duration"))
     }
 
     pub(super) fn indexed_first(self) -> bool {

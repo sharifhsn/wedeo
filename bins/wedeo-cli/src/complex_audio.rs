@@ -427,6 +427,7 @@ pub fn build(
     // second cursor over the same source as a decoded filtergraph input.
     if req.start_sec.is_none() && req.duration_sec.is_none() {
         let mut aliases = BTreeMap::new();
+        let stores_edits = crate::ops::audio_edit_tracks(out_fmt, &req.codec_options)?;
         let mut audio = 0;
         for (position, i, p) in &mut physical {
             let track = &headers[*i].tracks[*p];
@@ -435,7 +436,7 @@ pub fn build(
             }
             let ordinal = audio + outputs.iter().filter(|(pos, _)| pos <= position).count();
             audio += 1;
-            if crate::ops::stores_audio_edits(out_fmt, track)
+            if stores_edits(track)
                 && req.audio_encoder(ordinal) == Some("copy")
                 && clip(&spec.inputs[*i])?.is_none()
             {

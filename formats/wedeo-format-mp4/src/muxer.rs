@@ -228,6 +228,28 @@ impl Mp4Muxer {
                 continue;
             }
             let time_base = Rational::new(1, track.timescale as i32);
+            if self.policy.omit_edits {
+                let first = ft.base_decode_time;
+                if let Some(origin) = track.fragment_media_origin {
+                    ft.base_decode_time = first
+                        .checked_sub(origin)
+                        .filter(|&n| n >= 0)
+                        .ok_or_else(|| {
+                            Error::invalid_data("mp4", "fragment precedes track origin")
+                        })?;
+                } else {
+                    let lead =
+                        self.policy
+                            .first_sample_lead(first, time_base, self.fragment_origin)?;
+                    ft.samples[0].duration =
+                        ft.samples[0].duration.checked_add(lead).ok_or_else(|| {
+                            Error::invalid_data("mp4", "initial sample duration overflow")
+                        })?;
+                    ft.base_decode_time = 0;
+                    track.fragment_media_origin = Some(first - i64::from(lead));
+                }
+                continue;
+            }
             let offset = self.fragment_origin.map_or(0, |(origin, tb)| {
                 rescale_q(origin.saturating_neg(), tb, time_base)
             });
@@ -349,6 +371,7 @@ impl Mp4Muxer {
                 track.duration_ts += u64::from(sample.duration);
                 offset += u64::from(sample.size);
             }
+            track.index_pcm_chunks()?;
         }
         let header = self.build_faststart_moov(8);
         for (t, clock) in self.tracks.iter_mut().zip(clocks) {
@@ -356,6 +379,7 @@ impl Mp4Muxer {
             t.sample_count = 0;
             t.chunk_offsets.clear();
             t.sample_sizes.clear();
+            t.pcm_chunk_counts = None;
             t.sample_durations.clear();
             t.cts_offsets.clear();
             t.sync_samples.clear();
@@ -618,7 +642,11 @@ impl Mp4Muxer {
                 media_type,
                 timescale,
                 language: desc.language.clone(),
-                edit_list: desc.edit_list.clone(),
+                edit_list: if self.policy.omit_edits {
+                    Vec::new()
+                } else {
+                    desc.edit_list.clone()
+                },
                 width,
                 height,
                 color,
@@ -673,14 +701,28 @@ impl Mp4Muxer {
                 fragment_windows: Vec::new(),
                 cut_start: None,
                 presentation_shift: desc.single_media_edit().map_or(0, |(delay, e)| {
-                    rescale_q(
-                        delay.saturating_sub(e.media_time.raw()),
-                        desc.time_base,
-                        Rational::new(1, timescale as i32),
-                    )
+                    // mov_fix_index uses the edit span for the final indexed
+                    // packet when there is no following DTS. A sole packet
+                    // wholly in preroll keeps the movie delay as its timestamp.
+                    let shift = if self.policy.omit_edits
+                        && desc.nb_frames == Some(1)
+                        && media_type == MediaType::Audio
+                        && e.duration > 0
+                        && e.duration <= e.media_time.raw()
+                    {
+                        delay
+                    } else {
+                        delay.saturating_sub(e.media_time.raw())
+                    };
+                    rescale_q(shift, desc.time_base, Rational::new(1, timescale as i32))
                 }),
-                audio_extent: desc.audio_extent,
+                audio_extent: if self.policy.omit_edits {
+                    None
+                } else {
+                    desc.audio_extent
+                },
                 packet_trim: self.fragmented
+                    && !self.policy.omit_edits
                     && !self.quicktime
                     && desc.indexed_gapless().is_none()
                     && super::demuxer::gapless::packet_timed(desc.codec_id)
@@ -717,7 +759,7 @@ impl Mp4Muxer {
             .write_all(&ftyp)
             .map_err(|e| Error::io("mp4/muxer", &e))?;
 
-        if self.fragmented && !self.quicktime {
+        if self.fragmented && !self.quicktime && !self.policy.omit_edits {
             self.prepare_gapless_copy(header);
         }
         self.initial_index = self.policy.indexed_first();
@@ -942,6 +984,17 @@ impl Mp4Muxer {
                 dts,
                 last.saturating_add(samples),
             );
+        }
+        // A repeated MOV edit can replay audio preroll at an earlier DTS. In
+        // an output with no edits, ffmpeg_mux advances the replay by one tick.
+        if self.policy.omit_edits
+            && track.media_type == MediaType::Audio
+            && let Some(last) = track.last_dts
+            && dts <= last
+        {
+            dts = last
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid_data("mp4", "audio DTS overflow"))?;
         }
         let pcm_frames = if let Some(width) = track.pcm_frame_bytes {
             if pkt.is_empty() || !pkt.len().is_multiple_of(width as usize) {
@@ -1250,30 +1303,35 @@ impl Mp4Muxer {
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
-        if self.fragmented {
-            // Fragment cutting uses the input presentation clock, independently
-            // of the output tfdt shift used to preserve decoder preroll.
-            let cut_dts = dts.saturating_add(self.tracks[track_idx].presentation_shift);
-            let origin = *self.cut_origin.get_or_insert((cut_dts, track_tb));
-            let dts = dts
-                .checked_add(self.tracks[track_idx].fragment_delay)
-                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment clock overflow"))?;
-            // tfdt is unsigned. Preserve the relative A/V presentation clock
-            // by shifting every track by the same negative decoder preroll.
-            if dts < 0
-                && self.fragment_origin.is_none_or(|(old, tb)| {
-                    i128::from(dts) * i128::from(tb.den)
-                        < i128::from(old) * i128::from(track_tb.den)
-                })
-            {
-                if self.frag_seq != 0 || (self.policy.indexed_first() && !self.initial_index) {
-                    return Err(Error::invalid_data(
-                        "mp4/muxer",
-                        "earlier decoder preroll after initial fragment",
-                    ));
-                }
-                self.fragment_origin = Some((dts, track_tb));
+        let cut_dts = dts.saturating_add(self.tracks[track_idx].presentation_shift);
+        let wire_dts = if self.policy.omit_edits {
+            cut_dts
+        } else {
+            dts.checked_add(self.tracks[track_idx].fragment_delay)
+                .ok_or_else(|| Error::invalid_data("mp4/muxer", "fragment clock overflow"))?
+        };
+        let needs_origin = if self.policy.omit_edits {
+            !self.policy.separate_origins
+        } else {
+            self.fragmented && wire_dts < 0
+        };
+        if needs_origin
+            && self.fragment_origin.is_none_or(|(old, tb)| {
+                i128::from(wire_dts) * i128::from(tb.den)
+                    < i128::from(old) * i128::from(track_tb.den)
+            })
+        {
+            if self.frag_seq != 0 || (self.policy.indexed_first() && !self.initial_index) {
+                return Err(Error::invalid_data(
+                    "mp4/muxer",
+                    "earlier decoder preroll after initial fragment",
+                ));
             }
+            self.fragment_origin = Some((wire_dts, track_tb));
+        }
+
+        if self.fragmented {
+            let origin = *self.cut_origin.get_or_insert((cut_dts, track_tb));
             let is_video_key = self.tracks[track_idx].media_type == MediaType::Video && is_key;
             let awaiting_start = self.pending_moov
                 && self
@@ -1324,7 +1382,7 @@ impl Mp4Muxer {
                         cut_dts
                     },
                 );
-                ft.base_decode_time = dts;
+                ft.base_decode_time = wire_dts;
             }
             ft.samples.push(FragmentSample {
                 duration,
@@ -1403,55 +1461,21 @@ impl Mp4Muxer {
         }
 
         for track in &mut self.tracks {
-            let indexed_geometry = if let Some(width) = track.pcm_frame_bytes {
-                Some((width as usize, 1usize))
-            } else {
-                track
-                    .wav_adpcm
-                    .filter(|_| track.sample_rate <= 65535)
-                    .map(|b| (b.block_bytes(), b.frames_per_block()))
-            };
-            if let Some((bytes_per_block, frames_per_block)) = indexed_geometry
-                && track.timescale == track.sample_rate
-                && !track.has_cts
-                && track.sample_count > 0
-                && track
-                    .sample_sizes
-                    .iter()
-                    .zip(&track.sample_durations)
-                    .all(|(&size, &ticks)| {
-                        (size as usize).is_multiple_of(bytes_per_block)
-                            && (track.pcm_frame_bytes.is_some()
-                                || size as usize / bytes_per_block * frames_per_block
-                                    == ticks as usize)
-                    })
+            if self.policy.omit_edits
+                && let Some(start) = track.first_dts
+                && let Some(first) = track.sample_durations.first_mut()
             {
-                // movenc coalesces physically contiguous chunks below 1 MiB.
-                // Index those chunks in PCM ticks. VFR stays packet-indexed.
-                let mut offsets = Vec::new();
-                let mut counts: Vec<u32> = Vec::new();
-                let mut bytes = 0u64;
-                let mut samples = 0u32;
-                for (&pos, &size) in track.chunk_offsets.iter().zip(&track.sample_sizes) {
-                    let frames = (size as usize / bytes_per_block * frames_per_block) as u32;
-                    samples = samples.checked_add(frames).ok_or_else(|| {
-                        Error::unsupported("mov/pcm", "sample table exceeds 32-bit capacity")
-                    })?;
-                    if offsets
-                        .last()
-                        .is_some_and(|&o| o + bytes == pos && bytes + u64::from(size) < 1 << 20)
-                    {
-                        *counts.last_mut().unwrap() += frames;
-                        bytes += u64::from(size);
-                    } else {
-                        offsets.push(pos);
-                        counts.push(frames);
-                        bytes = u64::from(size);
-                    }
-                }
-                track.chunk_offsets = offsets;
-                track.pcm_chunk_counts = Some(counts);
+                let lead = self.policy.first_sample_lead(
+                    start.saturating_add(track.presentation_shift),
+                    Rational::new(1, track.timescale as i32),
+                    self.fragment_origin,
+                )?;
+                *first = first.checked_add(lead).ok_or_else(|| {
+                    Error::invalid_data("mp4", "initial sample duration overflow")
+                })?;
+                track.duration_ts += u64::from(lead);
             }
+            track.index_pcm_chunks()?;
             // A zero duration means "all future fragments" in the source.
             // Classic sample tables now supply the exact terminal boundary.
             if matches!(track.audio_extent, Some(wedeo_core::AudioExtent::OpenEdit))
@@ -1468,6 +1492,7 @@ impl Mp4Muxer {
                     .max(0);
             }
             if let Some(start) = track.first_dts
+                && !self.policy.omit_edits
                 && (start != 0 || track.trailing_media_ticks > 0)
                 && track.edit_list.is_empty()
             {
@@ -1607,6 +1632,59 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
             | CodecId::PcmF64be
             | CodecId::PcmF64le
     )
+}
+
+impl TrackState {
+    fn index_pcm_chunks(&mut self) -> Result<()> {
+        let indexed_geometry = if let Some(width) = self.pcm_frame_bytes {
+            Some((width as usize, 1usize))
+        } else {
+            self.wav_adpcm
+                .filter(|_| self.sample_rate <= 65535)
+                .map(|b| (b.block_bytes(), b.frames_per_block()))
+        };
+        if let Some((bytes_per_block, frames_per_block)) = indexed_geometry
+            && self.timescale == self.sample_rate
+            && !self.has_cts
+            && self.sample_count > 0
+            && self
+                .sample_sizes
+                .iter()
+                .zip(&self.sample_durations)
+                .all(|(&size, &ticks)| {
+                    (size as usize).is_multiple_of(bytes_per_block)
+                        && (self.pcm_frame_bytes.is_some()
+                            || size as usize / bytes_per_block * frames_per_block == ticks as usize)
+                })
+        {
+            // movenc coalesces physically contiguous chunks below 1 MiB.
+            // Index those chunks in PCM ticks. VFR stays packet-indexed.
+            let mut offsets = Vec::new();
+            let mut counts: Vec<u32> = Vec::new();
+            let mut bytes = 0u64;
+            let mut samples = 0u32;
+            for (&pos, &size) in self.chunk_offsets.iter().zip(&self.sample_sizes) {
+                let frames = (size as usize / bytes_per_block * frames_per_block) as u32;
+                samples = samples.checked_add(frames).ok_or_else(|| {
+                    Error::unsupported("mov/pcm", "sample table exceeds 32-bit capacity")
+                })?;
+                if offsets
+                    .last()
+                    .is_some_and(|&o| o + bytes == pos && bytes + u64::from(size) < 1 << 20)
+                {
+                    *counts.last_mut().unwrap() += frames;
+                    bytes += u64::from(size);
+                } else {
+                    offsets.push(pos);
+                    counts.push(frames);
+                    bytes = u64::from(size);
+                }
+            }
+            self.chunk_offsets = offsets;
+            self.pcm_chunk_counts = Some(counts);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) fn pcm_bytes(codec: CodecId, channels: u16) -> Option<u32> {

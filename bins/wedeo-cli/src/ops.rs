@@ -2209,14 +2209,11 @@ fn build_transcode_graph(
         )?;
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
+        let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
         if req.start_sec.is_none()
             && req.duration_sec.is_none()
             && !req.no_audio
-            && demuxer
-                .header()
-                .tracks
-                .iter()
-                .any(|t| stores_audio_edits(&out_fmt, t))
+            && demuxer.header().tracks.iter().any(&stores_edits)
         {
             let h = demuxer.header();
             let selected = crate::stream_map::resolve(&req.stream_maps, [h])?
@@ -2229,7 +2226,7 @@ fn build_transcode_graph(
                 .filter(|t| t.params.audio().is_some())
                 .enumerate()
             {
-                if !stores_audio_edits(&out_fmt, track) {
+                if !stores_edits(track) {
                     continue;
                 }
                 if req.audio_encoder(ordinal) == Some("copy") {
@@ -3818,6 +3815,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     }
 
     let mut opened = Vec::new();
+    let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
     for (i, (path, filter)) in sources.into_iter().enumerate() {
         all_inputs.push(path.to_string());
         let clock = req.input_clocks.get(i);
@@ -3833,7 +3831,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             .header()
             .tracks
             .iter()
-            .filter(|t| stores_audio_edits(&out_fmt, t))
+            .filter(|t| stores_edits(t))
             .map(|t| t.id)
             .collect();
         for id in stored {
@@ -4195,11 +4193,17 @@ fn encoded_packet_contract(fmt: &str, codec_id: CodecId, extradata: Vec<u8>) -> 
     pc
 }
 
-pub(crate) fn stores_audio_edits(format: &str, track: &TrackDescriptor) -> bool {
-    matches!(format, "mov" | "mp4")
-        || (track.codec_id == CodecId::Mp3
-            && matches!(format, "mp3" | "matroska")
-            && track.single_media_edit().is_some())
+pub(crate) fn audio_edit_tracks(
+    format: &str,
+    options: &[(String, String)],
+) -> Result<impl Fn(&TrackDescriptor) -> bool + use<>> {
+    let movie = matches!(format, "mov" | "mp4")
+        && wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?
+            .is_none_or(|p| p.writes_edits());
+    let mpeg = matches!(format, "mp3" | "matroska");
+    Ok(move |track: &TrackDescriptor| {
+        movie || mpeg && track.codec_id == CodecId::Mp3 && track.single_media_edit().is_some()
+    })
 }
 
 fn copied_track(

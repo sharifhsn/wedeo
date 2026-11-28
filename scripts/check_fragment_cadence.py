@@ -98,6 +98,25 @@ def main():
                            "-movflags", "+empty_moov", "-frag_duration", "100000", "-f", "mp4", "-")
                 assert run(*wd, "-i", "pipe:0", *extract, data=wire) == expected, (codec, offset)
 
+            # Omitting movie edits exposes the coded priming. A later track
+            # starts at zero and its first packet spans the original delay.
+            if codec in ("aac", "mp3"):
+                for opts in ([], ["-movflags", "+empty_moov", "-frag_duration", "100000"],
+                             ["-frag_duration", "100000"]):
+                    receipts = []
+                    for tool in (ff, wd):
+                        run(*tool, "-i", delayed, "-map", "0", "-c", "copy",
+                            "-use_editlist", "0", *opts, output)
+                        moov = dict(boxes(output.read_bytes()))[b"moov"]
+                        assert all(b"edts" not in dict(boxes(body))
+                                   for kind, body in boxes(moov) if kind == b"trak")
+                        report = json.loads(run(fp, "-v", "error", "-show_packets",
+                                                "-show_data_hash", "sha256", "-of", "json", output))
+                        receipts.append(([[p[k] for k in ("stream_index", "pts", "dts", "duration", "data_hash")]
+                                          for p in report["packets"]], run(*ff, "-i", output, *extract)))
+                    # Physical interleaving can differ between writers.
+                    assert sorted(receipts[0][0]) == sorted(receipts[1][0])
+                    assert receipts[0][1] == receipts[1][1]
         # A complete delayed index declares its media extent in mdhd.
         # Dropping the last whole moof/mdat must fail even with intact packets.
         last = wire.rindex(b"moof") - 4
