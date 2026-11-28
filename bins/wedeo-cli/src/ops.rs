@@ -2292,6 +2292,7 @@ fn build_transcode_graph(
     let pool = BufferPool::new();
 
     let trim_clip = build_clip_range_from_sec(req.start_sec, req.duration_sec)?;
+    let mut clipped_copy = false;
 
     let explicit = crate::stream_map::resolve(&req.stream_maps, [&in_hdr])?;
     let automatic = explicit.is_none()
@@ -2345,6 +2346,9 @@ fn build_transcode_graph(
         } else {
             trim_clip
         };
+        let ffmpeg_output_clip = req.ffmpeg_input_clock.is_some()
+            && src.input_clip.is_none()
+            && req.output_audio_clip.is_some();
         match in_track.params.media_type() {
             MediaType::Video => {
                 if req.no_video {
@@ -2362,7 +2366,7 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
-                    let out_track = copied_track(in_track, out_id, src.format, &out_fmt);
+                    let mut out_track = copied_track(in_track, out_id, src.format, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2373,10 +2377,8 @@ fn build_transcode_graph(
                     );
                     remap.max_packets = req.frames_video;
                     if let Some(clip) = trim_clip {
-                        remap.trim = Some((clip, true));
-                        if clip.start.get().unwrap_or(0) > 0 {
-                            remap.wait_for_keyframe = true;
-                        }
+                        clipped_copy |= ffmpeg_output_clip;
+                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -2547,7 +2549,7 @@ fn build_transcode_graph(
                         .get(&in_track.id.0)
                         .map_or((in_track, n_demux, in_port), |(t, n, p)| (t, *n, *p));
                     let in_pkt_contract = packet_contract_from_track(in_track);
-                    let out_track = copied_track(in_track, out_id, src.format, &out_fmt);
+                    let mut out_track = copied_track(in_track, out_id, src.format, &out_fmt);
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2558,7 +2560,8 @@ fn build_transcode_graph(
                     );
                     remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
                     if let Some(clip) = trim_clip {
-                        remap.trim = Some((clip, true));
+                        clipped_copy |= ffmpeg_output_clip;
+                        remap.clip_copy(clip, &mut out_track, ffmpeg_output_clip, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -3075,7 +3078,13 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink)?;
+    let muxer = configured_muxer(
+        muxer_factory,
+        &out_fmt,
+        &req.codec_options,
+        sink,
+        clipped_copy,
+    )?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
@@ -3733,6 +3742,7 @@ fn configured_muxer(
     out_fmt: &str,
     options: &[(String, String)],
     sink: Box<dyn ByteSink>,
+    clipped_copy: bool,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
     if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
@@ -3751,10 +3761,14 @@ fn configured_muxer(
         wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)
     } else if out_fmt == "mp3" {
         wedeo::codecs::symphonia::mp3::create_muxer(sink, options)
-    } else if matches!(out_fmt, "mp4" | "mov")
-        && let Some(policy) = wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?
-    {
-        Ok(Box::new(policy.open(sink, out_fmt == "mov")))
+    } else if matches!(out_fmt, "mp4" | "mov") {
+        let policy =
+            wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?.unwrap_or_default();
+        let mut muxer = policy.open(sink, out_fmt == "mov");
+        if clipped_copy {
+            muxer.clipped_stream_copy();
+        }
+        Ok(Box::new(muxer))
     } else {
         factory.create(sink)
     }
@@ -3934,7 +3948,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     } else {
         Box::new(FileSink::create(&req.output)?)
     };
-    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink)?;
+    let muxer = configured_muxer(muxer_factory, &out_fmt, &req.codec_options, sink, false)?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
     for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {
@@ -4305,6 +4319,90 @@ fn apply_ogg_stream_tags(
     Ok(())
 }
 
+/// FFmpeg's output stream-copy gate uses estimated DTS on the edited movie
+/// clock. Only the first packet needs to meet the in-point and keyframe gate.
+struct CopyWindow {
+    clip: wedeo::graph::ClipRange,
+    explicit_start: bool,
+    video: bool,
+    require_keyframe: bool,
+    shift: i64,
+    time_base: Rational,
+    next_dts: Timestamp,
+    ended: bool,
+    last_output: Timestamp,
+}
+impl CopyWindow {
+    fn select(&mut self, pkt: &mut Packet, started: bool) -> Result<bool> {
+        if self.ended {
+            return Ok(false);
+        }
+        let tb = pkt.time_base;
+        let shift = rescale_q(self.shift, self.time_base, tb);
+        let raw = pkt.dts.get().or(pkt.pts.get()).unwrap_or_else(|| {
+            self.next_dts
+                .rescale(self.time_base, tb, wedeo::core::Rounding::NearInf)
+                .get()
+                .unwrap_or(0)
+        });
+        self.next_dts = Timestamp::new(raw.saturating_add(pkt.duration)).rescale(
+            tb,
+            self.time_base,
+            wedeo::core::Rounding::NearInf,
+        );
+        let dts = raw.saturating_add(shift);
+        let t = rescale_q(dts, tb, self.clip.time_base);
+        if t >= self.clip.end.raw() {
+            self.ended = true;
+            return Ok(false);
+        }
+        if !started
+            && (self.explicit_start && t < self.clip.start.raw()
+                || self.require_keyframe && !pkt.flags.contains(PacketFlags::KEY))
+        {
+            if pkt
+                .side_data
+                .iter()
+                .any(|s| matches!(s, wedeo::SideData::OggLink { .. }))
+            {
+                return Err(Error::unsupported(
+                    "packet_remap",
+                    "packet-copy trim starts in a replacement Ogg link; encode the selected audio",
+                ));
+            }
+            return Ok(false);
+        }
+        let origin = rescale_q(self.clip.start.raw(), self.clip.time_base, tb);
+        let pts = if self.video {
+            pkt.pts.get().unwrap_or(raw).saturating_add(shift)
+        } else {
+            dts
+        };
+        pkt.pts = Timestamp::new(pts.saturating_sub(origin));
+        pkt.dts = Timestamp::new(dts.saturating_sub(origin));
+        // Replayed edit preroll may run backwards. ffmpeg_mux advances
+        // nonmonotonic DTS by one output tick after making the cut.
+        if let Some(last) = self
+            .last_output
+            .rescale(self.time_base, tb, wedeo::core::Rounding::NearInf)
+            .get()
+            && pkt.dts.raw() <= last
+        {
+            let next = last
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid_data("copy clip", "DTS overflow"))?;
+            if pkt.pts.raw() >= pkt.dts.raw() {
+                pkt.pts = Timestamp::new(pkt.pts.raw().max(next));
+            }
+            pkt.dts = Timestamp::new(next);
+        }
+        self.last_output = pkt
+            .dts
+            .rescale(tb, self.time_base, wedeo::core::Rounding::NearInf);
+        Ok(true)
+    }
+}
+
 /// Remaps `pkt.track_id` (fixing `-vn` / `-an` / multi-input stream-index mismatch),
 /// optionally limits packet count, and optionally filters/shifts packet timestamps.
 struct PacketTransformNode {
@@ -4316,6 +4414,7 @@ struct PacketTransformNode {
     max_packets: Option<u64>,
     sent_packets: u64,
     trim: Option<(wedeo::graph::ClipRange, bool)>,
+    output_window: Option<CopyWindow>,
     wait_for_keyframe: bool,
     seen_keyframe: bool,
     /// Compressed packets since the most recent keyframe before `clip.start`,
@@ -4341,10 +4440,53 @@ impl PacketTransformNode {
             max_packets: None,
             sent_packets: 0,
             trim: None,
+            output_window: None,
             wait_for_keyframe: false,
             seen_keyframe: false,
             pre_gop: Vec::new(),
             in_clip_pre_kf: Vec::new(),
+        }
+    }
+    fn clip_copy(
+        &mut self,
+        clip: wedeo::graph::ClipRange,
+        track: &mut TrackDescriptor,
+        ffmpeg: bool,
+        req: &TranscodeReq,
+    ) {
+        self.trim = Some((clip, true));
+        let video = track.params.video().is_some();
+        if ffmpeg {
+            let shift = track
+                .single_media_edit()
+                .map_or(0, |(delay, e)| delay.saturating_sub(e.media_time.raw()));
+            self.output_window = Some(CopyWindow {
+                clip,
+                explicit_start: req.start_sec.is_some(),
+                require_keyframe: video
+                    && !req
+                        .codec_options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "copyinkf:v")
+                        .is_some_and(|(_, v)| v == "1"),
+                video,
+                shift,
+                time_base: track.time_base,
+                next_dts: Timestamp::NONE,
+                last_output: Timestamp::NONE,
+                ended: false,
+            });
+            // The selected packets now carry presentation timestamps. The
+            // original whole-file edits and declared duration cannot be replayed.
+            track.edit_list.clear();
+            track.set_indexed_gapless(None);
+            track.audio_extent = None;
+            track.duration = 0;
+            track.nb_frames = None;
+            track.start_time = Timestamp::NONE;
+        } else {
+            self.wait_for_keyframe = video && clip.start.raw() > 0;
         }
     }
 }
@@ -4406,7 +4548,11 @@ impl GraphNode for PacketTransformNode {
                 }
             }
         }
-        if let Some((clip, zero_based)) = self.trim {
+        if let Some(window) = &mut self.output_window {
+            if !window.select(&mut pkt, self.sent_packets > 0)? {
+                return Ok(Vec::new());
+            }
+        } else if let Some((clip, zero_based)) = self.trim {
             let ts = if pkt.pts.is_known() { pkt.pts } else { pkt.dts };
             if !ts.is_known() {
                 return Ok(Vec::new());

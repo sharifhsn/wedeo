@@ -110,6 +110,31 @@ def main():
                 out.setparams((1, 2, 48000, frames, "NONE", "not compressed"))
                 out.writeframes(b"".join(struct.pack("<h", (n * (13+i)) % 21113 - 10000) for n in range(frames)))
             inputs += ["-i", wav]
+        # Output stream-copy cuts select the first packet on the movie clock.
+        # On the A/V fixture there is no new video keyframe in this interval.
+        mp3 = root / "seek.mp4"
+        run(*wd, "-i", inputs[1], "-c:a", "mp3", mp3)
+        video = Path(__file__).resolve().parents[1] / "web/samples/h264_aac_320x240.mp4"
+        for src in (mp3, video):
+            for flags in ([], ["-use_editlist", "0"]):
+                results = []
+                for tool in (ff, wd):
+                    dest = root / "cut.mp4"
+                    run(*tool, "-i", src, "-ss", "0.025", "-t", "0.1", "-map", "0",
+                        "-c", "copy", *flags, dest)
+                    results.append(presentation(dest))
+                assert len(results[0]) == 1 and results[0] == results[1], (src, flags)
+        # Explicitly include initial non-keyframes on the copied video stream.
+        receipts = []
+        for tool in (ff, wd):
+            dest = root / "nonkey.mp4"
+            run(*tool, "-i", video, "-ss", "0.025", "-t", "0.2", "-map", "0",
+                "-c", "copy", "-copyinkf", "-use_editlist", "0", dest)
+            report = json.loads(run(probe, "-v", "error", "-show_packets", "-show_data_hash", "sha256",
+                                    "-show_entries", "packet=stream_index,pts,dts,duration,data_hash", "-of", "json", dest))
+            receipts.append(sorted((p["stream_index"], p["pts"], p["dts"], p["duration"], p["data_hash"])
+                                   for p in report["packets"]))
+        assert receipts[0] == receipts[1] and {p[0] for p in receipts[0]} == {0, 1}
         left, right = "[0:a]asetpts=PTS+0.112/TB[l]", "[1:a]asetpts=PTS+0.037/TB[r]"
         generated = {}
         for fmt, codec in [("matroska", "pcm_s16le"), ("matroska", "aac"), ("mp4", "flac"),

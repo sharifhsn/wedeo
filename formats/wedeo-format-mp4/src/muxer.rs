@@ -50,7 +50,8 @@ pub struct TrackState {
     initial_audio_padding: u32,
     first_dts: Option<i64>,
     last_dts: Option<i64>,
-    video_end_pts: Option<i64>,
+    end_pts: Option<i64>,
+    edit_end_pts: Option<i64>,
     trailing_media_ticks: i64,
 
     pub extradata: Vec<u8>,
@@ -163,6 +164,7 @@ pub struct Mp4Muxer {
     // Fragmented MP4 state
     frag_seq: u32,
     pending_moov: bool,
+    clipped_copy: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
     frag_tracks: Vec<FragmentTrackData<FragmentPayload>>,
@@ -191,6 +193,7 @@ impl Mp4Muxer {
             mdat_bytes: 0,
             frag_seq: 0,
             pending_moov: false,
+            clipped_copy: false,
             initial_index: false,
             fragment_origin: None,
             frag_tracks: Vec::new(),
@@ -206,6 +209,15 @@ impl Mp4Muxer {
         muxer.quicktime = quicktime;
         muxer.fragmented = fragmented;
         muxer
+    }
+
+    /// A clipped stream-copy supplies already projected packet timestamps.
+    /// movenc omits empty classic tracks and normalizes ordinary fragment origins.
+    pub fn clipped_stream_copy(&mut self) {
+        self.clipped_copy = true;
+        if self.fragmented && !self.policy.separate_origins {
+            self.policy.omit_edits = true;
+        }
     }
 
     fn find_track(&self, track_id: TrackId) -> Option<usize> {
@@ -401,6 +413,7 @@ impl Mp4Muxer {
             self.fragmented,
             &self.metadata,
             &self.chapters,
+            self.clipped_copy,
         );
         let mut moov_size = trial_moov.len() as u64;
 
@@ -416,6 +429,7 @@ impl Mp4Muxer {
                 self.fragmented,
                 &self.metadata,
                 &self.chapters,
+                self.clipped_copy,
             );
             let new_size = moov.len() as u64;
             if new_size == moov_size || iter == 1 {
@@ -477,11 +491,14 @@ impl Mp4Muxer {
         // movenc chooses a common movie tick from the output stream time
         // bases. A fixed millisecond edit can remove real audio samples.
         let common = header.tracks.iter().try_fold(1u64, |common, track| {
-            let den = if (self.fragmented && track.indexed_gapless().is_some())
+            let den = if self.clipped_copy && track.time_base.is_valid() {
+                track.time_base.den as u64
+            } else if (self.fragmented && track.indexed_gapless().is_some())
                 || matches!(
                     track.codec_id,
                     CodecId::Mp2 | CodecId::Mp3 | CodecId::Eac3 | CodecId::Vorbis
-                ) {
+                )
+            {
                 u64::from(compute_timescale(track))
             } else if track.time_base.is_valid() {
                 track.time_base.den as u64
@@ -682,7 +699,8 @@ impl Mp4Muxer {
                     }),
                 first_dts: None,
                 last_dts: None,
-                video_end_pts: None,
+                end_pts: None,
+                edit_end_pts: None,
                 trailing_media_ticks: 0,
                 sample_count: 0,
                 sample_sizes: Vec::new(),
@@ -784,6 +802,7 @@ impl Mp4Muxer {
             true,
             &self.metadata,
             &self.chapters,
+            self.clipped_copy,
         );
         self.sink
             .write_all(&moov)
@@ -975,15 +994,13 @@ impl Mp4Muxer {
             }
         }
         if samples > 0
-            && let (Some(ts), Some(last)) = (input_dts, track.last_dts)
+            && let Some(ts) = input_dts
+            && let Some(expected) = track
+                .last_dts
+                .map(|last| last.saturating_add(samples))
+                .or_else(|| self.clipped_copy.then_some(0))
         {
-            dts = wedeo_core::time::audio_sample_clock(
-                ts,
-                pkt.time_base,
-                track_tb,
-                dts,
-                last.saturating_add(samples),
-            );
+            dts = wedeo_core::time::audio_sample_clock(ts, pkt.time_base, track_tb, dts, expected);
         }
         // A repeated MOV edit can replay audio preroll at an earlier DTS. In
         // an output with no edits, ffmpeg_mux advances the replay by one tick.
@@ -1214,11 +1231,15 @@ impl Mp4Muxer {
             duration
         };
         let timed_video = track.media_type == MediaType::Video && input_dts.is_some();
-        if timed_video {
+        if timed_video || self.clipped_copy && track.media_type == MediaType::Audio {
             let end = dts
                 .saturating_add(i64::from(cts_offset))
-                .saturating_add(i64::from(duration));
-            track.video_end_pts = Some(track.video_end_pts.map_or(end, |old| old.max(end)));
+                .saturating_add(i64::from(duration))
+                .saturating_sub(track.trailing_media_ticks);
+            track.end_pts = Some(track.end_pts.map_or(end, |old| old.max(end)));
+            if !self.clipped_copy || !pkt.flags.contains(PacketFlags::DISCARD) {
+                track.edit_end_pts = track.end_pts;
+            }
         }
         if timed_video
             || pcm_frames.is_some()
@@ -1493,7 +1514,10 @@ impl Mp4Muxer {
             }
             if let Some(start) = track.first_dts
                 && !self.policy.omit_edits
-                && (start != 0 || track.trailing_media_ticks > 0)
+                && (start != 0
+                    || track.trailing_media_ticks > 0
+                    || track.edit_end_pts != track.end_pts
+                    || self.clipped_copy && track.has_cts)
                 && track.edit_list.is_empty()
             {
                 let media_tb = Rational::new(1, track.timescale as i32);
@@ -1516,7 +1540,7 @@ impl Mp4Muxer {
                 };
                 // mov_write_edts_tag bases the leading empty edit on the first
                 // picture's presentation time. Its media edit retains decoder preroll.
-                let presented = if let Some(end) = track.video_end_pts {
+                let presented = if let Some(end) = track.edit_end_pts {
                     end.saturating_sub(first_pts).saturating_add(rescale_q(
                         delay.min(0),
                         movie_tb,

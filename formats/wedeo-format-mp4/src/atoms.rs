@@ -93,6 +93,7 @@ pub fn write_moov(
     fragmented: bool,
     metadata: &[(String, String)],
     chapters: &[Chapter],
+    omit_empty_tracks: bool,
 ) -> Vec<u8> {
     let duration_in_movie = |t: &TrackState| {
         if t.sample_count == 0 && (tracks.len() != 1 || t.indexed_gapless.is_none()) {
@@ -119,6 +120,9 @@ pub fn write_moov(
     // would discard audible samples from the middle of a live movie.
     let tag_gapless = !fragmented || tracks.iter().all(|t| t.sample_count == 0);
     for (i, track) in tracks.iter().enumerate() {
+        if omit_empty_tracks && !fragmented && track.sample_count == 0 {
+            continue;
+        }
         let track_id = i as u32 + 1;
         let track_duration_movie = duration_in_movie(track);
         let trak = write_trak(

@@ -1,7 +1,7 @@
 //! FFmpeg MOV fragment cutting rules (movenc.c). Durations are microseconds
 //! at the output stream clock; size limits count compressed media bytes.
 use super::Mp4Muxer;
-use wedeo_core::{ByteSink, Error, Rational, Result, rescale_q};
+use wedeo_core::{ByteSink, Error, Rational, Result, Rounding, rescale_q_rnd};
 
 #[derive(Default, Clone, Copy)]
 pub struct FragmentPolicy {
@@ -113,8 +113,12 @@ impl FragmentPolicy {
         let Some((at, clock)) = origin.filter(|_| !self.separate_origins) else {
             return Ok(0);
         };
-        u32::try_from(first.saturating_sub(rescale_q(at, clock, tb)).max(0))
-            .map_err(|_| Error::invalid_data("mp4", "initial sample delay exceeds 32-bit duration"))
+        u32::try_from(
+            first
+                .saturating_sub(rescale_q_rnd(at, clock, tb, Rounding::Down, false))
+                .max(0),
+        )
+        .map_err(|_| Error::invalid_data("mp4", "initial sample delay exceeds 32-bit duration"))
     }
 
     pub(super) fn indexed_first(self) -> bool {

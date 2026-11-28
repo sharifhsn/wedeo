@@ -130,7 +130,13 @@ pub fn parse_ffmpeg_args(args: &[String]) -> Result<FfmpegAction> {
             // Common boolean (0-arg) flags passed by yt-dlp / FFmpeg scripts.
             "-hide_banner" | "-nostdin" | "-sn" | "-dn" | "-ignore_unknown" | "-stats"
             | "-nostats" | "-shortest" | "-fix_sub_duration" | "-bitexact" | "-accurate_seek"
-            | "-noaccurate_seek" | "-copyinkf" | "-re" => {}
+            | "-noaccurate_seek" | "-re" => {}
+            "-copyinkf" | "-copyinkf:v" | "-nocopyinkf" | "-nocopyinkf:v" => {
+                codec_options.push((
+                    "copyinkf:v".into(),
+                    u8::from(arg.starts_with("-copy")).to_string(),
+                ));
+            }
             flag if flag.starts_with('-')
                 && matches!(
                     flag.trim_start_matches('-').split(':').next(),
