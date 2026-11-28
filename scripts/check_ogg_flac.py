@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import random
 from pathlib import Path
 import struct
 import subprocess
@@ -116,6 +117,24 @@ def main():
         run(*wd, "-i", master, "-c:a", "flac", "-strict", "experimental",
             "-bits_per_raw_sample", "32", "-f", "ogg", copy)
         assert run(*ff, "-i", copy, "-f", "s32le", "-") == edit_pcm[257*frame_bytes:(257+4096)*frame_bytes]
+        # A 32768-sample stereo noise packet spans multiple Ogg pages.
+        # A seek into its continuation must recover the preceding complete frame.
+        continued = root / "continued.oga"
+        raw = random.Random(73).randbytes(4 * (48000 * 6 + 327))
+        run(*ff, "-f", "s16le", "-ar", "48000", "-ac", "2", "-i", "pipe:0", "-c:a", "flac",
+            "-compression_level", "0", "-frame_size", "32768", "-strict", "experimental",
+            "-f", "ogg", continued, data=raw)
+        wire = continued.read_bytes()
+        assert any(wire[pos + 5] & 1 for pos, _, _ in page_offsets(wire))
+        cut = ["-ss", "0.73", "-i", continued, "-t", "0.15", "-c", "copy"]
+        actual, expected = root / "actual.mp4", root / "expected.mp4"
+        run(*wd, *cut, actual)
+        run(*ff, *cut, expected)
+        fields = ["-show_packets", "-show_entries", "packet=pts,dts,duration,data_hash",
+                  "-show_data_hash", "sha256", "-of", "json"]
+        assert run(*probe, *fields, actual) == run(*probe, *fields, expected)
+        pcm = run(*ff, "-threads", "1", "-i", expected, "-f", "s16le", "-")
+        assert pcm and run(*wd, "-i", actual, "-f", "s16le", "-") == pcm
         # Mark an output stream after mapping, including an override and deletion.
         run(*wd, "-i", movie, "-c", "copy", "-metadata:s:a", "language=deu",
             "-metadata:s:0", "language=fra", "-metadata:s:a:0", "title=", copy)

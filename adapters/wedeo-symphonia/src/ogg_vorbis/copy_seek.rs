@@ -83,14 +83,9 @@ impl Reader {
         if tick <= low.pts {
             return Ok(true);
         }
-        let resume = self.src.tell();
-        let Some(anchor) = find_flac_anchor(&mut self.src, size, serial, low, tick)? else {
+        let Some(anchor) = self.find_flac_anchor(size, serial, low, tick)? else {
             return Ok(false);
         };
-        if anchor.pos == low.pos {
-            self.src.seek_abs(resume).map_err(bad)?;
-            return Ok(true);
-        }
         self.src.seek_abs(anchor.pos).map_err(bad)?;
         self.reset_at_page(serial, anchor.pts);
         Ok(true)
@@ -103,94 +98,116 @@ struct Anchor {
     pts: i64,
 }
 
-// A FLAC page's granule dates the first frame on the following page. From
-// an arbitrary byte offset a demuxer must finish one page to learn that PTS.
-// Bound the lookahead to two maximum-sized pages and the following header.
 const PAGE_MAX: u64 = 27 + 255 + 255 * 255;
 
-fn probe(
-    src: &mut BufByteSource,
-    start: u64,
-    size: u64,
-    serial: u32,
-    tail: bool,
-) -> Result<Option<Anchor>> {
-    src.seek_abs(start).map_err(bad)?;
-    let mut bytes = vec![0; (size - start).min(2 * PAGE_MAX + 27) as usize];
-    src.read_exact(&mut bytes).map_err(bad)?;
-    let mut at = 0;
-    while let Some(offset) = bytes[at..].windows(5).position(|w| w == b"OggS\0") {
-        at += offset;
-        let page = &bytes[at..];
-        let Some(n) = checked_page_size(page) else {
-            at += 1;
-            continue;
+impl Reader {
+    // From the middle of a page, locate the next complete CRC-checked page.
+    // Two maximum page lengths cover the suffix and the next complete page.
+    fn capture(&mut self, start: u64, size: u64, serial: u32) -> Result<Option<u64>> {
+        self.src.seek_abs(start).map_err(bad)?;
+        let mut bytes = vec![0; (size - start).min(2 * PAGE_MAX) as usize];
+        self.src.read_exact(&mut bytes).map_err(bad)?;
+        Ok(bytes.windows(5).enumerate().find_map(|(at, magic)| {
+            let page = &bytes[at..];
+            (magic == b"OggS\0"
+                && page.get(14..18) == Some(&serial.to_le_bytes())
+                && checked_page_size(page).is_some())
+            .then_some(start + at as u64)
+        }))
+    }
+
+    // In Ogg FLAC the last completed packet on a page supplies the timestamp
+    // for the next packet. Replay the same lacing and continuation state as
+    // normal demuxing, including packets which span several maximum-size pages.
+    fn flac_probe(
+        &mut self,
+        start: u64,
+        size: u64,
+        serial: u32,
+        first: Anchor,
+        last: bool,
+    ) -> Result<Option<Anchor>> {
+        let offset = if start <= first.pos {
+            first.pos
+        } else if let Some(pos) = self.capture(start, size, serial)? {
+            pos
+        } else {
+            return Ok(None);
         };
-        let next = page.get(n..n + 27);
-        if page[14..18] == serial.to_le_bytes()
-            && let Some(next) = next
-            && &next[..5] == b"OggS\0"
-            && next[14..18] == serial.to_le_bytes()
-            && (!tail || next[5] & 4 != 0)
-        {
-            let pts = i64::from_le_bytes(page[6..14].try_into().unwrap());
-            // Continued packets and empty pages need the regular packet reader.
-            if pts < 0 || next[5] & 3 != 0 || next[26] == 0 {
+        self.src.seek_abs(offset).map_err(bad)?;
+        self.reset_at_page(serial, 0);
+        let mut pts = (offset == first.pos).then_some(first.pts);
+        let mut found = None;
+        while let RecvStatus::Ready(pkt) = self.read_packet()? {
+            if let (Some(pts), Some(pos)) = (pts.take(), pkt.pos) {
+                found = Some(Anchor { pos, pts });
+                if !last {
+                    break;
+                }
+            }
+            pts = pkt.side_data.iter().find_map(|side| match side {
+                SideData::OggPage {
+                    end_granule: Some(gp),
+                } => i64::try_from(*gp).ok(),
+                _ => None,
+            });
+        }
+        Ok(found)
+    }
+
+    // ff_gen_search interpolates byte positions and bisects when a probe
+    // repeats the upper bound. This can retain a whole extra page of preroll.
+    fn find_flac_anchor(
+        &mut self,
+        size: u64,
+        serial: u32,
+        first: Anchor,
+        tick: i64,
+    ) -> Result<Option<Anchor>> {
+        let mut low = first;
+        let mut span = PAGE_MAX * 2;
+        let mut high = loop {
+            let start = size.saturating_sub(span).max(first.pos);
+            if let Some(hit) = self.flac_probe(start, size, serial, first, true)? {
+                break hit;
+            }
+            if start == first.pos {
                 return Ok(None);
             }
-            return Ok(Some(Anchor {
-                pos: start + (at + n) as u64,
-                pts,
-            }));
-        }
-        at += n;
-    }
-    Ok(None)
-}
-
-// ff_gen_search interpolates byte positions and bisects when a probe repeats
-// the upper bound. Its FLAC result can include a whole extra page of preroll.
-fn find_flac_anchor(
-    src: &mut BufByteSource,
-    size: u64,
-    serial: u32,
-    mut low: Anchor,
-    tick: i64,
-) -> Result<Option<Anchor>> {
-    let Some(mut high) = probe(src, size.saturating_sub(2 * PAGE_MAX), size, serial, true)? else {
-        return Ok(None);
-    };
-    if high.pts <= tick {
-        return Ok(Some(high));
-    }
-    let mut limit = high.pos;
-    let mut repeats = 0;
-    while low.pos < limit && low.pts < tick && tick < high.pts {
-        let start = match repeats {
-            0 => {
-                let span = i128::from(high.pts) - i128::from(low.pts);
-                let ratio =
-                    (i128::from(tick) - i128::from(low.pts)) * i128::from(high.pos - low.pos);
-                (low.pos + ((ratio + span / 2) / span) as u64).saturating_sub(high.pos - limit)
-            }
-            1 => low.pos.midpoint(limit),
-            _ => low.pos,
-        }
-        .clamp(low.pos + 1, limit);
-        let Some(hit) = probe(src, start, size, serial, false)? else {
-            return Ok(None);
+            span = span.saturating_mul(2);
         };
-        if hit.pos <= low.pos || hit.pos > high.pos || hit.pts < low.pts || hit.pts > high.pts {
-            return Ok(None);
+        if high.pts <= tick {
+            return Ok(Some(high));
         }
-        repeats = if hit.pos == high.pos { repeats + 1 } else { 0 };
-        if tick <= hit.pts {
-            limit = start - 1;
-            high = hit;
+        let mut limit = high.pos;
+        let mut repeats = 0;
+        while low.pos < limit && low.pts < tick && tick < high.pts {
+            let start = match repeats {
+                0 => {
+                    let span = i128::from(high.pts) - i128::from(low.pts);
+                    let ratio =
+                        (i128::from(tick) - i128::from(low.pts)) * i128::from(high.pos - low.pos);
+                    (low.pos + ((ratio + span / 2) / span) as u64).saturating_sub(high.pos - limit)
+                }
+                1 => low.pos.midpoint(limit),
+                _ => low.pos,
+            }
+            .clamp(low.pos + 1, limit);
+            let Some(hit) = self.flac_probe(start, size, serial, first, false)? else {
+                return Ok(None);
+            };
+            if hit.pos <= low.pos || hit.pos > high.pos || hit.pts < low.pts || hit.pts > high.pts {
+                return Ok(None);
+            }
+            repeats = if hit.pos == high.pos { repeats + 1 } else { 0 };
+            if tick <= hit.pts {
+                limit = start - 1;
+                high = hit;
+            }
+            if tick >= hit.pts {
+                low = hit;
+            }
         }
-        if tick >= hit.pts {
-            low = hit;
-        }
+        Ok(Some(low))
     }
-    Ok(Some(low))
 }
