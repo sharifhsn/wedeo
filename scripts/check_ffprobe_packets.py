@@ -54,7 +54,7 @@ def main():
         failures = []
         for tool, name in ((ff, "oracle"), ([args.wedeo.resolve(), "ffmpeg"], "native")):
             dest = d / (name + ".mp4")
-            run(tool, "-i", lace, "-c", "copy", dest)
+            run(tool, "-itsoffset", "-0.217", "-i", lace, "-c", "copy", "-avoid_negative_ts", "make_zero", dest)
             copies.append(json.loads(run(probes[0], *record, "-of", "json", dest))["packets"])
             bad = subprocess.run([*tool, "-y", "-xerror", "-i", lace, "-c", "copy", dest],
                                  capture_output=True, timeout=20)

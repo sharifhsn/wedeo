@@ -1148,15 +1148,12 @@ impl Mp4Muxer {
             }
         };
 
-        let mut dts = match pkt.dts.get() {
-            Some(d) => rescale_ts(d),
-            None => match pkt.pts.get() {
-                Some(p) => rescale_ts(p),
-                None if self.tracks[track_idx].packet_clock_copy => {
-                    self.tracks[track_idx].last_dts.unwrap_or(0)
-                }
-                None => self.tracks[track_idx].next_dts,
-            },
+        let input_dts = pkt.dts.get().or(pkt.pts.get());
+        let state = &self.tracks[track_idx];
+        let mut dts = match input_dts {
+            Some(ts) => rescale_ts(ts),
+            None if state.packet_clock_copy => state.last_dts.unwrap_or(0),
+            None => state.next_dts,
         };
         let cts_offset = pkt
             .pts
@@ -1164,7 +1161,11 @@ impl Mp4Muxer {
             .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
         let track = &mut self.tracks[track_idx];
         let presentation_shift = if track.project_edit && !self.policy.omit_edits {
-            dts = dts.saturating_add(track.presentation_shift);
+            // A fallback from the preceding output timestamp is already on
+            // the shifted clock, including when an audio lace has no DTS.
+            if input_dts.is_some() || track.first_dts.is_none() {
+                dts = dts.saturating_add(track.presentation_shift);
+            }
             0
         } else {
             track.presentation_shift
@@ -1180,7 +1181,6 @@ impl Mp4Muxer {
         let flush_packet = mp3_encoder_clock && pkt.duration == 0
             && pkt.side_data.iter().any(|s|matches!(s,wedeo_core::SideData::SampleTrim{skip_end,..} if *skip_end==track.audio_frame_samples && *skip_end>0));
         let samples = i64::from(track.audio_frame_samples);
-        let input_dts = pkt.dts.get().or(pkt.pts.get());
         let vorbis_frames = track
             .vorbis
             .as_mut()
