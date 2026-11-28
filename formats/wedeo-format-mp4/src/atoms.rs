@@ -913,7 +913,16 @@ fn write_audio_header(track: &TrackState, sample_size: u16) -> Vec<u8> {
     c.extend_from_slice(&sample_size.to_be_bytes());
     c.extend_from_slice(&0u16.to_be_bytes());
     c.extend_from_slice(&0u16.to_be_bytes());
-    c.extend_from_slice(&(track.sample_rate.min(65535) << 16).to_be_bytes());
+    // mov_write_audio_tag halves ISO rates until they fit the 16.16 field.
+    // Readers use this base rate for edit discard before codec setup supplies
+    // the full sample rate. PCM also carries the full value in srat.
+    let mut rate = track.sample_rate;
+    if !track.quicktime {
+        while rate > u32::from(u16::MAX) {
+            rate >>= 1;
+        }
+    }
+    c.extend_from_slice(&(rate.min(u32::from(u16::MAX)) << 16).to_be_bytes());
     c
 }
 
@@ -1023,12 +1032,7 @@ fn write_pcm_audio_entry(track: &TrackState) -> Vec<u8> {
     {
         let mut c = write_audio_header(track, 16);
         if track.sample_rate > u32::from(u16::MAX) {
-            let mut base = track.sample_rate;
-            while base > u32::from(u16::MAX) {
-                base >>= 1;
-            }
             c[8..10].copy_from_slice(&1u16.to_be_bytes());
-            c[24..28].copy_from_slice(&(base << 16).to_be_bytes());
             c.extend_from_slice(&full_box(b"srat", 0, 0, &track.sample_rate.to_be_bytes()));
         }
         if let Some(layout) = &track.channel_layout

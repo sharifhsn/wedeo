@@ -1143,6 +1143,15 @@ impl Mp4Muxer {
         } else {
             duration
         };
+        // For Ogg Opus and Vorbis, movenc receives a variable frame size.
+        // On a clipped copy it stores the reported packet duration, including
+        // the shortened final Opus packet, without applying skip_end again.
+        let ogg_copy_duration = self.clipped_copy
+            && matches!(track.codec_id, CodecId::Opus | CodecId::Vorbis)
+            && pkt
+                .side_data
+                .iter()
+                .any(|side| matches!(side, wedeo_core::SideData::OggPage { .. }));
         // movenc represents AAC and AC-3 tail padding in elst while stts and
         // mdhd measure whole coded syncframes. Keep incoming raw clock
         // rounding when the packet carries no end-discard information.
@@ -1155,7 +1164,7 @@ impl Mp4Muxer {
                 | CodecId::Mp3
                 | CodecId::Mp2
                 | CodecId::Eac3
-        ) && (!self.fragmented || self.policy.omit_edits)
+        ) && !ogg_copy_duration && (!self.fragmented || self.policy.omit_edits)
             // With a variable Opus window and a real container duration,
             // movenc keeps the reported final BlockDuration on stream-copy.
             && !(self.clipped_copy && track.codec_id == CodecId::Opus && pkt.duration > 0 && pkt.time_base != track_tb)

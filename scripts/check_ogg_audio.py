@@ -105,14 +105,21 @@ def main():
                 assert pcm(ref) == pcm(copied), (fmt, rate, mask, n)
         # Input-side copy starts from a physical Ogg page. Compare the
         # complete packet sequence and decoded sound, including its preroll.
-        source(wav, 16, 4, 48000 * 6 + 137, 48000)
-        for encoder, page_us, start in [
-            ("libopus", "200000", "0.4"),
-            ("libvorbis", "1000000", "5.65"),
-            ("flac", "1000000", "1.041"),
+        for encoder, rate, frames, options, start, output_seek in [
+            ("libopus", 48000, 288137, ["-page_duration", "200000"], "0.4", []),
+            ("libvorbis", 48000, 288137, [], "5.65", []),
+            ("flac", 48000, 288137, [], "1.041", []),
+            # End trim with variable Opus and Vorbis packet sizes.
+            ("libopus", 48000, 819360, ["-frame_duration", "5"], "17.023", []),
+            ("libvorbis", 44100, 708687, [], "16.023", []),
+            # A delayed single FLAC packet exposes the high-rate MP4 entry
+            # used by the reference demuxer to compute sample discard.
+            ("flac", 96000, 288137, [], "0.990", ["-ss", "0.05"]),
         ]:
-            run(*ff, "-i", wav, "-c:a", encoder, "-page_duration", page_us, "-f", "ogg", ref)
-            cut = ["-ss", start, "-i", ref, "-t", "0.15", "-map", "0:a", "-c", "copy", "-f", "mp4"]
+            source(wav, 16, 4, frames, rate)
+            run(*ff, "-i", wav, "-c:a", encoder, *options, "-f", "ogg", ref)
+            cut = ["-ss", start, "-i", ref, *output_seek, "-t", "0.15", "-map", "0:a",
+                   "-c", "copy", "-f", "mp4"]
             run(*ff, *cut, out)
             run(*wd, *cut, copied)
             expected = packets(out)
