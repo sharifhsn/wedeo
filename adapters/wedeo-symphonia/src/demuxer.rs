@@ -780,12 +780,14 @@ impl SymphoniaDemuxerFactory {
     pub(crate) fn open_report(
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
+        copy_seek: bool,
     ) -> Result<Box<dyn Demuxer>> {
         let reader = SymphoniaDemuxer::open(source, policy)?;
         if reader.elementary_mp3 {
             return Ok(Box::new(crate::mp3::PacketReader::new(
                 reader.reader.into_inner(),
                 reader.header,
+                copy_seek,
             )?));
         }
         Ok(Box::new(reader))
@@ -805,7 +807,7 @@ impl DemuxerFactory for SymphoniaDemuxerFactory {
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
-        Self::open_report(source, policy)
+        Self::open_report(source, policy, false)
     }
 
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {

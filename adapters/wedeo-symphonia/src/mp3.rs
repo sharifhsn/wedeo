@@ -710,13 +710,24 @@ impl DemuxerFactory for Input {
             65
         }
     }
+    fn open_for_packet_copy_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        if self.indexed {
+            super::demuxer::SymphoniaDemuxerFactory::open_report(source, policy, true)
+        } else {
+            self.open(source, policy)
+        }
+    }
     fn open_for_probe(
         &self,
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Box<dyn Demuxer>> {
         if self.indexed {
-            super::demuxer::SymphoniaDemuxerFactory::open_report(source, policy)
+            super::demuxer::SymphoniaDemuxerFactory::open_report(source, policy, false)
         } else {
             self.open(source, policy)
         }
@@ -732,26 +743,95 @@ impl DemuxerFactory for Input {
 /// Symphonia locates the first audio byte after ID3/Xing/VBRI and supplies the
 /// gapless metadata. Read Layer III frames at that cursor to expose file positions.
 pub(crate) struct PacketReader {
+    pending: Option<Packet>,
+    sample_rate: u32,
     source: BufByteSource,
     start_offset: u64,
     header: ContainerHeader,
     health: StreamHealth,
     samples: i64,
-    samples_to_keep: Option<i64>,
+    samples_to_keep: Option<(i64, i64)>,
     skip: u32,
 }
 
-struct ProbedStream(symphonia::core::io::MediaSourceStream);
+struct ProbedStream(symphonia::core::io::MediaSourceStream, u64);
 impl std::io::Read for ProbedStream {
     fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
         std::io::Read::read(&mut self.0, dst)
     }
 }
-impl ByteSource for ProbedStream {}
+impl ByteSource for ProbedStream {
+    fn is_seekable(&self) -> bool {
+        symphonia::core::io::MediaSource::is_seekable(&self.0)
+    }
+    fn size_hint(&self) -> Option<u64> {
+        symphonia::core::io::MediaSource::byte_len(&self.0)?.checked_sub(self.1)
+    }
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        use std::io::{ErrorKind, Seek};
+        let physical = match from {
+            SeekFrom::Start(n) => {
+                SeekFrom::Start(n.checked_add(self.1).ok_or(ErrorKind::InvalidInput)?)
+            }
+            other => other,
+        };
+        self.0
+            .seek(physical)?
+            .checked_sub(self.1)
+            .ok_or(ErrorKind::InvalidInput.into())
+    }
+}
+/// mp3dec ignores the Xing frame count if a byte-size declaration describes
+/// only an earlier part of the input. Its AVIO size is also unknown on stdin.
+/// Inspect the bounded, already-buffered index frame without consuming audio.
+fn xing_extent_usable(source: &mut symphonia::core::io::MediaSourceStream) -> Result<bool> {
+    use symphonia::core::io::{MediaSource, ReadBytes, SeekBuffered};
+    let end = source.pos();
+    // The largest Layer III frame is 1441 bytes (including its padding byte).
+    let n = source.read_buffer_len().min(1441);
+    let start = source.seek_buffered(end - n as u64);
+    let mut index = vec![0; (end - start) as usize];
+    std::io::Read::read_exact(source, &mut index).map_err(|e| Error::io("mp3/index", &e))?;
+    for (i, raw) in index.windows(4).enumerate() {
+        let Ok(h) = FrameHeader::parse(raw.try_into().unwrap()) else {
+            continue;
+        };
+        if h.frame_size() != index.len() - i {
+            continue;
+        }
+        for at in [i + 4 + h.side_info_len(), i + 6 + h.side_info_len()] {
+            if !matches!(index.get(at..at + 4), Some(b"Xing" | b"Info")) {
+                continue;
+            }
+            let Some(bits) = index.get(at + 4..at + 8) else {
+                continue;
+            };
+            let flags = u32::from_be_bytes(bits.try_into().unwrap());
+            if flags & 2 == 0 {
+                return Ok(true);
+            }
+            let field = at + 8 + 4 * (flags & 1) as usize;
+            let Some(bytes) = index.get(field..field + 4) else {
+                continue;
+            };
+            let declared = u64::from(u32::from_be_bytes(bytes.try_into().unwrap()));
+            if declared == 0 {
+                return Ok(true);
+            }
+            let actual = source
+                .byte_len()
+                .map(|n| n.saturating_sub(start + i as u64 + 4));
+            return Ok(actual.is_some_and(|n| n <= declared.saturating_add(declared / 16)));
+        }
+    }
+    Ok(true)
+}
+
 impl PacketReader {
     pub(crate) fn new(
-        source: symphonia::core::io::MediaSourceStream,
+        mut source: symphonia::core::io::MediaSourceStream,
         mut header: ContainerHeader,
+        copy_seek: bool,
     ) -> Result<Self> {
         header.format_name = "mp3";
         let track = &mut header.tracks[0];
@@ -760,8 +840,13 @@ impl PacketReader {
             .audio()
             .ok_or_else(|| bad("missing audio parameters"))?;
         let skip = audio.initial_padding;
-        let samples_to_keep = (audio.trailing_padding > 0 && track.duration > 0)
-            .then_some(track.duration + i64::from(skip));
+        let sample_rate = audio.sample_rate;
+        let usable = !copy_seek || xing_extent_usable(&mut source)?;
+        let samples_to_keep = (usable && audio.trailing_padding > 0 && track.duration > 0)
+            .then_some((
+                track.duration + i64::from(skip),
+                i64::from(audio.trailing_padding),
+            ));
         let tb = Rational::new(1, 14_112_000);
         track.duration = rescale_q(track.duration, track.time_base, tb);
         track.start_time = Timestamp::new(rescale_q(i64::from(skip), track.time_base, tb));
@@ -771,7 +856,9 @@ impl PacketReader {
         let start_offset = symphonia::core::io::ReadBytes::pos(&source);
         Ok(Self {
             start_offset,
-            source: BufByteSource::new(Box::new(ProbedStream(source))),
+            pending: None,
+            sample_rate,
+            source: BufByteSource::new(Box::new(ProbedStream(source, start_offset))),
             header,
             health: StreamHealth::new(),
             samples: 0,
@@ -791,7 +878,33 @@ impl Demuxer for PacketReader {
     fn seek(&mut self, _: SeekTarget) -> Result<()> {
         Err(Error::not_seekable("mp3/probe", "sequential packet reader"))
     }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let tb = self.header.tracks[0].time_base;
+        let target = rescale_q(movie_us, TIME_BASE_Q, tb);
+        let cursor = self.pending.as_ref().map_or_else(
+            || rescale_q(self.samples, Rational::new(1, self.sample_rate as i32), tb),
+            |p| p.dts.raw(),
+        );
+        if self.samples != 0 && target < cursor {
+            if !self.source.is_seekable() {
+                return Ok(false);
+            }
+            self.source
+                .seek_abs(0)
+                .map_err(|e| Error::io("mp3/seek", &e))?;
+            self.samples = 0;
+            self.pending = None;
+        }
+        self.pending = super::raw_audio::copy_anchor(movie_us, || match self.read_packet()? {
+            RecvStatus::Ready(p) => Ok(Some(p)),
+            _ => Ok(None),
+        })?;
+        Ok(true)
+    }
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        if let Some(p) = self.pending.take() {
+            return Ok(RecvStatus::Ready(p));
+        }
         let Some((frame, mut pkt)) =
             super::raw_audio::read_frame::<FrameHeader>(&mut self.source, None)?
         else {
@@ -808,7 +921,8 @@ impl Demuxer for PacketReader {
         self.samples += spf;
         let skip_end = self
             .samples_to_keep
-            .map_or(0, |end| (self.samples - end).clamp(0, spf) as u32);
+            .filter(|(end, padding)| self.samples - spf < end.saturating_add(*padding))
+            .map_or(0, |(end, _)| (self.samples - end).clamp(0, spf) as u32);
         if skip_start != 0 || skip_end != 0 {
             pkt.side_data.push(SideData::SampleTrim {
                 skip_start,

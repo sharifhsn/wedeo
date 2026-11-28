@@ -53,6 +53,23 @@ def main():
                 for k in range(ch):
                     assert snr(x[k::ch], y[k::ch]) > 16, (fmt, rate, k)
                     assert snr(y[k::ch], native[k::ch]) > 88, (fmt, rate, k)
+        # A default input seek uses the coded MP3 index, including the
+        # Xing/LAME origin. Check real frame selection and both packet clocks.
+        source(wav, 16, 4, 144073, 48000)
+        for xing in ("0", "1"):
+            run(*ff, "-i", wav, "-c:a", "libmp3lame", "-q:a", "3",
+                "-write_xing", xing, "-f", "mp3", encoded)
+            for ss, length in (("0.025", "0.15"), ("2.91", "0.2")):
+                for path, data in ((encoded, None), ("pipe:0", encoded.read_bytes())):
+                    outputs = []
+                    for tool in (ff, wd):
+                        run(*tool, "-ss", ss, "-i", path, "-t", length, "-c:a", "copy",
+                            "-f", "mp4", copied, data=data)
+                        packets = run(args.oracle.with_name("ffprobe"), "-v", "error",
+                                      "-show_entries", "packet=pts,dts,duration,data_hash",
+                                      "-show_data_hash", "sha256", "-of", "json", copied)
+                        outputs.append((json.loads(packets)["packets"], read(copied)))
+                    assert outputs[0] == outputs[1] and outputs[0][1], (xing, ss, path)
         for rate, mask, kbps in ((8000, 4, 16), (22050, 3, 53), (44100, 3, 96), (48000, 3, 157)):
             n, ch = rate * 2 + 37, mask.bit_count()
             source(wav, 16, mask, n, rate)

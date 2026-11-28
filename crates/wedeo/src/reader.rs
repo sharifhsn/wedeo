@@ -108,6 +108,7 @@ pub fn open_demuxer_with_purpose(
 
     match purpose {
         DemuxPurpose::Playback => factory.open(rewound, policy),
+        DemuxPurpose::PacketCopySeek => factory.open_for_packet_copy_seek(rewound, policy),
         DemuxPurpose::PacketReport => factory.open_for_probe(rewound, policy),
         DemuxPurpose::Verify => factory.open_for_verify(rewound, policy),
     }

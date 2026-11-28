@@ -393,6 +393,7 @@ pub fn build(
             &spec.path,
             crate::input_clock::stdin_source(&spec.path),
             policy,
+            req.input_purpose(Some(&spec.clock)),
         )?;
         headers.push(demux.header().clone());
         demuxers.push(demux);

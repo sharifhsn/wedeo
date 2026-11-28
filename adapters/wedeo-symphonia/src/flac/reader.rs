@@ -297,6 +297,26 @@ impl Demuxer for Reader {
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
         Ok(self.next()?.map_or(RecvStatus::Eof, RecvStatus::Ready))
     }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let tb = self.header.tracks[0].time_base;
+        let tick = rescale_q(movie_us, TIME_BASE_Q, tb);
+        if self.src.is_seekable() {
+            self.seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(tick),
+                time_base: tb,
+                backward: true,
+            })?;
+        } else {
+            while let Some(p) = self.next()? {
+                if p.pts.raw().saturating_add(p.duration) > tick {
+                    self.pending = Some(p);
+                    break;
+                }
+            }
+        }
+        Ok(true)
+    }
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.src.is_seekable() {
             return Err(Error::not_seekable("flac", "forward-only FLAC input"));

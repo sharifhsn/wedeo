@@ -83,6 +83,9 @@ impl RawInput {
                 })?;
                 match purpose {
                     DemuxPurpose::Playback => factory.open(source, policy),
+                    DemuxPurpose::PacketCopySeek => {
+                        factory.open_for_packet_copy_seek(source, policy)
+                    }
                     DemuxPurpose::Verify => factory.open_for_verify(source, policy),
                     DemuxPurpose::PacketReport => factory.open_for_probe(source, policy),
                 }
@@ -102,13 +105,14 @@ pub(crate) fn open_input(
     path: &str,
     source: Option<Box<dyn ByteSource>>,
     policy: ErrorPolicy,
+    purpose: DemuxPurpose,
 ) -> Result<Box<dyn Demuxer>> {
     if let Some(raw) = raw {
-        raw.open(reg, path, source, policy, DemuxPurpose::Playback)
+        raw.open(reg, path, source, policy, purpose)
     } else if let Some(input) = source {
-        wedeo::open_demuxer(reg, input, None, policy)
+        wedeo::open_demuxer_with_purpose(reg, input, None, policy, purpose)
     } else {
-        crate::ops::open_demuxer_path(reg, path, policy)
+        crate::ops::open_demuxer_path_for(reg, path, policy, purpose)
     }
 }
 

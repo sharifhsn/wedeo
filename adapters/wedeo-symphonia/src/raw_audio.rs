@@ -112,8 +112,14 @@ pub(crate) fn read_frame<H: FrameInfo>(
             }
             continue;
         }
-        if head.starts_with(b"TAG") && src.size_hint() == Some(pos + 128) {
-            return Ok(None);
+        if head.starts_with(b"TAG") {
+            // ID3v1 has fixed size, including on a pipe with no length hint.
+            // Read the rest so that a partial tag remains distinguishable
+            // from clean EOF, and allow a following MPEG stream to continue.
+            let mut trailer = [0; 120];
+            src.read_exact(&mut trailer)
+                .map_err(|e| Error::io(H::CODEC.name(), &e))?;
+            continue;
         }
         break (pos, head);
     };
@@ -170,6 +176,21 @@ fn read_unit<H: FrameInfo>(
         first.data = Buffer::from_slice(&joined);
     }
     Ok(Some((h, first)))
+}
+/// Follow the default MPEG packet index, retaining the last complete frame
+/// at or before the request. Decoder reservoir preroll is a playback concern.
+pub(super) fn copy_anchor(
+    movie_us: i64,
+    mut next: impl FnMut() -> Result<Option<Packet>>,
+) -> Result<Option<Packet>> {
+    let Some(mut p) = next()? else {
+        return Ok(None);
+    };
+    while p.dts.raw().saturating_add(p.duration) <= rescale_q(movie_us, TIME_BASE_Q, p.time_base) {
+        let Some(following) = next()? else { break };
+        p = following;
+    }
+    Ok(Some(p))
 }
 pub(crate) struct Reader<H: FrameInfo> {
     source: BufByteSource,
@@ -278,6 +299,32 @@ impl<H: FrameInfo> Demuxer for Reader<H> {
         Ok(self
             .next_packet()?
             .map_or(RecvStatus::Eof, RecvStatus::Ready))
+    }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let target = rescale_q(movie_us, TIME_BASE_Q, H::CLOCK);
+        if target < self.next_dts {
+            if !self.source.is_seekable() {
+                return Ok(false);
+            }
+            let i = self
+                .index
+                .partition_point(|&(ts, _)| ts <= target)
+                .saturating_sub(1);
+            let (pts, pos) = self.index[i];
+            self.source
+                .seek_abs(pos)
+                .map_err(|e| Error::io(H::CODEC.name(), &e))?;
+            self.next_dts = pts;
+            self.first = None;
+            self.lookahead = None;
+        }
+        self.trim_until = None;
+        let Some(selected) = copy_anchor(movie_us, || self.next_packet())? else {
+            return Ok(true);
+        };
+        self.next_dts = selected.dts.raw();
+        self.first = Some(selected);
+        Ok(true)
     }
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.source.is_seekable() {

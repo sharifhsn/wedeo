@@ -268,6 +268,30 @@ impl Demuxer for Reader {
         pkt.flags |= PacketFlags::KEY;
         Ok(RecvStatus::Ready(pkt))
     }
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        let tb = self.header.tracks[0].time_base;
+        let tick = rescale_q(movie_us, TIME_BASE_Q, tb).max(0);
+        if self.source.is_seekable() {
+            self.seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(tick),
+                time_base: tb,
+                backward: true,
+            })?;
+        } else {
+            let offset =
+                (tick as u64 / u64::from(self.frames)).saturating_mul(u64::from(self.align));
+            let pos = self
+                .start
+                .saturating_add(offset)
+                .min(self.end.unwrap_or(u64::MAX));
+            let Some(ahead) = pos.checked_sub(self.source.tell()) else {
+                return Ok(false);
+            };
+            self.source.skip(ahead).map_err(io_error)?;
+        }
+        Ok(true)
+    }
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
         if !self.source.is_seekable() {
             return Err(Error::not_seekable("aifc", "stream is forward only"));
@@ -326,6 +350,13 @@ impl DemuxerFactory for Factory {
         // Read the channel declaration even for legacy PCM. Seekable legacy
         // streams retain Symphonia's packet reader and container metadata.
         95
+    }
+    fn open_for_packet_copy_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Reader::open(source, policy, true)
     }
     fn open_for_probe(
         &self,

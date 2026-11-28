@@ -108,6 +108,7 @@ pub trait Demuxer: Send {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DemuxPurpose {
     Playback,
+    PacketCopySeek,
     PacketReport,
     Verify,
 }
@@ -122,6 +123,14 @@ pub trait DemuxerFactory: Send + Sync {
         self.probe(head, ext)
     }
     fn open(&self, source: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>>;
+    /// Select a packet-copy reader when an indexed input seek was requested.
+    fn open_for_packet_copy_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        self.open(source, policy)
+    }
     /// Open for packet inspection, retaining transport framing and file interleaving.
     fn open_for_probe(
         &self,

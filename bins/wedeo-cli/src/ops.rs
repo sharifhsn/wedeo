@@ -47,11 +47,20 @@ pub fn open_demuxer_path(
     path: &str,
     policy: ErrorPolicy,
 ) -> Result<Box<dyn Demuxer>> {
+    open_demuxer_path_for(reg, path, policy, DemuxPurpose::Playback)
+}
+
+pub(crate) fn open_demuxer_path_for(
+    reg: &Registry,
+    path: &str,
+    policy: ErrorPolicy,
+    purpose: DemuxPurpose,
+) -> Result<Box<dyn Demuxer>> {
     let ext = Path::new(path).extension().and_then(|e| e.to_str());
     if let Some(sub) = try_open_text_subtitle_demuxer(path, ext)? {
         return Ok(sub);
     }
-    wedeo::open_demuxer(reg, Box::new(FileSource::open(path)?), ext, policy)
+    wedeo::open_demuxer_with_purpose(reg, Box::new(FileSource::open(path)?), ext, policy, purpose)
 }
 
 /// Lightweight in-memory WebVTT / SubRip (`.vtt` / `.srt`) demuxer so
@@ -1178,6 +1187,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             &req.input,
             crate::input_clock::stdin_source(&req.input),
             policy,
+            DemuxPurpose::Playback,
         )?
     } else if req.verify || req.decoded_proof {
         let ext = Path::new(&req.input).extension().and_then(|e| e.to_str());
@@ -1824,6 +1834,23 @@ impl TranscodeReq {
             })
             .map(|(_, v)| v.as_str())
     }
+    pub(crate) fn input_purpose(
+        &self,
+        clock: Option<&crate::input_clock::InputClock>,
+    ) -> DemuxPurpose {
+        if clock.is_some_and(|c| c.seek_us.is_some())
+            && self.audio_encoder(0) == Some("copy")
+            && self.input_graph.as_ref().is_none_or(|g| g.graph.is_none())
+            && self
+                .codec_options
+                .iter()
+                .all(|(k, v)| !k.starts_with("c:a:") || v == "copy")
+        {
+            DemuxPurpose::PacketCopySeek
+        } else {
+            DemuxPurpose::Playback
+        }
+    }
     pub(crate) fn audio_encoder(&self, ordinal: usize) -> Option<&str> {
         self.stream_option("c:a", ordinal)
             .or(self.audio_codec.as_deref())
@@ -2208,6 +2235,7 @@ fn build_transcode_graph(
             &req.input,
             source,
             policy,
+            req.input_purpose(clock),
         )?;
         let mut copy_window = None;
         if let Some(clock) = clock.filter(|c| c.seek_us.is_some())
@@ -3884,6 +3912,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             path,
             source,
             policy,
+            DemuxPurpose::Playback,
         )?;
         let stored: Vec<_> = demuxer
             .header()

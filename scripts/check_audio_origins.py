@@ -157,6 +157,16 @@ def main():
             copies.append((sorted((p["stream_index"], p["pts"], p["dts"], p["duration"], p["data_hash"])
                                   for p in clocks), run(*ff, "-i", dest, "-map", "0:a", "-f", "s16le", "-")))
         assert copies[0] == copies[1] == copies[2] and copies[0][1]
+        # AIFF seeks to a sample and FLAC seeks to a whole coded block.
+        for codec, fmt in (("pcm_s16be", "aiff"), ("flac", "flac")):
+            src = root / ("standalone." + fmt)
+            run(*ff, "-i", root / "edit-source.wav", "-c:a", codec, src)
+            outputs = []
+            for tool in (ff, wd):
+                dest = root / "standalone-cut.mp4"
+                run(*tool, "-ss", "0.4", "-i", src, "-t", "0.1", "-c:a", "copy", dest)
+                outputs.append(presentation(dest))
+            assert outputs[0] == outputs[1] and outputs[0][0][2], fmt
         # Explicitly include initial non-keyframes on the copied video stream.
         receipts = []
         for tool in (ff, wd):
