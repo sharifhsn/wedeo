@@ -137,6 +137,50 @@ mod quant_bands;
 mod range_coder;
 mod rate;
 mod silk;
+
+/// Gain and redundancy fade of the main signal, expressed on its output clock.
+#[cfg(feature = "std")]
+pub struct SilkEnvelope {
+    pub frames: usize,
+    pub has_upper_layer: bool,
+    gain: f32,
+    from_redundancy: bool,
+    to_redundancy: bool,
+}
+#[cfg(feature = "std")]
+impl SilkEnvelope {
+    pub fn constant_gain(&self) -> Option<f32> {
+        (!self.from_redundancy && !self.to_redundancy).then_some(self.gain)
+    }
+    pub fn weight(&self, frame: usize) -> f32 {
+        if self.from_redundancy && frame < 240 {
+            if frame < 120 {
+                return 0.;
+            }
+            let w = modes::default_mode().window[frame - 120];
+            return self.gain * (w * w);
+        }
+        if self.to_redundancy && frame >= self.frames - 120 {
+            let w = modes::default_mode().window[frame - (self.frames - 120)];
+            return self.gain * (1. - w * w);
+        }
+        self.gain
+    }
+}
+
+/// A decoded Opus frame in FFmpeg compatibility mode. For a SILK layer the
+/// ordinary output buffer contains the remaining (CELT) signal. The consumer
+/// resamples the base-rate interleaved PCM and adds it at the frame's clock.
+#[cfg(feature = "std")]
+pub enum SilkLayer {
+    Base {
+        rate: u32,
+        pcm: Vec<f32>,
+        envelope: SilkEnvelope,
+    },
+    Complete(usize),
+}
+
 mod simd_mem;
 
 /// The Rust examples in `README.md` and in `docs/guide/`. `cargo test --doc`
@@ -5023,6 +5067,8 @@ pub struct OpusDecoder {
     /// frame, in samples at 48 kHz, or 0 when that frame was not voiced.
     /// `silk_Decode` sets it after each frame. A reset keeps it, as in
     /// libopus.
+    #[cfg(feature = "std")]
+    compatible_layers: Option<Vec<SilkLayer>>,
     silk_prev_pitch_lag: i32,
     /// C `st->DecControl.enable_osce_bwe`, set with `OPUS_SET_OSCE_BWE`. A
     /// reset keeps it, as in libopus.
@@ -5184,6 +5230,8 @@ impl OpusDecoder {
                 // C `opus_decoder_init`: `st->complexity = 0`.
                 complexity: 0,
                 decode_gain: 0,
+                #[cfg(feature="std")]
+                compatible_layers:None,
                 silk_prev_pitch_lag: 0,
                 #[cfg(feature = "osce-bwe")]
                 osce_bwe: false,
@@ -5658,6 +5706,11 @@ impl OpusDecoder {
         self_delimited: bool,
         soft_clip: bool,
     ) -> Result<(usize, usize), Error> {
+        // Layer records are local to one packet, including failed decodes.
+        #[cfg(feature = "std")]
+        if let Some(layers) = &mut self.compatible_layers {
+            layers.clear();
+        }
         // C `opus_decode_float`: `frame_size <= 0` is OPUS_BAD_ARG, before
         // anything else.
         if frame_size == 0 {
@@ -5874,6 +5927,10 @@ impl OpusDecoder {
         // (`dnn/lpcnet_enc.c:53-57`).
         self.celt_dec.reset_state();
         self.silk_dec.reset();
+        #[cfg(feature = "std")]
+        if let Some(layers) = self.compatible_layers.as_mut() {
+            layers.clear();
+        }
         self.mode = None;
         self.prev_mode = None;
         self.bandwidth = None;
@@ -5930,6 +5987,32 @@ impl OpusDecoder {
     /// (`OPUS_GET_COMPLEXITY`).
     pub fn complexity(&self) -> u8 {
         self.complexity as u8
+    }
+
+    /// Separate normal 48 kHz SILK/Hybrid frames for external, clocked reconstruction.
+    #[cfg(feature = "std")]
+    pub fn enable_silk_layers(&mut self) {
+        if self.sampling_rate == 48000 {
+            self.compatible_layers = Some(Vec::new());
+            self.silk_dec.reference = Some(Default::default());
+        }
+    }
+
+    #[cfg(feature = "std")]
+    pub fn has_silk_layers(&self) -> bool {
+        self.compatible_layers
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+    }
+
+    /// Move the layers of the last packet to its renderer. An empty list
+    /// identifies a packet whose entire waveform is in the output buffer.
+    #[cfg(feature = "std")]
+    pub fn take_silk_layers(&mut self) -> Vec<SilkLayer> {
+        self.compatible_layers
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
     }
 
     /// Fill transient CELT bands in FFmpeg's channel-first noise order.
@@ -6129,6 +6212,13 @@ impl OpusDecoder {
         };
         // 5 ms of concealment for the cross-fade. The buffer is filled only
         // on a switch that needs it; every other frame leaves it untouched.
+        #[cfg(feature = "std")]
+        let ffmpeg = self.compatible_layers.is_some() && !decode_fec;
+        #[cfg(not(feature = "std"))]
+        let ffmpeg = false;
+        if ffmpeg {
+            transition = false;
+        }
         let mut pcm_transition: FixedVec<f32, OPUS_PCM_TAIL> = FixedVec::new();
         let transition_len = f5.min(frame_size);
         if transition && mode == OpusMode::CeltOnly {
@@ -6159,6 +6249,10 @@ impl OpusDecoder {
             } else {
                 silk::decode_frame::FLAG_DECODE_NORMAL
             };
+            #[cfg(feature = "std")]
+            if let Some(mix) = self.silk_dec.reference.as_mut() {
+                mix.pcm.clear();
+            }
             self.decode_silk(&mut rc, lost_flag, frame_size, mode, out)?;
         }
 
@@ -6171,6 +6265,7 @@ impl OpusDecoder {
         // C `redundant_rng`: the final range of the redundancy frame.
         let mut redundant_rng = 0u32;
         let hybrid = mode == OpusMode::Hybrid;
+        let silk_bits = rc.tell();
         if !decode_fec
             && mode != OpusMode::CeltOnly
             && rc.tell() + 17 + if hybrid { 20 } else { 0 } <= 8 * len as i32
@@ -6185,9 +6280,12 @@ impl OpusDecoder {
                 redundancy_bytes = if hybrid {
                     rc.dec_uint(256) as usize + 2
                 } else {
-                    len - ((rc.tell() + 7) >> 3) as usize
+                    // FFmpeg measures the SILK payload before reading the direction bit.
+                    let used = if ffmpeg { silk_bits } else { rc.tell() };
+                    len - ((used + 7) >> 3) as usize
                 };
-                if redundancy_bytes > len || ((len - redundancy_bytes) * 8) < rc.tell() as usize {
+                let required = if ffmpeg && !hybrid { silk_bits } else { rc.tell() };
+                if redundancy_bytes > len || ((len - redundancy_bytes) * 8) < required as usize {
                     // Not possible in a valid packet; ignore the frame.
                     len = 0;
                     redundancy_bytes = 0;
@@ -6197,6 +6295,34 @@ impl OpusDecoder {
                     // The CELT layer reads its raw bits from the end of the
                     // main frame, not from the end of the redundancy frame.
                     rc.storage -= redundancy_bytes as u32;
+                }
+            }
+        }
+        #[cfg(feature = "std")]
+        if mode != OpusMode::CeltOnly {
+            if let Some(layers) = self.compatible_layers.as_mut() {
+                let rate = self.silk_internal_rate as u32;
+                let mix = self.silk_dec.reference.as_mut().unwrap();
+                if !decode_fec && mix.pcm.len() * 48000 == frame_size * channels * rate as usize {
+                    let gain = if self.decode_gain == 0 {
+                        1.
+                    } else {
+                        mathops::celt_exp2(6.488_140_81e-4_f32 * self.decode_gain as f32)
+                    };
+                    layers.push(SilkLayer::Base {
+                        rate,
+                        pcm: std::mem::take(&mut mix.pcm),
+                        envelope: SilkEnvelope {
+                            frames: frame_size,
+                            has_upper_layer: hybrid || redundancy,
+                            gain,
+                            from_redundancy: redundancy && celt_to_silk,
+                            to_redundancy: redundancy && !celt_to_silk,
+                        },
+                    });
+                    out[..frame_len].fill(0.);
+                } else {
+                    layers.push(SilkLayer::Complete(frame_size));
                 }
             }
         }
@@ -6238,11 +6364,14 @@ impl OpusDecoder {
             redundant_rng = self.celt_dec.final_range();
         }
 
+        if ffmpeg && redundancy && celt_to_silk {
+            self.celt_dec.reset_state();
+        }
         // The SILK layer is in `out` already. The CELT layer of a Hybrid
         // frame is added to it (libopus `celt_accum`).
         if mode != OpusMode::SilkOnly {
             // Discard the CELT state of another mode.
-            if prev_mode.is_some() && prev_mode != Some(mode) && !self.prev_redundancy {
+            if !ffmpeg && prev_mode.is_some() && prev_mode != Some(mode) && !self.prev_redundancy {
                 self.celt_dec.reset_state();
             }
             self.celt_dec.set_start_band(start_band)?;
@@ -6275,6 +6404,8 @@ impl OpusDecoder {
                     return Err(Error::internal("CELT decoding failed"));
                 }
             }
+        } else if ffmpeg {
+            self.celt_dec.reset_state();
         } else if prev_mode == Some(OpusMode::Hybrid)
             && !(redundancy && celt_to_silk && self.prev_redundancy)
         {
@@ -6321,7 +6452,7 @@ impl OpusDecoder {
         // use CELT (the first frame of the switch was lost).
         if redundancy
             && celt_to_silk
-            && (prev_mode != Some(OpusMode::SilkOnly) || self.prev_redundancy)
+            && (ffmpeg || prev_mode != Some(OpusMode::SilkOnly) || self.prev_redundancy)
         {
             out[..f2_5_ch].copy_from_slice(&redundant_audio[..f2_5_ch]);
             // The main frame fades in.

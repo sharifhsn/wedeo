@@ -61,6 +61,8 @@ pub struct SilkDecoder {
     pub prev_decode_only_middle: i32,
 
     /// Persistent stereo M/S decoder state.
+    #[cfg(feature = "std")]
+    pub(crate) reference: Option<super::reference::Mix>,
     pub s_stereo: StereoDecState,
 
     /// Per-channel temp buffers for M/S → L/R conversion (frame_length + 2).
@@ -125,6 +127,8 @@ impl SilkDecoder {
                 n_channels_api: 1,
                 n_channels_internal: 1,
                 prev_decode_only_middle: 0,
+                #[cfg(feature="std")]
+                reference: None,
                 s_stereo: StereoDecState::default(),
                 w_silk_buf = write_zero,
                 w_resample_buf = write_zero,
@@ -621,6 +625,18 @@ impl SilkDecoder {
         let osce_models = osce;
 
         // Decode one frame per channel into w_silk_buf[n][2..2 + n_samples].
+        #[cfg(feature = "std")]
+        if self.reference.is_some() && lost_flag == FLAG_DECODE_NORMAL {
+            for n in 0..n_int {
+                if n == 1 && !has_side {
+                    self.channel_state[n].reference = None;
+                } else {
+                    self.channel_state[n]
+                        .reference
+                        .get_or_insert_with(|| Box::new(super::reference::Channel::new()));
+                }
+            }
+        }
         let mut n_samples: i32 = 0;
         for n in 0..n_int {
             if n == 0 || has_side {
@@ -670,6 +686,19 @@ impl SilkDecoder {
             state.n_frames_decoded = state.n_frames_decoded.saturating_add(1);
         }
         let n_samples = n_samples as usize;
+        #[cfg(feature = "std")]
+        if lost_flag == FLAG_DECODE_NORMAL {
+            if let Some(render) = self.reference.as_mut() {
+                render.append(
+                    &self.channel_state[..],
+                    n_int,
+                    n_api,
+                    n_samples,
+                    has_side,
+                    ms_pred_q13,
+                );
+            }
+        }
 
         if n_api == 2 && n_int == 2 {
             // Mid/side to left/right.
@@ -738,6 +767,11 @@ impl SilkDecoder {
     /// extension state of each channel and the previous extended mode
     /// stay, as in libopus.
     pub fn reset(&mut self) {
+        #[cfg(feature = "std")]
+        if let Some(state) = self.reference.as_mut() {
+            *state = Default::default();
+        }
+
         // `decode()` reads the output rate from this field, so it survives.
         let fs_api_hz = self.channel_state[0].fs_api_hz;
         silk_reset_decoder(&mut self.channel_state[0]);

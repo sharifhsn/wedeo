@@ -8,6 +8,19 @@ use crate::silk::tables_nlsf::*;
 use crate::silk::lpc_analysis::*;
 use crate::silk::lpc_fit::*;
 
+pub(super) fn expand_lpc(ar: &mut [i32], d: usize, chirp: i32, rounded: bool) {
+    if !rounded {
+        silk_bwexpander_32(ar, d, chirp);
+        return;
+    }
+    let base = i64::from(chirp);
+    let mut factor = base;
+    for value in &mut ar[..d] {
+        *value = ((i64::from(*value) * factor + 32768) >> 16) as i32;
+        factor = (base * factor + 32768) >> 16;
+    }
+}
+
 pub fn silk_bwexpander_32(ar: &mut [i32], d: usize, mut chirp_q16: i32) {
     let chirp_minus_one_q16 = chirp_q16 - 65536;
 
@@ -603,6 +616,9 @@ fn silk_nlsf2a_find_poly(out: &mut [i32], clsf: &[i32], dd: usize) {
 }
 
 pub fn silk_nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
+    nlsf2a(a_q12, nlsf, d, false);
+}
+pub(super) fn nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize, rounded: bool) {
     const ORDERING16: [u8; 16] = [0, 15, 8, 7, 4, 11, 12, 3, 2, 13, 10, 5, 6, 9, 14, 1];
     const ORDERING10: [u8; 10] = [0, 9, 6, 3, 4, 5, 8, 1, 2, 7];
 
@@ -636,13 +652,13 @@ pub fn silk_nlsf2a(a_q12: &mut [i16], nlsf: &[i16], d: usize) {
         a32_qa1[d - k - 1] = qtmp.wrapping_sub(ptmp);
     }
 
-    silk_lpc_fit(a_q12, &mut a32_qa1, 12, 16 + 1, d);
+    lpc_fit(a_q12, &mut a32_qa1, 12, 16 + 1, d, rounded);
 
     for i in 0..MAX_LPC_STABILIZE_ITERATIONS {
         if silk_lpc_inverse_pred_gain(a_q12, d) != 0 {
             break;
         }
-        silk_bwexpander_32(&mut a32_qa1, d, 65536 - (2 << i));
+        expand_lpc(&mut a32_qa1, d, 65536 - (2 << i), rounded);
         for k in 0..d {
             a_q12[k] = silk_rshift_round(a32_qa1[k], 16 + 1 - 12) as i16;
         }

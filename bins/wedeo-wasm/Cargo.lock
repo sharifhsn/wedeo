@@ -981,6 +981,7 @@ dependencies = [
  "symphonia-metadata",
  "tempfile",
  "vorbis-enc",
+ "wedeo-audio-ops",
  "wedeo-core",
  "wedeo-syntax",
 ]

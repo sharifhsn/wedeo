@@ -96,6 +96,10 @@ pub fn silk_decoder_set_fs(dec: &mut SilkDecoderState, fs_khz: i32, fs_api_hz: i
 /// `lag_prev` and `last_gain_index` (to the values `silk_decoder_set_fs`
 /// gives them anyway) and the table references.
 pub fn silk_reset_decoder(ps_dec: &mut SilkDecoderState) -> i32 {
+    #[cfg(feature = "std")]
+    {
+        ps_dec.reference = None;
+    }
     ps_dec.prev_gain_q16 = 1 << 16;
     ps_dec.exc_q14.fill(0);
     ps_dec.s_lpc_q14_buf.fill(0);

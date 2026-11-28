@@ -1,7 +1,17 @@
 use crate::silk::macros::*;
-use crate::silk::nlsf::silk_bwexpander_32;
+use crate::silk::nlsf::expand_lpc;
 
 pub fn silk_lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: i32, qin: i32, d: usize) {
+    lpc_fit(a_qout, a_qin, qout, qin, d, false);
+}
+pub(super) fn lpc_fit(
+    a_qout: &mut [i16],
+    a_qin: &mut [i32],
+    qout: i32,
+    qin: i32,
+    d: usize,
+    rounded: bool,
+) {
     let mut idx = 0;
     let mut maxabs: i32;
     let mut absval: i32;
@@ -24,7 +34,7 @@ pub fn silk_lpc_fit(a_qout: &mut [i16], a_qin: &mut [i32], qout: i32, qin: i32, 
             let num = (maxabs - i16::MAX as i32) << 14;
             let den = (maxabs as i64 * (idx + 1) as i64) >> 2;
             chirp_q16 = 65470 - (num as i64 / den) as i32;
-            silk_bwexpander_32(a_qin, d, chirp_q16);
+            expand_lpc(a_qin, d, chirp_q16, rounded);
         } else {
             break;
         }

@@ -45,6 +45,7 @@ mod ogg_flac;
 mod ogg_vorbis;
 pub mod opus;
 pub mod opus_encoder;
+mod opus_silk;
 mod raw_audio;
 pub mod sample_format;
 mod vorbis_decoder;

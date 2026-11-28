@@ -1,7 +1,7 @@
 use crate::silk::decoder_structs::{SilkDecoderControl, SilkDecoderState};
 use crate::silk::define::*;
 use crate::silk::gain_quant::silk_gains_dequant;
-use crate::silk::nlsf::silk_nlsf2a;
+use crate::silk::nlsf::nlsf2a;
 use crate::silk::nlsf_decode::silk_nlsf_decode;
 use crate::silk::sigproc_fix::silk_bwexpander;
 use crate::silk::tables::SILK_LTP_SCALES_TABLE_Q14;
@@ -70,10 +70,15 @@ pub fn silk_decode_parameters(
         ps_dec.ps_nlsf_cb.unwrap(),
     );
 
-    silk_nlsf2a(
+    #[cfg(feature = "std")]
+    let rounded = ps_dec.reference.is_some();
+    #[cfg(not(feature = "std"))]
+    let rounded = false;
+    nlsf2a(
         &mut ps_dec_ctrl.pred_coef_q12[1],
         &p_nlsf_q15,
         ps_dec.lpc_order as usize,
+        rounded,
     );
 
     if ps_dec.first_frame_after_reset == 1 {
@@ -88,10 +93,11 @@ pub fn silk_decode_parameters(
                     >> 2) as i16;
         }
 
-        silk_nlsf2a(
+        nlsf2a(
             &mut ps_dec_ctrl.pred_coef_q12[0],
             &p_nlsf0_q15,
             ps_dec.lpc_order as usize,
+            rounded,
         );
     } else {
         ps_dec_ctrl.pred_coef_q12[0] = ps_dec_ctrl.pred_coef_q12[1];

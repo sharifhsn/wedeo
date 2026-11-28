@@ -52,3 +52,6 @@ pub mod vq_wmat_ec;
 pub use resampler::SilkResampler;
 
 pub mod enc_api;
+
+#[cfg(feature = "std")]
+pub(crate) mod reference;

@@ -84,6 +84,8 @@ pub struct SilkPLCState {
 
 #[derive(Clone)]
 pub struct SilkDecoderState {
+    #[cfg(feature = "std")]
+    pub(crate) reference: Option<Box<super::reference::Channel>>,
     pub prev_gain_q16: i32,
     pub exc_q14: [i32; MAX_FRAME_LENGTH],
     pub s_lpc_q14_buf: [i32; MAX_LPC_ORDER],
@@ -159,6 +161,8 @@ impl SilkDecoderState {
         // SAFETY: the caller guarantees that `this` is valid for writes.
         unsafe {
             write_fields!(this, {
+                #[cfg(feature="std")]
+                reference: None,
                 prev_gain_q16: 65536,
                 exc_q14 = write_zero,
                 s_lpc_q14_buf: [0; MAX_LPC_ORDER],

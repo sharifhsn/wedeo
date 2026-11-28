@@ -11,6 +11,7 @@ import tempfile
 
 from check_ac3 import run, sample_array
 from check_alac import source
+from check_ogg_flac import checksum, page_offsets
 from check_aac_encode import snr
 
 
@@ -28,14 +29,36 @@ def check_opus_transients(wav, ff, wd):
         with wave.open(str(wav), "wb") as output:
             output.setparams((channels, 2, 48000, 0, "NONE", ""))
             output.writeframes(data)
-        wire = run(*ff, "-i", wav, "-c:a", "libopus", "-application", "lowdelay",
-                   "-frame_duration", "20", "-b:a", str(48000 * channels), "-f", "ogg", "pipe:1")
-        opts = ["-i", "pipe:0", "-f", "s16le", "pipe:1"]
-        expected = sample_array("h", run(*ff, *opts, data=wire))
-        actual = sample_array("h", run(*wd, *opts, data=wire))
-        assert len(expected) == len(actual) == samples * channels
-        peak = max(abs(a - b) for a, b in zip(actual, expected))
-        assert peak <= 1, (channels, peak)
+        for application, cutoff, bitrate in (("lowdelay", 20000, 48000), ("voip", 4000, 12000), ("voip", 20000, 26000)):
+            wire = run(*ff, "-i", wav, "-c:a", "libopus", "-application", application,
+                       "-cutoff", str(cutoff), "-frame_duration", "20", "-b:a", str(bitrate * channels),
+                       "-f", "ogg", "pipe:1")
+            opts = ["-i", "pipe:0", "-f", "s16le", "pipe:1"]
+            expected = sample_array("h", run(*ff, *opts, data=wire))
+            actual = sample_array("h", run(*wd, *opts, data=wire))
+            assert len(actual) == len(expected) == samples * channels
+            peak = max(abs(a - b) for a, b in zip(actual, expected))
+            assert peak <= 1, (channels, application, cutoff, peak)
+            if channels == 2 and cutoff == 4000:
+                # One complete audio packet, followed by a separate delayed frame.
+                # Use page framing so encoder thread count cannot change the fixture.
+                pages = run(*ff, "-i", wav, "-c:a", "libopus", "-application", "voip",
+                            "-cutoff", "4000", "-b:a", "24000", "-page_duration", "20000",
+                            "-f", "ogg", "pipe:1")
+                start, body, end = list(page_offsets(pages))[2]
+                single = bytearray(pages[:end])
+                assert sum(lace < 255 for lace in single[start+27:body]) == 1
+                single[start+5] |= 4
+                # This final granule makes the end padding exceed the first
+                # decoder output. Pre-skip and the delayed flush still apply.
+                assert single[start+5] & 4
+                struct.pack_into("<q", single, start+6, 1)
+                single[start+22:start+26] = bytes(4)
+                struct.pack_into("<I", single, start+22, checksum(single[start:end]))
+                ref = sample_array("h", run(*ff, *opts, data=single))
+                got = sample_array("h", run(*wd, *opts, data=single))
+                assert len(ref) == len(got) == 624 * channels, (len(ref), len(got))
+                assert max(abs(a-b) for a,b in zip(ref,got)) <= 1
 
 
 def main():

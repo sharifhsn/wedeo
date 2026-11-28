@@ -72,6 +72,15 @@ pub fn silk_decode_frame(
         silk_decode_parameters(ps_dec, &mut ps_dec_ctrl, cond_coding);
 
         silk_decode_core(ps_dec, &mut ps_dec_ctrl, p_out, &pulses);
+        #[cfg(feature = "std")]
+        if let Some(mut channel) = ps_dec.reference.take() {
+            channel.render(
+                ps_dec,
+                &ps_dec_ctrl,
+                cond_coding == crate::silk::define::CODE_CONDITIONALLY,
+            );
+            ps_dec.reference = Some(channel);
+        }
 
         let mv_len = ps_dec.ltp_mem_length - ps_dec.frame_length;
         ps_dec.out_buf.copy_within(ps_dec.frame_length as usize..ps_dec.ltp_mem_length as usize, 0);

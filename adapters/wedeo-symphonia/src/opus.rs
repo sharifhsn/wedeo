@@ -32,7 +32,8 @@ const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
 /// `SampleFormat::F32` at the nearest valid Opus output rate (48 kHz by default).
 pub struct OpusDecoderWrapper {
     inner: OpusStreams,
-    channel_first_anticollapse: bool,
+    timeline: Option<super::opus_silk::Timeline>,
+    ffmpeg_compatibility: bool,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -49,7 +50,7 @@ pub struct OpusDecoderWrapper {
     decode_buf: Vec<f32>,
 }
 
-enum OpusStreams {
+pub(super) enum OpusStreams {
     Single(opus1::OpusDecoder),
     Mapped(Box<MultistreamDecoder>),
 }
@@ -69,13 +70,13 @@ pub(crate) const VORBIS_ORDER: [&[usize]; 8] = [
 
 impl OpusDecoderWrapper {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Result<Self> {
-        Self::with_noise_order(track, ctx, false)
+        Self::with_compatibility(track, ctx, false)
     }
 
-    fn with_noise_order(
+    fn with_compatibility(
         track: &TrackDescriptor,
         ctx: CodecContext,
-        channel_first_anticollapse: bool,
+        ffmpeg_compatibility: bool,
     ) -> Result<Self> {
         let Some(audio) = track.params.audio() else {
             return Err(Error::invalid_argument(
@@ -115,7 +116,10 @@ impl OpusDecoderWrapper {
                 };
                 let mut dec = opus1::OpusDecoder::new(opus_rate, count).map_err(init_error)?;
                 dec.set_gain(gain);
-                dec.set_channel_first_anticollapse(channel_first_anticollapse);
+                dec.set_channel_first_anticollapse(ffmpeg_compatibility);
+                if ffmpeg_compatibility {
+                    dec.enable_silk_layers();
+                }
                 (
                     OpusStreams::Single(dec),
                     ChannelLayout::default_for_count(channels as u32),
@@ -137,7 +141,10 @@ impl OpusDecoderWrapper {
                 dec.set_gain(gain);
                 for i in 0..dec.layout().streams() {
                     if let Some(stream) = dec.stream_decoder_mut(i) {
-                        stream.set_channel_first_anticollapse(channel_first_anticollapse);
+                        stream.set_channel_first_anticollapse(ffmpeg_compatibility);
+                        if ffmpeg_compatibility {
+                            stream.enable_silk_layers();
+                        }
                     }
                 }
                 // RFC 7845 family 1 has a fixed speaker assignment for each count.
@@ -165,7 +172,8 @@ impl OpusDecoderWrapper {
 
         Ok(Self {
             inner,
-            channel_first_anticollapse,
+            timeline: None,
+            ffmpeg_compatibility,
             pending_packets: VecDeque::new(),
             drained: false,
             sample_rate,
@@ -189,31 +197,34 @@ impl OpusDecoderWrapper {
     }
 }
 
-impl Decoder for OpusDecoderWrapper {
-    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
-        match packet {
-            Some(pkt) => {
-                self.pending_packets.push_back(pkt.clone());
-                Ok(SendStatus::Accepted)
+impl OpusDecoderWrapper {
+    fn decode_next(&mut self) -> Result<Option<(Packet, usize)>> {
+        loop {
+            if let Some(timeline) = self.timeline.as_mut() {
+                let boundary = self.pending_packets.front().is_some_and(|pkt| {
+                    pkt.side_data
+                        .iter()
+                        .any(|s| matches!(s, wedeo_core::SideData::OggLink { .. }))
+                });
+                if boundary || (self.drained && self.pending_packets.is_empty()) {
+                    let tail = timeline.finish(&mut self.decode_buf)?;
+                    self.timeline = None;
+                    if tail.is_some() {
+                        return Ok(tail);
+                    }
+                } else if !timeline.active() {
+                    self.timeline = None;
+                }
             }
-            None => {
-                self.drained = true;
-                Ok(SendStatus::Accepted)
-            }
-        }
-    }
-
-    fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
-        while let Some(pkt) = self.pending_packets.pop_front() {
+            let Some(pkt) = self.pending_packets.pop_front() else {
+                return Ok(None);
+            };
             if let Some(track) = pkt.side_data.iter().find_map(|s| match s {
                 wedeo_core::SideData::OggLink { header, .. } => header.tracks.first(),
                 _ => None,
             }) {
-                let fresh = Self::with_noise_order(
-                    track,
-                    self.ctx.clone(),
-                    self.channel_first_anticollapse,
-                )?;
+                let fresh =
+                    Self::with_compatibility(track, self.ctx.clone(), self.ffmpeg_compatibility)?;
                 self.inner = fresh.inner;
                 self.header_skip = fresh.header_skip;
                 self.skip_left = None;
@@ -247,6 +258,45 @@ impl Decoder for OpusDecoderWrapper {
                 }
             };
 
+            let n = samples_per_channel;
+            if self.ffmpeg_compatibility {
+                let split = match &self.inner {
+                    OpusStreams::Single(d) => d.has_silk_layers(),
+                    OpusStreams::Mapped(d) => (0..d.layout().streams())
+                        .any(|i| d.stream_decoder(i).is_some_and(|s| s.has_silk_layers())),
+                };
+                if split || self.timeline.is_some() {
+                    let timeline = self.timeline.get_or_insert_with(|| {
+                        super::opus_silk::Timeline::new(&self.inner, self.channels)
+                    });
+                    let count = timeline.push(&pkt, &mut self.decode_buf, n, &mut self.inner)?;
+                    if count == 0 {
+                        continue;
+                    }
+                    return Ok(Some((pkt, count)));
+                }
+            }
+            return Ok(Some((pkt, n)));
+        }
+    }
+}
+
+impl Decoder for OpusDecoderWrapper {
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
+        match packet {
+            Some(pkt) => {
+                self.pending_packets.push_back(pkt.clone());
+                Ok(SendStatus::Accepted)
+            }
+            None => {
+                self.drained = true;
+                Ok(SendStatus::Accepted)
+            }
+        }
+    }
+
+    fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
+        while let Some((pkt, samples_per_channel)) = self.decode_next()? {
             let total_samples = samples_per_channel * self.channels;
             let mut plane = self.ctx.pool.acquire_reused(total_samples * 4);
             let bytes = plane
@@ -283,6 +333,11 @@ impl Decoder for OpusDecoderWrapper {
             let key = (pkt.pos, pkt.pts);
             let first = *self.first_packet.get_or_insert(key) == key;
             let (packet_skip, trim_end) = extract_sample_trim(&pkt);
+            let trim_end = if self.ffmpeg_compatibility && trim_end > samples_per_channel {
+                0
+            } else {
+                trim_end
+            };
             let mut skip = self
                 .skip_left
                 .unwrap_or(if first { self.header_skip } else { 0 });
@@ -341,6 +396,7 @@ impl Decoder for OpusDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        self.timeline = None;
         match &mut self.inner {
             OpusStreams::Single(dec) => dec.reset_state(),
             OpusStreams::Mapped(dec) => dec.reset_state(),
@@ -367,7 +423,7 @@ impl DecoderFactory for OpusDecoderFactory {
     }
 
     fn open_ffmpeg(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
-        Ok(Box::new(OpusDecoderWrapper::with_noise_order(
+        Ok(Box::new(OpusDecoderWrapper::with_compatibility(
             track, ctx, true,
         )?))
     }
