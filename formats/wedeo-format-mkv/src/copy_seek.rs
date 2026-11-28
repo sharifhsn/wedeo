@@ -132,6 +132,29 @@ impl MkvDemuxer {
         }
         let (cut, pos) = anchor.unwrap_or((i64::MIN, origin));
         self.rewind_copy(pos, checkpoint.as_ref())?;
+        if Some(pos) == self.first_cluster_offset {
+            // ff_read_frame_flush clears the discovery-time CodecDelay skip.
+            // Matroska does not reinject it when seeking to the first cluster.
+            // On a pipe that side datum may already be on the replayed packet.
+            for (track, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
+                let Some(pad) = desc
+                    .params
+                    .audio()
+                    .map(|a| a.initial_padding)
+                    .filter(|&n| n != 0)
+                else {
+                    continue;
+                };
+                let side = self
+                    .pending_packets
+                    .iter_mut()
+                    .find(|p| p.track_id == desc.id)
+                    .map_or(&mut track.pending_side_data, |p| &mut p.side_data);
+                if let Some(i) = side.iter().position(|item| matches!(item, wedeo_core::SideData::SampleTrim { skip_start, skip_end: 0 } if *skip_start == pad)) {
+                    side.remove(i);
+                }
+            }
+        }
         while let RecvStatus::Ready(p) = self.read_packet()? {
             if p.pts.get().is_none_or(|ts| ts >= cut) {
                 self.pending_packets.push_front(p);

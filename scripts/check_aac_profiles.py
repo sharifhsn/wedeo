@@ -138,6 +138,17 @@ def main():
                     assert compare(dest, profile, 2, pipe=True) == raw_frames
             print(profile, "presentation sample frames", count)
 
+        # Matroska's initial CodecDelay is consumed during discovery. An
+        # explicit seek to zero clears it before the decoder is started.
+        delayed = root / "eld.mka"
+        run(*ff, "-i", fixtures / "aac_eld.m4a", "-c", "copy", "-f", "matroska", delayed)
+        after = ["-t", "0.15", "-f", "s16le", "-"]
+        gold = sample_array("h", run(*ff, "-threads", "1", "-ss", "0", "-i", delayed, *after))
+        for path in (delayed, "pipe:0"):
+            got = sample_array("h", run(*wd, "-ss", "0", "-i", path, *after,
+                                       data=delayed.read_bytes() if path == "pipe:0" else None))
+            assert gold and len(gold) == len(got) and max(abs(a-b) for a,b in zip(gold, got)) <= 1
+
         # In-band or implicit PS can expose stereo from a one-channel core.
         assert compare(fixtures / "aac_he_mono.m4a", "he", 2) == 16060
 
