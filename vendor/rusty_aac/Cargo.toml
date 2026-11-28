@@ -1,0 +1,76 @@
+# Library manifest for the upstream sources identified in WEDEO.md.
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "rusty_aac"
+version = "2.3.0"
+publish = false
+authors = ["Mata Network <https://www.mata.network>"]
+build = false
+exclude = ["supply-chain/"]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Pure-Rust AAC decoder (LC, Main, LTP, HE-AAC v1/v2 SBR+PS, ER LD/ELD; sample-exact vs FFmpeg on the ISO conformance suite) and AAC-LC encoder (~5x faster than FFmpeg's native encoder, PEAQ-measured). No C/FFI. ADTS/MP4/LATM-LOAS, 7.1 + PCE layouts."
+homepage = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+readme = "README.md"
+keywords = [
+    "aac",
+    "audio",
+    "codec",
+    "decoder",
+    "encoder",
+]
+categories = [
+    "multimedia::audio",
+    "multimedia::encoding",
+]
+license = "Apache-2.0"
+repository = "https://github.com/Remade-With-Rust/remade_ffmpeg_rs"
+
+[features]
+default = ["simd"]
+lab = []
+profile = []
+simd = []
+simd-avx512 = ["simd"]
+
+[lib]
+name = "rusty_aac"
+path = "src/lib.rs"
+
+[lints.clippy]
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_ptr_alignment = "allow"
+cast_sign_loss = "allow"
+excessive_precision = "allow"
+float_cmp = "allow"
+float_cmp_const = "allow"
+if_not_else = "allow"
+imprecise_flops = "allow"
+inline_always = "allow"
+many_single_char_names = "allow"
+match_same_arms = "allow"
+missing_const_for_fn = "allow"
+needless_range_loop = "allow"
+option_if_let_else = "allow"
+redundant_clone = "allow"
+similar_names = "allow"
+struct_excessive_bools = "allow"
+suboptimal_flops = "allow"
+too_long_first_doc_paragraph = "allow"
+too_many_lines = "allow"
+unreadable_literal = "allow"
+useless_let_if_seq = "allow"
+
+[lints.clippy.nursery]
+level = "warn"
+priority = -1
+
+[lints.clippy.pedantic]
+level = "warn"
+priority = -1

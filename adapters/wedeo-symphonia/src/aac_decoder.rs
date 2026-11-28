@@ -8,6 +8,7 @@ use wedeo_syntax::aac::{AudioSpecificConfig, aot};
 pub(crate) struct AacDecoder {
     config: StreamConfig,
     explicit_mono_sbr: bool,
+    ffmpeg_overlap: bool,
     decoder: Option<Decoder>,
     rate: u32,
     layout: ChannelLayout,
@@ -38,11 +39,19 @@ impl AacDecoder {
         Ok(Self {
             config,
             explicit_mono_sbr,
+            ffmpeg_overlap: false,
             decoder: Some(decoder),
             rate,
             layout,
         })
     }
+    pub fn use_ffmpeg_overlap(&mut self) {
+        self.ffmpeg_overlap = true;
+        if let Some(decoder) = &mut self.decoder {
+            decoder.set_ffmpeg_overlap(true);
+        }
+    }
+
     pub fn reset(&mut self) {
         self.decoder = None;
     }
@@ -53,10 +62,10 @@ impl AacDecoder {
         pool: &Arc<BufferPool>,
     ) -> Result<AudioBlock> {
         if self.decoder.is_none() {
-            self.decoder = Some(
-                Decoder::with_stream_config(self.config.clone())
-                    .map_err(|_| symphonia::core::errors::Error::DecodeError("AAC reset failed"))?,
-            );
+            let mut decoder = Decoder::with_stream_config(self.config.clone())
+                .map_err(|_| symphonia::core::errors::Error::DecodeError("AAC reset failed"))?;
+            decoder.set_ffmpeg_overlap(self.ffmpeg_overlap);
+            self.decoder = Some(decoder);
         }
         let (block, count) = wedeo_syntax::aac::decode_raw_blocks(
             self.decoder.as_mut().unwrap(),

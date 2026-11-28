@@ -184,7 +184,7 @@ impl Compiler<'_> {
             .reg
             .find_decoder(t.codec_id)
             .ok_or_else(|| bad(format!("no decoder for {}", t.codec_id.name())))?
-            .open(t, ctx)?;
+            .open_ffmpeg(t, ctx)?;
         let dec = crate::pcm_errors::for_decoder(dec, t.codec_id, self.pcm_errors);
         let pkt = ops::packet_contract_from_track(t);
         let c = AudioContract::new(

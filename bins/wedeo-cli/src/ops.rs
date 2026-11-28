@@ -2737,11 +2737,13 @@ fn build_transcode_graph(
                     })?;
                     let mut ctx = CodecContext::new(Arc::clone(&pool));
                     ctx.error_policy = policy;
-                    let decoder = crate::pcm_errors::for_decoder(
-                        dec_factory.open(in_track, ctx)?,
-                        in_track.codec_id,
-                        req.pcm_errors,
-                    );
+                    let decoder = if req.ffmpeg_input_clock.is_some() {
+                        dec_factory.open_ffmpeg(in_track, ctx)?
+                    } else {
+                        dec_factory.open(in_track, ctx)?
+                    };
+                    let decoder =
+                        crate::pcm_errors::for_decoder(decoder, in_track.codec_id, req.pcm_errors);
                     let n_dec = builder.add_sample_clocked_decoder_at(
                         decoder,
                         in_pkt_contract,

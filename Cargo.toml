@@ -21,7 +21,7 @@ members = [
     "bins/wedeo-cli",
     "tests/wedeo-oracle",
 ]
-exclude = ["bins/wedeo-wasm"]
+exclude = ["bins/wedeo-wasm", "vendor/rusty_aac"]
 resolver = "3"
 
 [profile.wasm-release]
@@ -44,6 +44,7 @@ categories = ["multimedia::video", "multimedia::encoding"]
 all = { level = "deny", priority = -1 }
 
 [workspace.dependencies]
+rusty_aac = { path = "vendor/rusty_aac", version = "=2.3.0" }
 bitflags = "2"
 divan = "0.1.21"
 pollster = "0.4"

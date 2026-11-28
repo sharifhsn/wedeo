@@ -265,6 +265,10 @@ pub trait Decoder: Send {
 pub trait DecoderFactory: Send + Sync {
     fn descriptor(&self) -> &DecoderDescriptor;
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>>;
+    /// Open with FFmpeg reconstruction rules when a codec has multiple supported interpretations.
+    fn open_ffmpeg(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        self.open(track, ctx)
+    }
     fn options(&self) -> &'static [OptionSchema] {
         &[]
     }

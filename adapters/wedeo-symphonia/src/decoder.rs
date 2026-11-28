@@ -927,6 +927,17 @@ impl DecoderFactory for SymphoniaDecoderFactory {
         Ok(Box::new(SymphoniaDecoderWrapper::new(track, ctx)?))
     }
 
+    fn open_ffmpeg(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        if track.codec_id != CodecId::Aac {
+            return self.open(track, ctx);
+        }
+        let mut decoder = SymphoniaDecoderWrapper::new(track, ctx)?;
+        if let Backend::Aac(aac) = &mut decoder.inner {
+            aac.use_ffmpeg_overlap();
+        }
+        Ok(Box::new(decoder))
+    }
+
     fn options(&self) -> &'static [OptionSchema] {
         SYMPHONIA_DECODER_OPTIONS
     }

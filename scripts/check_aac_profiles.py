@@ -170,6 +170,23 @@ def main():
         index = json.loads(run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
                                "packet=pos,size", "-of", "json", single))["packets"]
         units = [wire[int(p["pos"]):int(p["pos"])+int(p["size"])] for p in index]
+        # Join independently valid access units across different overlap windows.
+        # The FFmpeg entry point reconstructs the entire join using its short slope.
+        joined = root / "joined.aac"
+        joined.write_bytes(wire * 2)
+        expected = read(joined)
+        for route in ([], ["-filter_complex", "[0:a]anull[a]", "-map", "[a]"]):
+            raw = run(*wd, "-i", "pipe:0", *route, "-f", "s16le", "-", data=joined.read_bytes())
+            actual = sample_array("h", raw)
+            assert len(actual) == len(expected) == 2048 * len(units)
+            assert max(abs(a-b) for a,b in zip(actual, expected)) <= 1, route
+        # The native API continues to window the two slopes independently.
+        run(args.wedeo, "transcode", "-y", "-i", joined, "-o", wav, "--audio", "pcm_s16le")
+        iso = read(wav)
+        assert len(iso) == len(expected)
+        mismatches = {i // 1024 for i,(a,b) in enumerate(zip(iso, expected)) if abs(a-b)>1}
+        assert mismatches == {len(units)}, mismatches
+
         packed = bytearray()
         for start in range(0, len(units), 3):
             group = units[start:start+3]

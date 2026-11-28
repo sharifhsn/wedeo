@@ -15,7 +15,7 @@ rusty_mp3 = "=1.2.2"
 rusty_vorbis = "=0.1.5"
 vorbis-enc = "=0.1.1"
 ogg = { version = "=0.9.2", default-features = false }
-rusty_aac = "=2.3.0"
+rusty_aac.workspace = true
 rustdct = "0.7.1"
 aifc = "0.7.0"
 audio-codec-algorithms = "0.8.1"

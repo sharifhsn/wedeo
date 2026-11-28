@@ -40,6 +40,8 @@ target/debug/wedeo ffmpeg -ss 0.4 -i recording.ts -t 0.15 -map 0:a:0 -c:a pcm_s1
 
 For joined transport recordings, the FFmpeg interface corrects large timestamp jumps across the selected streams. Set `-dts_delta_threshold` in seconds to change the default 10-second threshold, or use `-copyts` to retain the recorded jumps.
 
+When an AAC edit joins incompatible window lengths, `wedeo ffmpeg` reconstructs the join with the FFmpeg short window. The native `transcode` command applies each frame’s own window as specified by ISO AAC.
+
 When copying compressed audio from TS on stdin, input-side `-ss` can retain preceding packets in the output. Place `-ss` after `-i pipe:0` for output-side packet selection.
 
 The source checkout also supports piped input for transcoding. To decode a

@@ -28,5 +28,5 @@ oxideav-aac = { version = "=0.1.7", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 oxideav-ac3 = { version = "=0.0.11", optional = true }
 wedeo-core.workspace = true
-rusty_aac = { version = "=2.3.0", optional = true }
+rusty_aac = { workspace = true, optional = true }
 oxideav-wavpack = { version = "=0.0.4", optional = true }
