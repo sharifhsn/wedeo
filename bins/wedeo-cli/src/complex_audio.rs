@@ -101,6 +101,7 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
     )
 }
 struct OpenInput {
+    copy_padding: Vec<Option<u32>>,
     trim_clock: crate::input_clock::InputTrimClock,
     header: ContainerHeader,
     packets: split::Source,
@@ -512,7 +513,7 @@ pub fn build(
     if spec.graph.is_none() {
         let mut audio = 0;
         for &(_, i, port) in &physical {
-            match headers[i].tracks[port].params.media_type() {
+            match demuxers[i].header().tracks[port].params.media_type() {
                 MediaType::Audio => {
                     copy_only[i] &= req.audio_encoder(audio) == Some("copy");
                     audio += 1;
@@ -549,11 +550,18 @@ pub fn build(
     for (((input, demux), ports), copy) in
         spec.inputs.iter().zip(demuxers).zip(enabled).zip(copy_only)
     {
-        let trim_clock = input.clock.trim_clock(demux.header());
+        let source = demux.header();
+        let copy_padding = source
+            .tracks
+            .iter()
+            .map(|track| ops::matroska_copy_padding(track, source.format_name, out_fmt))
+            .collect();
+        let trim_clock = input.clock.trim_clock(source);
         let demux = input.clock.apply(demux, ports.into_iter(), copy)?;
         let mut header = demux.header().clone();
         input.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {
+            copy_padding,
             trim_clock,
             header,
             packets: split::Source::packets(demux),
@@ -615,11 +623,7 @@ pub fn build(
                         port,
                         decoded: false,
                         format: input.header.format_name,
-                        copy_padding: ops::matroska_copy_padding(
-                            &headers[i].tracks[p],
-                            headers[i].format_name,
-                            out_fmt,
-                        ),
+                        copy_padding: input.copy_padding[p],
                         input_clip: clip(&spec.inputs[i])?,
                         trim_clock: compiler.opened[i].trim_clock,
                         copy_window: copy_windows[i],

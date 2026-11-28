@@ -4581,9 +4581,6 @@ pub(crate) fn matroska_copy_padding(
         return None;
     }
     let a = input.params.audio()?;
-    if input_format == "mp3" && input.codec_id == CodecId::Mp3 {
-        return Some(0);
-    }
     if input_format == "mp4"
         && matches!(
             input.codec_id,
@@ -4922,6 +4919,14 @@ impl PacketTransformNode {
             });
             // The selected packets now carry presentation timestamps. The
             // original whole-file edits and declared duration cannot be replayed.
+            // Elementary MP3 stores its gapless leading skip for a complete
+            // transfer. The packet cut follows the selected coded window.
+            if format == "mp3"
+                && matches!(output_format, "mkv" | "matroska")
+                && let StreamParams::Audio(a) = &mut track.params
+            {
+                a.initial_padding = 0;
+            }
             track.edit_list.clear();
             track.set_indexed_gapless(None);
             track.audio_extent = None;
