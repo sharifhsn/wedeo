@@ -48,7 +48,7 @@ struct MkvTrackState {
     track_number: u64,
     track_uid: u64,
     track_id: TrackId,
-    default_duration_ticks: i64,
+    default_duration_ns: u64,
     codec_delay_ticks: i64,
     time_base: Rational,
     last_max_pts: Option<i64>,
@@ -462,29 +462,6 @@ impl MkvDemuxer {
         for (ts, desc) in self.tracks.iter_mut().zip(&self.header.tracks) {
             ts.codec_delay_ticks = crate::codec_delay_ticks(desc, self.segment_time_base);
             ts.time_base = self.segment_time_base;
-            if ts.default_duration_ticks > 0 {
-                // default_duration_ticks was temporarily stored in nanoseconds; convert to ticks
-                ts.default_duration_ticks = if desc.params.video().is_some()
-                    || matches!(
-                        desc.codec_id,
-                        CodecId::Vorbis
-                            | CodecId::Alac
-                            | CodecId::Aac
-                            | CodecId::Ac3
-                            | CodecId::Eac3
-                            | CodecId::Flac
-                            | CodecId::AdpcmMs
-                            | CodecId::AdpcmImaWav
-                    ) {
-                    rescale_q(
-                        ts.default_duration_ticks,
-                        Rational::new(1, 1_000_000_000),
-                        self.segment_time_base,
-                    )
-                } else {
-                    (ts.default_duration_ticks as u64 / self.timecode_scale_ns) as i64
-                };
-            }
         }
 
         if let Some(dur_ticks) = duration_ticks {
@@ -979,7 +956,7 @@ impl MkvDemuxer {
             track_number,
             track_uid,
             track_id,
-            default_duration_ticks: default_duration_ns as i64,
+            default_duration_ns,
             codec_delay_ticks: 0,
             time_base: self.segment_time_base,
             last_max_pts: None,
@@ -1596,44 +1573,28 @@ impl MkvDemuxer {
         };
 
         let frame_count = ranges.len() as i64;
-        let base_pts = self.cluster_timecode + i64::from(timecode_delta);
+        let base_pts = self
+            .cluster_timecode
+            .saturating_add(i64::from(timecode_delta));
         let track = &mut self.tracks[track_idx];
-        let per_frame_dur = if let Some(bd) = block_duration {
-            if frame_count > 0 {
-                bd / frame_count
-            } else {
-                bd
+        // A lace shares one block clock. Matroska scales the complete default
+        // interval before dividing it among packets, retaining fractional ticks.
+        let total = match block_duration.filter(|&ticks| ticks > 0) {
+            Some(ticks) => ticks,
+            None => {
+                let ns = u128::from(track.default_duration_ns) * frame_count as u128;
+                let ns = i64::try_from(ns)
+                    .map_err(|_| Error::invalid_data("mkv", "lace duration exceeds clock range"))?;
+                rescale_q(ns, Rational::new(1, 1_000_000_000), track.time_base)
             }
-        } else {
-            track.default_duration_ticks
         };
-
+        let mut offset = 0i64;
+        let mut clock = base_pts.saturating_sub(track.codec_delay_ticks);
+        let mut have_timecode = true;
         for (i, range) in ranges.into_iter().enumerate() {
-            let pts_ticks =
-                (base_pts + (i as i64) * per_frame_dur).saturating_sub(track.codec_delay_ticks);
-            let pts = Timestamp::new(pts_ticks);
-
-            // VFR + B-frame rule (ARCHITECTURE.md §6.1):
-            // SimpleBlock/Block stores PTS only. Never fabricate corrupt non-monotonic DTS!
-            let dts = match track.last_max_pts {
-                None => {
-                    track.last_max_pts = Some(pts_ticks);
-                    pts
-                }
-                Some(max_pts) if pts_ticks >= max_pts => {
-                    track.last_max_pts = Some(pts_ticks);
-                    if track.saw_reordering {
-                        Timestamp::NONE
-                    } else {
-                        pts
-                    }
-                }
-                Some(_) => {
-                    track.saw_reordering = true;
-                    Timestamp::NONE
-                }
-            };
-
+            let next = (i128::from(total) * (i + 1) as i128 / i128::from(frame_count)) as i64;
+            let per_frame_dur = next - offset;
+            offset = next;
             let desc = &self.header.tracks[track_idx];
             let payload = &frame_payload[range];
             let buffer = if desc.codec_id == CodecId::WavPack {
@@ -1648,8 +1609,6 @@ impl MkvDemuxer {
                 Buffer::from_slice(payload)
             };
             let mut pkt = Packet::new(buffer, track.track_id, track.time_base);
-            pkt.pts = pts;
-            pkt.dts = dts;
             pkt.duration = if per_frame_dur == 0
                 && matches!(desc.codec_id, CodecId::AdpcmMs | CodecId::AdpcmImaWav)
             {
@@ -1684,6 +1643,18 @@ impl MkvDemuxer {
                     Rounding::Down,
                     false,
                 )
+            } else if desc.codec_id == CodecId::Opus && per_frame_dur == 0 {
+                opus1::packet::nb_samples(payload, opus1::SampleRate::Hz48000)
+                    .ok()
+                    .map_or(0, |n| {
+                        wedeo_core::rescale_q_rnd(
+                            n as i64,
+                            Rational::new(1, 48000),
+                            track.time_base,
+                            Rounding::Down,
+                            false,
+                        )
+                    })
             } else if desc.codec_id == CodecId::Flac && per_frame_dur == 0 {
                 let a = desc
                     .params
@@ -1699,8 +1670,42 @@ impl MkvDemuxer {
             } else {
                 per_frame_dur
             };
+            let pts_ticks = clock;
+            let known = have_timecode || desc.params.audio().is_some() && pkt.duration > 0;
+            let pts = Timestamp::from_option(known.then_some(pts_ticks));
+
+            // VFR + B-frame rule (ARCHITECTURE.md §6.1):
+            // SimpleBlock/Block stores PTS only. Never fabricate corrupt non-monotonic DTS!
+            let dts = match track.last_max_pts {
+                _ if !known => Timestamp::NONE,
+                None => {
+                    track.last_max_pts = Some(pts_ticks);
+                    pts
+                }
+                Some(max_pts) if pts_ticks >= max_pts => {
+                    track.last_max_pts = Some(pts_ticks);
+                    if track.saw_reordering {
+                        Timestamp::NONE
+                    } else {
+                        pts
+                    }
+                }
+                Some(_) => {
+                    track.saw_reordering = true;
+                    Timestamp::NONE
+                }
+            };
+
+            pkt.pts = pts;
+            pkt.dts = dts;
+            // A zero lace interval leaves the following container timecode
+            // unknown. Audio parsers can advance it using the packet duration.
+            have_timecode &= per_frame_dur > 0;
+            if known {
+                clock = pts_ticks.saturating_add(pkt.duration);
+            }
             pkt.pos = Some(block_pos);
-            if is_keyframe && i == 0 {
+            if is_keyframe {
                 pkt.flags |= PacketFlags::KEY;
             }
             if is_discardable {
@@ -1761,7 +1766,8 @@ impl MkvDemuxer {
                     block_bytes = Some((child.data_offset, read_bytes(&mut self.io, child.size)?));
                 }
                 BLOCK_DURATION => {
-                    block_duration = Some(read_uint(&mut self.io, child.size)? as i64);
+                    block_duration =
+                        Some(read_uint(&mut self.io, child.size)?.min(i64::MAX as u64) as i64);
                 }
                 REFERENCE_BLOCK => {
                     let _ = read_sint(&mut self.io, child.size)?;
