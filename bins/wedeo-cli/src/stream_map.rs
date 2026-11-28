@@ -2,6 +2,22 @@
 //! previously selected matches for a negative map (fftools/ffmpeg_opt.c).
 use wedeo::core::{ContainerHeader, Error, MediaType, Result, TrackDescriptor, TrackDisposition};
 
+pub(crate) fn output_option<'a>(
+    opts: &'a [(String, String)],
+    key: &str,
+    stream: u32,
+    kind: &str,
+    ordinal: usize,
+) -> Option<&'a str> {
+    let index = format!("{key}:{stream}");
+    let media = format!("{key}:{kind}");
+    let specific = format!("{media}:{ordinal}");
+    opts.iter()
+        .rev()
+        .find(|(k, _)| k == key || k == &index || k == &media || k == &specific)
+        .map(|(_, s)| s.as_str())
+}
+
 /// These Wedeo muxers accept exactly one audio stream.
 pub(crate) fn single_audio_output(format: &str) -> bool {
     matches!(

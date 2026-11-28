@@ -11,6 +11,7 @@ mod decoded_proof;
 mod ffmpeg_compat;
 mod ffprobe;
 mod flac_output;
+mod frame_limit;
 mod frame_png;
 mod frame_rgb24;
 mod input_clock;

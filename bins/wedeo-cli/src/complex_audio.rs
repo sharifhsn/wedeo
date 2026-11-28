@@ -457,7 +457,26 @@ pub fn build(
     );
     // Resolve the visible stream map first. A physical copy branch may need a
     // second cursor over the same source as a decoded filtergraph input.
-    if req.start_sec.is_none() && req.duration_sec.is_none() {
+    let limited = if req
+        .codec_options
+        .iter()
+        .any(|(key, _)| key.split(':').next() == Some("frames"))
+    {
+        let mut mapped: Vec<_> = physical
+            .iter()
+            .map(|&(pos, i, p)| (pos, true, headers[i].tracks[p].params.media_type()))
+            .chain(
+                outputs
+                    .iter()
+                    .map(|(pos, _)| (*pos, false, MediaType::Audio)),
+            )
+            .collect();
+        mapped.sort_by_key(|&(pos, physical, _)| (pos, physical));
+        req.has_frame_limit(mapped.into_iter().map(|(_, _, kind)| kind))
+    } else {
+        false
+    };
+    if !limited && req.start_sec.is_none() && req.duration_sec.is_none() {
         let mut aliases = BTreeMap::new();
         let stores_edits = crate::ops::audio_edit_tracks(out_fmt, &req.codec_options)?;
         let mut audio = 0;

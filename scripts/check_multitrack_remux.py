@@ -215,6 +215,23 @@ def check_soundtrack_selection(cli, root, oracle):
                 "-t", "0.1", "-c:a", codec, "-f", "s16le", "-"]
         expected = subprocess.check_output([oracle, "-v", "error", *opts])
         assert expected and subprocess.check_output([*cli, "ffmpeg", *opts]) == expected, codec
+    # Frame limits count copied packets or blocks entering the encoder sync
+    # queue. The last admitted PCM block may contain several AAC frames.
+    for limit in ("0", "1", "2"):
+        opts = ["-i", first, "-frames:a", limit, "-f", "s16le", "-"]
+        gold = subprocess.check_output([oracle, "-v", "error", *opts])
+        assert subprocess.check_output([*cli, "ffmpeg", *opts]) == gold
+        assert len(gold) == min(8631, int(limit) * 4096) * 2
+    packet_fields = ["-show_packets", "-show_entries", "packet=stream_index,pts,dts,duration", "-of", "json"]
+    for codecs in (["-c", "copy"], ["-c:a", "pcm_s16le"], ["-c:a", "aac", "-c:a:1", "copy"]):
+        opts = ["-y", "-i", first, "-i", stereo, "-map", "0:a", "-map", "1:a",
+                *codecs, "-frames:a:0", "1", "-f", "mp4"]
+        run(oracle, "-v", "error", *opts, ref)
+        run(*cli, "ffmpeg", *opts, got)
+        assert json.loads(run(probe, "-v", "error", *packet_fields, ref)) == json.loads(
+            run(probe, "-v", "error", *packet_fields, got)), codecs
+        if codecs == ["-c", "copy"]:
+            assert streams(ref) == streams(got)
     print("Soundtrack selection, dispositions and independent PCM readback passed.")
 
 

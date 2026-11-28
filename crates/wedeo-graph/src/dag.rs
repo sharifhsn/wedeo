@@ -109,6 +109,14 @@ pub trait GraphNode: Send {
         None
     }
 
+    /// Synchronizers need individual branch EOF after the upstream decoder or encoder drains.
+    fn needs_port_eof(&self) -> bool {
+        false
+    }
+    fn finish_port(&mut self, _port: usize) -> Result<Vec<(usize, GraphItem)>> {
+        Ok(Vec::new())
+    }
+
     /// Flush internal state at end-of-stream, returning any remaining `(output_port, GraphItem)` pairs.
     fn flush(&mut self, pool: &BufferPool) -> Result<Vec<(usize, GraphItem)>>;
     /// One bounded drain batch. Most nodes have a fixed-size tail; streaming
@@ -2373,7 +2381,29 @@ impl GraphStream {
         self.graph.health()
     }
 }
+struct PortDrain {
+    remaining: Vec<usize>,
+    ready: VecDeque<NodeId>,
+    flushed: Vec<bool>,
+}
+impl PortDrain {
+    fn new(graph: &CompiledGraph) -> Self {
+        let mut remaining = vec![0; graph.nodes.len()];
+        for edges in &graph.outgoing {
+            for &(_, target, _) in edges {
+                remaining[target.index()] += 1;
+            }
+        }
+        Self {
+            remaining,
+            ready: VecDeque::new(),
+            flushed: vec![false; graph.nodes.len()],
+        }
+    }
+}
+
 struct Cursor {
+    port_drain: Option<PortDrain>,
     input_finished: Vec<Option<bool>>,
     sources: VecDeque<NodeId>,
     flush: usize,
@@ -2385,6 +2415,11 @@ struct Cursor {
 impl Cursor {
     fn new(graph: &CompiledGraph) -> Self {
         let mut cursor = Self {
+            port_drain: graph
+                .nodes
+                .iter()
+                .any(|n| n.needs_port_eof())
+                .then(|| PortDrain::new(graph)),
             input_finished: graph
                 .nodes
                 .iter()
@@ -2419,8 +2454,13 @@ impl Cursor {
                 self.input_finished[id.index()] = Some(true);
             }
         }
-        self.sources
-            .retain(|id| self.input_finished[id.index()] != Some(true));
+        self.sources.retain(|id| {
+            let closed = self.input_finished[id.index()] == Some(true);
+            if closed && let Some(drain) = &mut self.port_drain {
+                drain.ready.push_back(*id);
+            }
+            !closed
+        });
     }
 }
 
@@ -2483,27 +2523,68 @@ impl CompiledGraph {
         }
         health
     }
+    fn flush_node(&mut self, id: NodeId, c: &mut Cursor, pool: &BufferPool) -> Result<bool> {
+        if c.unused_outputs(self, id) {
+            return Ok(false);
+        }
+        let (items, more) = self.nodes[id.index()].flush_batch(pool)?;
+        for (port, item) in items {
+            Self::count_item(&item, &mut c.packets, &mut c.units);
+            self.enqueue_outgoing(id, port, item, &mut c.queue);
+        }
+        self.drain_work_queue(pool, c)?;
+        Ok(more)
+    }
+
+    fn finish_branch(&mut self, id: NodeId, c: &mut Cursor, pool: &BufferPool) -> Result<()> {
+        if self.flush_node(id, c, pool)? {
+            c.port_drain.as_mut().unwrap().ready.push_front(id);
+            return Ok(());
+        }
+        c.port_drain.as_mut().unwrap().flushed[id.index()] = true;
+        for &(_, target, port) in &self.outgoing[id.index()] {
+            let drain = c.port_drain.as_mut().unwrap();
+            drain.remaining[target.index()] -= 1;
+            if drain.remaining[target.index()] == 0 {
+                drain.ready.push_back(target);
+            }
+            if self.nodes[target.index()].needs_port_eof() {
+                for (out_port, item) in self.nodes[target.index()].finish_port(port)? {
+                    Self::count_item(&item, &mut c.packets, &mut c.units);
+                    self.enqueue_outgoing(target, out_port, item, &mut c.queue);
+                }
+                if c.input_finished[target.index()] == Some(false)
+                    && self.nodes[target.index()].input_finished() == Some(true)
+                {
+                    c.input_finished[target.index()] = Some(true);
+                    c.close_unused_inputs(self);
+                }
+            }
+        }
+        self.drain_work_queue(pool, c)
+    }
+
     /// Execute one source pull or one EOS drain before yielding downstream.
     fn step(&mut self, c: &mut Cursor, pool: &BufferPool) -> Result<bool> {
+        if let Some(id) = c.port_drain.as_mut().and_then(|d| d.ready.pop_front()) {
+            self.finish_branch(id, c, pool)?;
+            return Ok(true);
+        }
         if let Some(id) = c.sources.pop_front() {
             if let RecvStatus::Ready((port, item)) = self.nodes[id.index()].pull(pool)? {
                 Self::count_item(&item, &mut c.packets, &mut c.units);
                 self.enqueue_outgoing(id, port, item, &mut c.queue);
                 c.sources.push_back(id);
+            } else if let Some(drain) = &mut c.port_drain {
+                drain.ready.push_back(id);
             }
         } else if let Some(&id) = self.order.get(c.flush) {
-            if c.unused_outputs(self, id) {
-                c.flush += 1;
-                return Ok(true);
-            }
-            let (items, more) = self.nodes[id.index()].flush_batch(pool)?;
-            for (port, item) in items {
-                Self::count_item(&item, &mut c.packets, &mut c.units);
-                self.enqueue_outgoing(id, port, item, &mut c.queue);
-            }
-            if !more {
+            if c.port_drain.as_ref().is_some_and(|d| d.flushed[id.index()])
+                || !self.flush_node(id, c, pool)?
+            {
                 c.flush += 1;
             }
+            return Ok(true);
         } else {
             if !c.finished {
                 for &id in &self.order {

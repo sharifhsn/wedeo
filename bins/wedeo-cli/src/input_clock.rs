@@ -189,7 +189,7 @@ pub(crate) struct EncoderBlockSize {
 }
 
 impl EncoderBlockSize {
-    fn samples(&self) -> Option<i64> {
+    pub(crate) fn samples(&self) -> Option<i64> {
         let n = match &self.first_block {
             Some(selected) => *selected.get()?,
             None => self.configured,

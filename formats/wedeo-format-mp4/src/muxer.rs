@@ -168,6 +168,7 @@ pub struct Mp4Muxer {
     frag_seq: u32,
     pending_moov: bool,
     clipped_copy: bool,
+    limited_mp3_encoders: Vec<TrackId>,
     omit_empty_tracks: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
@@ -198,6 +199,7 @@ impl Mp4Muxer {
             frag_seq: 0,
             pending_moov: false,
             clipped_copy: false,
+            limited_mp3_encoders: Vec::new(),
             omit_empty_tracks: false,
             initial_index: false,
             fragment_origin: None,
@@ -230,6 +232,12 @@ impl Mp4Muxer {
         if self.fragmented && !self.policy.separate_origins {
             self.policy.omit_edits = true;
         }
+    }
+
+    /// A frame-limited FFmpeg export keeps the encoder's fully discarded
+    /// final MP3 packet on its reported clock (ff_af_queue_remove).
+    pub fn use_frame_limit_clock(&mut self, tracks: Vec<TrackId>) {
+        self.limited_mp3_encoders = tracks;
     }
 
     fn find_track(&self, track_id: TrackId) -> Option<usize> {
@@ -1000,6 +1008,13 @@ impl Mp4Muxer {
             .get()
             .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
         let track = &mut self.tracks[track_idx];
+        let mp3_encoder_clock = self.limited_mp3_encoders.contains(&track.track_id)
+            && !self.fragmented
+            && track.codec_id == CodecId::Mp3
+            && track.edit_list.is_empty()
+            && pkt.time_base == track_tb;
+        let flush_packet = mp3_encoder_clock && pkt.duration == 0
+            && pkt.side_data.iter().any(|s|matches!(s,wedeo_core::SideData::SampleTrim{skip_end,..} if *skip_end==track.audio_frame_samples && *skip_end>0));
         let samples = i64::from(track.audio_frame_samples);
         let input_dts = pkt.dts.get().or(pkt.pts.get());
         let vorbis_frames = track
@@ -1254,6 +1269,7 @@ impl Mp4Muxer {
                     end_trim
                 };
             if track.codec_id == CodecId::Mp3
+                && !flush_packet
                 && samples > 0
                 && end_trim == samples
                 && let Some(previous) = track.last_dts
@@ -1315,13 +1331,19 @@ impl Mp4Muxer {
         } else {
             track.audio_frame_samples
         };
-        let duration = if track.packet_trim {
+        let duration = if flush_packet {
+            0
+        } else if track.packet_trim {
             track.packet_duration(pkt, &mut dts, duration, coded_frame)?
         } else {
             duration
         };
         let timed_video = track.media_type == MediaType::Video && input_dts.is_some();
-        if timed_video || self.clipped_copy && track.media_type == MediaType::Audio {
+        if mp3_encoder_clock {
+            let end = dts.saturating_add(rescale_ts(pkt.duration));
+            track.end_pts = Some(track.end_pts.map_or(end, |old| old.max(end)));
+            track.edit_end_pts = track.end_pts;
+        } else if timed_video || self.clipped_copy && track.media_type == MediaType::Audio {
             let end = dts
                 .saturating_add(i64::from(cts_offset))
                 .saturating_add(i64::from(duration))

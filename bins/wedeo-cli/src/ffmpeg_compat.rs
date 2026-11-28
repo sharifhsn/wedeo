@@ -98,7 +98,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut format: Option<String> = None;
     let mut video_bitrate: Option<i64> = None;
     let mut audio_bitrate: Option<i64> = None;
-    let mut frames_video: Option<u64> = None;
+    let mut frame_limited = false;
     let mut video_disabled = false;
     let mut audio_disabled = false;
     let mut overwrite = false;
@@ -195,6 +195,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 offset_us = Some(crate::input_clock::duration_us(&text)?);
             }
             "-i" => {
+                if frame_limited {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        "frames is an output option",
+                    ));
+                }
                 let raw = next_arg(args, &mut i, "-i")?;
                 if !stream_tags.is_empty() {
                     return Err(Error::invalid_argument(
@@ -384,12 +390,31 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 };
                 codec_options.push((format!("{key}:{index}"), value));
             }
-            "-frames:v" | "-vframes" => {
-                let val = next_arg(args, &mut i, arg)?;
-                let n = val.parse::<u64>().map_err(|_| {
-                    Error::invalid_argument("ffmpeg", format!("invalid frame count '{val}'"))
-                })?;
-                frames_video = Some(n);
+            flag if matches!(flag, "-aframes" | "-vframes" | "-frames")
+                || flag.starts_with("-frames:") =>
+            {
+                let key = match flag {
+                    "-aframes" => "frames:a",
+                    "-vframes" => "frames:v",
+                    s => &s[1..],
+                };
+                if let Some((_, selector)) = key.split_once(':') {
+                    let supported = matches!(selector, "a" | "v")
+                        || selector.parse::<usize>().is_ok()
+                        || selector.split_once(':').is_some_and(|(k, n)| {
+                            matches!(k, "a" | "v") && n.parse::<usize>().is_ok()
+                        });
+                    if !supported {
+                        return Err(Error::unsupported(
+                            "ffmpeg",
+                            format!("unsupported frame-count stream selector '{selector}'"),
+                        ));
+                    }
+                }
+                let count = next_arg(args, &mut i, flag)?;
+                parse_frame_limit(&count)?;
+                codec_options.push((key.into(), count));
+                frame_limited = true;
             }
             "-ss" => {
                 let val = next_arg(args, &mut i, "-ss")?;
@@ -552,7 +577,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     if inputs.len() > 1 && !needs_graph {
         let transform = video_codec.as_deref().is_some_and(|c| c != "copy")
             || audio_codec.as_deref().is_some_and(|c| c != "copy")
-            || frames_video.is_some()
+            || frame_limited
             || size.is_some()
             || sample_rate.is_some()
             || channels.is_some()
@@ -646,7 +671,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     tr.audio_codec = audio_codec;
     tr.video_bitrate = video_bitrate;
     tr.audio_bitrate = audio_bitrate;
-    tr.frames_video = frames_video;
+
     tr.no_video = video_disabled;
     tr.no_audio = audio_disabled;
     tr.size = size;
@@ -761,6 +786,12 @@ pub(crate) fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<S
     args.get(*idx).cloned().ok_or_else(|| {
         Error::invalid_argument("ffmpeg", format!("option {flag} requires an argument"))
     })
+}
+
+fn parse_frame_limit(value: &str) -> Result<i64> {
+    value
+        .parse::<i64>()
+        .map_err(|_| Error::invalid_argument("ffmpeg", format!("invalid frame count '{value}'")))
 }
 
 pub(crate) fn parse_editlist_bool(s: &str) -> Result<bool> {

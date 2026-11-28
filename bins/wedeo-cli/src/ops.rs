@@ -1879,6 +1879,32 @@ impl TranscodeReq {
             DemuxPurpose::DecodeInputSeek
         }
     }
+    fn frame_limit(&self, stream: TrackId, kind: &str, ordinal: usize) -> Option<u64> {
+        crate::stream_map::output_option(&self.codec_options, "frames", stream.0, kind, ordinal)
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&n| n < i64::MAX as u64)
+    }
+    pub(crate) fn has_frame_limit(&self, kinds: impl IntoIterator<Item = MediaType>) -> bool {
+        if !self
+            .codec_options
+            .iter()
+            .any(|(k, _)| k.split(':').next() == Some("frames"))
+        {
+            return false;
+        }
+        let mut audio = 0;
+        let mut video = 0;
+        kinds.into_iter().enumerate().any(|(i, kind)| {
+            let (tag, ordinal) = match kind {
+                MediaType::Audio => ("a", &mut audio),
+                MediaType::Video => ("v", &mut video),
+                _ => return false,
+            };
+            let matched = self.frame_limit(TrackId(i as u32), tag, *ordinal).is_some();
+            *ordinal += 1;
+            matched
+        })
+    }
     pub(crate) fn audio_encoder(&self, ordinal: usize) -> Option<&str> {
         self.stream_option("c:a", ordinal)
             .or(self.audio_codec.as_deref())
@@ -2316,7 +2342,11 @@ fn build_transcode_graph(
         let visible = demuxer.header().tracks.len();
         let mut aliases = Vec::new();
         let stores_edits = audio_edit_tracks(&out_fmt, &req.codec_options)?;
-        if req.start_sec.is_none()
+        if !req.has_frame_limit(
+            selected
+                .iter()
+                .map(|&(_, i)| demuxer.header().tracks[i].params.media_type()),
+        ) && req.start_sec.is_none()
             && req.duration_sec.is_none()
             && !req.no_audio
             && demuxer.header().tracks.iter().any(&stores_edits)
@@ -2392,9 +2422,15 @@ fn build_transcode_graph(
         out_header.chapters = req.chapters.clone();
     }
 
+    let frame_limited = req.has_frame_limit(
+        selected
+            .iter()
+            .map(|&(_, i)| in_hdr.tracks[i].params.media_type()),
+    );
     let mut mux_inputs: Vec<PortContract> = Vec::new();
     let mut pending_mux_edges: Vec<(NodeId, usize)> = Vec::new();
 
+    let mut encode_links = Vec::new();
     let mut flac_blocks = Vec::new();
     let pool = BufferPool::new();
 
@@ -2439,6 +2475,15 @@ fn build_transcode_graph(
         match in_track.params.media_type() {
             MediaType::Video => {
                 let out_id = TrackId(out_header.tracks.len() as u32);
+                let video_ordinal = out_header
+                    .tracks
+                    .iter()
+                    .filter(|t| t.params.video().is_some())
+                    .count();
+                let video_limit = req
+                    .frame_limit(out_id, "v", video_ordinal)
+                    .or(req.frames_video);
+
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
@@ -2451,17 +2496,14 @@ fn build_transcode_graph(
                         pkt_contract.clone(),
                         out_id,
                     );
-                    remap.max_packets = req.frames_video;
-                    if let Some(clip) = trim_clip {
-                        clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(
-                            clip,
-                            &mut out_track,
-                            ffmpeg_output_clip,
-                            src.format,
-                            &out_fmt,
-                            req,
-                        );
+                    remap.max_packets = video_limit;
+                    let frame_window = frame_limited.then(|| {
+                        wedeo::graph::ClipRange::from_ticks(0, i64::MAX, wedeo::core::TIME_BASE_Q)
+                    });
+                    if let Some(clip) = trim_clip.or(frame_window) {
+                        let ff_window = ffmpeg_output_clip || trim_clip.is_none();
+                        clipped_copy |= ff_window;
+                        remap.clip_copy(clip, &mut out_track, ff_window, src.format, &out_fmt, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -2580,19 +2622,16 @@ fn build_transcode_graph(
                     cur_node = n_trim;
                 }
 
-                if let Some(limit) = req.frames_video {
-                    let n_limit = builder
-                        .add_node(Box::new(VideoLimitNode::new(cur_contract.clone(), limit)));
-                    builder.connect(cur_node, 0, n_limit, 0)?;
-                    cur_node = n_limit;
-                }
-
-                let n_enc = builder.add_encoder(
-                    encoder,
-                    PortContract::Video(enc_contract),
-                    enc_pkt_contract.clone(),
-                );
-                builder.connect(cur_node, 0, n_enc, 0)?;
+                let contract = PortContract::Video(enc_contract);
+                let n_enc =
+                    builder.add_encoder(encoder, contract.clone(), enc_pkt_contract.clone());
+                encode_links.push(crate::frame_limit::Link {
+                    from: (cur_node, 0),
+                    to: (n_enc, 0),
+                    contract,
+                    limit: video_limit,
+                    size: Default::default(),
+                });
                 mux_inputs.push(PortContract::Packet(enc_pkt_contract));
                 pending_mux_edges.push((n_enc, 0));
                 out_header.tracks.push(out_track);
@@ -2606,6 +2645,7 @@ fn build_transcode_graph(
                     .iter()
                     .filter(|t| t.params.audio().is_some())
                     .count();
+                let audio_limit = req.frame_limit(out_id, "a", ordinal);
                 let requested_bitrate = req.audio_bitrate(ordinal)?;
                 let requested_codec = req.audio_encoder(ordinal);
                 let copy_audio = requested_codec == Some("copy");
@@ -2630,17 +2670,15 @@ fn build_transcode_graph(
                         pkt_contract.clone(),
                         out_id,
                     );
+                    remap.max_packets = audio_limit;
                     remap.link_tags = LinkTags::new(req.preserve_all, &req.tags, &req.stream_tags);
-                    if let Some(clip) = trim_clip {
-                        clipped_copy |= ffmpeg_output_clip;
-                        remap.clip_copy(
-                            clip,
-                            &mut out_track,
-                            ffmpeg_output_clip,
-                            src.format,
-                            &out_fmt,
-                            req,
-                        );
+                    let frame_window = frame_limited.then(|| {
+                        wedeo::graph::ClipRange::from_ticks(0, i64::MAX, wedeo::core::TIME_BASE_Q)
+                    });
+                    if let Some(clip) = trim_clip.or(frame_window) {
+                        let ff_window = ffmpeg_output_clip || trim_clip.is_none();
+                        clipped_copy |= ff_window;
+                        remap.clip_copy(clip, &mut out_track, ff_window, src.format, &out_fmt, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(n_demux, in_port, n_remap, 0)?;
@@ -3044,6 +3082,7 @@ fn build_transcode_graph(
                 }
                 // Filters, clips and resampling can change the submitted sample count.
                 if out_fmt == "mp4"
+                    && !frame_limited
                     && !src.decoded
                     && ap.sample_rate == dst_sr
                     && req.input_graph.is_none()
@@ -3113,12 +3152,23 @@ fn build_transcode_graph(
                     builder.connect(cur_node, 0, bridge, 0)?;
                     cur_node = bridge;
                 }
-                let n_enc = builder.add_encoder(
-                    encoder,
-                    PortContract::Audio(enc_contract),
-                    enc_pkt_contract.clone(),
-                );
-                builder.connect(cur_node, 0, n_enc, 0)?;
+                let block_size = crate::input_clock::EncoderBlockSize {
+                    configured: out_track.params.audio().map_or(0, |a| a.frame_size),
+                    first_block: flac_blocks
+                        .last()
+                        .filter(|(id, _)| *id == out_id)
+                        .map(|(_, size)| size.clone()),
+                };
+                let contract = PortContract::Audio(enc_contract);
+                let n_enc =
+                    builder.add_encoder(encoder, contract.clone(), enc_pkt_contract.clone());
+                encode_links.push(crate::frame_limit::Link {
+                    from: (cur_node, 0),
+                    to: (n_enc, 0),
+                    contract,
+                    limit: audio_limit,
+                    size: block_size,
+                });
                 mux_inputs.push(PortContract::Packet(enc_pkt_contract));
                 pending_mux_edges.push((n_enc, 0));
                 out_header.tracks.push(out_track);
@@ -3156,7 +3206,8 @@ fn build_transcode_graph(
         ));
     }
 
-    let complete_copy = req.start_sec.is_none()
+    let complete_copy = !frame_limited
+        && req.start_sec.is_none()
         && req.duration_sec.is_none()
         && req.input_audio_clip.is_none()
         && req.input_graph.is_none()
@@ -3177,6 +3228,18 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
+    let limited_mp3 = if frame_limited {
+        out_header
+            .tracks
+            .iter()
+            .filter(|t| t.params.audio().is_some())
+            .enumerate()
+            .filter(|(i, t)| t.codec_id == CodecId::Mp3 && req.audio_encoder(*i) != Some("copy"))
+            .map(|(_, t)| t.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
     let muxer = configured_muxer(
         muxer_factory,
         &out_fmt,
@@ -3184,13 +3247,62 @@ fn build_transcode_graph(
         sink,
         req.ffmpeg_input_clock.is_some(),
         clipped_copy,
+        limited_mp3,
     )?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
-    let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
-
-    for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {
-        builder.connect(from_node, from_port, n_mux, to_port)?;
+    let mixed_copy = encode_links.len() < track_count;
+    let empty_output = encode_links.iter().any(|l| l.limit == Some(0));
+    if req.ffmpeg_input_clock.is_some() {
+        crate::frame_limit::connect(&mut builder, encode_links)?;
+    } else {
+        // The native --frames option has always limited video independently.
+        for link in encode_links {
+            crate::frame_limit::connect(&mut builder, vec![link])?;
+        }
+    }
+    if (mixed_copy || empty_output) && frame_limited {
+        let mut audio = 0;
+        let mut video = 0;
+        let limits: Vec<_> = out_header
+            .tracks
+            .iter()
+            .map(|t| match t.params.media_type() {
+                MediaType::Audio => {
+                    let n = req.frame_limit(t.id, "a", audio);
+                    audio += 1;
+                    n
+                }
+                MediaType::Video => {
+                    let n = req.frame_limit(t.id, "v", video).or(req.frames_video);
+                    video += 1;
+                    n
+                }
+                _ => None,
+            })
+            .collect();
+        let n_mux = builder.add_muxer(muxer, out_header, mux_inputs.clone());
+        let links = pending_mux_edges
+            .into_iter()
+            .zip(mux_inputs)
+            .zip(limits)
+            .enumerate()
+            .map(
+                |(port, ((from, contract), limit))| crate::frame_limit::Link {
+                    from,
+                    to: (n_mux, port),
+                    contract,
+                    limit,
+                    size: Default::default(),
+                },
+            )
+            .collect();
+        crate::frame_limit::connect(&mut builder, links)?;
+    } else {
+        let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
+        for (to_port, (from_node, from_port)) in pending_mux_edges.into_iter().enumerate() {
+            builder.connect(from_node, from_port, n_mux, to_port)?;
+        }
     }
 
     let mut compile_opts = CompileOpts::default()
@@ -3844,6 +3956,7 @@ fn configured_muxer(
     sink: Box<dyn ByteSink>,
     ffmpeg: bool,
     clipped_copy: bool,
+    limited_mp3_encoders: Vec<TrackId>,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
     if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
@@ -3866,6 +3979,7 @@ fn configured_muxer(
         let policy =
             wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?.unwrap_or_default();
         let mut muxer = policy.open(sink, out_fmt == "mov");
+        muxer.use_frame_limit_clock(limited_mp3_encoders);
         if ffmpeg {
             muxer.omit_empty_tracks();
         }
@@ -4076,6 +4190,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
         sink,
         !req.input_clocks.is_empty(),
         false,
+        Vec::new(),
     )?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
@@ -4731,7 +4846,13 @@ impl GraphNode for PacketTransformNode {
     }
 
     fn input_finished(&self) -> Option<bool> {
-        self.output_window.as_ref().map(|w| w.ended)
+        if self.max_packets.is_some_and(|max| self.sent_packets >= max) {
+            return Some(true);
+        }
+        self.output_window
+            .as_ref()
+            .map(|w| w.ended)
+            .or(self.max_packets.map(|_| false))
     }
 
     fn process(
@@ -4900,64 +5021,6 @@ impl GraphNode for PacketTransformNode {
         }
         self.pre_gop.clear();
         self.in_clip_pre_kf.clear();
-        Ok(Vec::new())
-    }
-
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
-    fn as_any_mut(&mut self) -> &mut dyn Any {
-        self
-    }
-}
-
-/// Limits the number of forwarded `VideoFrame`s (`--frames`).
-struct VideoLimitNode {
-    name: String,
-    contracts: [PortContract; 1],
-    max_frames: u64,
-    sent: u64,
-}
-
-impl VideoLimitNode {
-    fn new(contract: VideoContract, max_frames: u64) -> Self {
-        Self {
-            name: format!("limit_frames({max_frames})"),
-            contracts: [PortContract::Video(contract)],
-            max_frames,
-            sent: 0,
-        }
-    }
-}
-
-impl GraphNode for VideoLimitNode {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn input_contracts(&self) -> &[PortContract] {
-        &self.contracts
-    }
-
-    fn output_contracts(&self) -> &[PortContract] {
-        &self.contracts
-    }
-
-    fn process(
-        &mut self,
-        _input_port: usize,
-        item: GraphItem,
-        _pool: &BufferPool,
-    ) -> Result<Vec<(usize, GraphItem)>> {
-        if self.sent >= self.max_frames {
-            return Ok(Vec::new());
-        }
-        self.sent += 1;
-        Ok(vec![(0, item)])
-    }
-
-    fn flush(&mut self, _pool: &BufferPool) -> Result<Vec<(usize, GraphItem)>> {
         Ok(Vec::new())
     }
 

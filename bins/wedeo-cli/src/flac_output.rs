@@ -4,21 +4,7 @@ use wedeo::core::*;
 
 pub(crate) type BlockChoices = Vec<(TrackId, Arc<OnceLock<u32>>)>;
 
-fn option<'a>(
-    opts: &'a [(String, String)],
-    key: &str,
-    stream: u32,
-    kind: &str,
-    ordinal: usize,
-) -> Option<&'a str> {
-    let index = format!("{key}:{stream}");
-    let media = format!("{key}:{kind}");
-    let specific = format!("{media}:{ordinal}");
-    opts.iter()
-        .rev()
-        .find(|(k, _)| k == key || k == &index || k == &media || k == &specific)
-        .map(|(_, s)| s.as_str())
-}
+use crate::stream_map::output_option as option;
 
 pub(crate) struct Precision {
     pub format: Option<SampleFormat>,
