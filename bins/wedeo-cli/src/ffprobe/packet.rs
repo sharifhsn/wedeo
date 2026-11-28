@@ -29,7 +29,7 @@ impl ProbeClock {
         let output = if raw && let Some(rate) = raw_clock_rate {
             Rational::new(1, rate as i32)
         } else if matches!(format, "aac" | "loas") {
-            Rational::new(1, 28_224_000)
+            wedeo::syntax::aac::ELEMENTARY_TIME_BASE
         } else {
             t.time_base
         };

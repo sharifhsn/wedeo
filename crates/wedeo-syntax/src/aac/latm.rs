@@ -97,6 +97,9 @@ pub struct LoasFramer {
 }
 
 impl ElementaryFramer for LoasFramer {
+    fn packet_index_span(&self, packet: &Packet) -> (i64, Rational) {
+        super::elementary_packet_span(packet.duration, packet.time_base)
+    }
     fn format_name(&self) -> &'static str {
         "loas"
     }

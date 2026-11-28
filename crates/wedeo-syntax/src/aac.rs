@@ -11,6 +11,15 @@ use wedeo_core::{
 
 use crate::raw::{ElementaryFramer, FrameParams, FrameStep};
 
+/// libavformat uses a clock divisible by all standard AAC sample rates.
+pub const ELEMENTARY_TIME_BASE: Rational = Rational::new(1, 28_224_000);
+fn elementary_packet_span(samples: i64, sample_tb: Rational) -> (i64, Rational) {
+    (
+        wedeo_core::rescale_q(samples, sample_tb, ELEMENTARY_TIME_BASE),
+        ELEMENTARY_TIME_BASE,
+    )
+}
+
 mod adts_crc;
 mod adts_muxer;
 mod latm;
@@ -496,6 +505,11 @@ impl Default for AacAdtsFramer {
 }
 
 impl ElementaryFramer for AacAdtsFramer {
+    fn packet_index_span(&self, packet: &wedeo_core::Packet) -> (i64, Rational) {
+        // libavcodec's ADTS parser reports one core frame per transport packet.
+        elementary_packet_span(1024, packet.time_base)
+    }
+
     fn format_name(&self) -> &'static str {
         "aac"
     }

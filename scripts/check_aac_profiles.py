@@ -185,6 +185,16 @@ def main():
             proof = json.loads(run(args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", movie))
             assert proof["verified"] and proof["decoded_tracks"][0]["audio_sample_frames"] * 2 == len(native)
             assert run(*wd, "-i", movie, "-c:a", "copy", "-f", "adts", "-") == packed
+        # FFmpeg's raw index uses one core frame per transport packet. Check
+        # both sides of the first 48 kHz boundary, including grouped input.
+        for elementary in (single, grouped):
+            for seek in ("0.021333", "0.021334"):
+                results = []
+                for tool, path, data in ((ff, elementary, None), (wd, elementary, None),
+                                         (wd, "pipe:0", elementary.read_bytes())):
+                    run(*tool, "-ss", seek, "-i", path, "-t", "0.04", "-c:a", "copy", movie, data=data)
+                    results.append((packets(movie), read(movie)))
+                assert results[0] == results[1] == results[2] and results[0][1], (elementary, seek)
         packed[6] &= 252  # Three actual blocks declared as one.
         bad = subprocess.run([args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", "pipe:0"],
                              input=packed, capture_output=True, timeout=10)

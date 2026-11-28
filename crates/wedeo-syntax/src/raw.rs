@@ -86,6 +86,12 @@ pub trait ElementaryFramer: Send {
         Packet::new(Buffer::from_slice(&frame[range]), TrackId(0), time_base)
     }
 
+    /// Duration on the generic libavformat packet index. A transport can
+    /// distinguish that clock from the duration of its decoded payload.
+    fn packet_index_span(&self, packet: &Packet) -> (i64, Rational) {
+        (packet.duration, packet.time_base)
+    }
+
     /// Keep original transport bytes for file-level packet inspection.
     fn preserve_transport(&mut self) {}
 
@@ -105,6 +111,7 @@ pub struct RawStreamDemuxer<F: ElementaryFramer> {
     stream_offset: u64,
     eof: bool,
     pending: Option<Packet>,
+    copy_cursor: Option<(i64, Rational)>,
 }
 
 impl<F: ElementaryFramer> RawStreamDemuxer<F> {
@@ -131,6 +138,7 @@ impl<F: ElementaryFramer> RawStreamDemuxer<F> {
             stream_offset: 0,
             eof: false,
             pending: None,
+            copy_cursor: None,
         };
 
         // Prime the first packet so `header()` immediately exposes parsed SPS/ADTS/SeqHdr params.
@@ -301,10 +309,83 @@ impl<F: ElementaryFramer> Demuxer for RawStreamDemuxer<F> {
     }
 
     fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        if let Some(pkt) = self.pending.take() {
-            return Ok(RecvStatus::Ready(pkt));
+        let mut status = if let Some(p) = self.pending.take() {
+            RecvStatus::Ready(p)
+        } else {
+            self.read_next_internal()?
+        };
+        if let RecvStatus::Ready(p) = &mut status
+            && let Some((next, tb)) = self.copy_cursor
+        {
+            let (ticks, index_tb) = self.framer.packet_index_span(p);
+            let at = wedeo_core::rescale_q(next, tb, index_tb);
+            p.dts = Timestamp::new(at);
+            p.pts = p.dts;
+            p.duration = ticks;
+            p.time_base = index_tb;
+            self.header.tracks[0].time_base = index_tb;
+            self.copy_cursor = Some((at.saturating_add(ticks), index_tb));
         }
-        self.read_next_internal()
+        Ok(status)
+    }
+
+    fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
+        if self.header.tracks[0].params.audio().is_none() {
+            return Ok(false);
+        }
+        if self.pending.is_none() || self.copy_cursor.is_some() {
+            if !self.source.is_seekable() {
+                return Ok(false);
+            }
+            self.seek(SeekTarget {
+                track: None,
+                timestamp: Timestamp::new(0),
+                time_base: wedeo_core::TIME_BASE_Q,
+                backward: true,
+            })?;
+        }
+        let RecvStatus::Ready(mut packet) = self.read_packet()? else {
+            return Ok(false);
+        };
+        let (_, mut index_tb) = self.framer.packet_index_span(&packet);
+        let mut at = wedeo_core::rescale_q(
+            packet.dts.get().or(packet.pts.get()).unwrap_or(0),
+            packet.time_base,
+            index_tb,
+        );
+        let mut advanced = false;
+        loop {
+            let (ticks, _) = self.framer.packet_index_span(&packet);
+            if ticks <= 0 {
+                if advanced {
+                    return Err(Error::invalid_data(
+                        "raw/seek",
+                        "missing clock in indexed stream",
+                    ));
+                }
+                self.pending = Some(packet);
+                return Ok(false);
+            }
+            let next = at
+                .checked_add(ticks)
+                .ok_or_else(|| Error::invalid_data("raw/seek", "packet clock overflow"))?;
+            let target = wedeo_core::rescale_q(movie_us, wedeo_core::TIME_BASE_Q, index_tb);
+            if next > target {
+                break;
+            }
+            let RecvStatus::Ready(following) = self.read_next_internal()? else {
+                break;
+            };
+            let (_, next_tb) = self.framer.packet_index_span(&following);
+            at = wedeo_core::rescale_q(next, index_tb, next_tb);
+            index_tb = next_tb;
+            packet = following;
+            advanced = true;
+        }
+        self.header.tracks[0].time_base = index_tb;
+        self.copy_cursor = Some((at, index_tb));
+        self.pending = Some(packet);
+        Ok(true)
     }
 
     fn seek(&mut self, target: SeekTarget) -> Result<()> {
@@ -328,6 +409,7 @@ impl<F: ElementaryFramer> Demuxer for RawStreamDemuxer<F> {
         self.stream_offset = 0;
         self.eof = false;
         self.pending = None;
+        self.copy_cursor = None;
         self.framer.reset();
         Ok(())
     }
