@@ -140,7 +140,7 @@ impl AudioSequence {
     pub fn len(&self) -> usize {
         self.ranges.last().map_or(0, |r| r.output_end)
     }
-    fn source_entry(&self, samples: &[SampleEntry], i: usize) -> Option<SampleEntry> {
+    pub(super) fn source_entry(&self, samples: &[SampleEntry], i: usize) -> Option<SampleEntry> {
         let r = self.range(i)?;
         let mut entry = *samples.get(r.first + (i - r.output_first))?;
         entry.dts = r

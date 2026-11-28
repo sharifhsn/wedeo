@@ -140,13 +140,15 @@ fn build_sample_index(
 }
 
 /// Select the audio sample index for a normal-rate MOV edit. Verification keeps
-/// every coded sample, with the end of the presented range recorded separately.
+/// every coded sample. Return the verification endpoint and, when the edit
+/// skips stored entries, the final duration on MOV’s separate TTS cursor.
 fn apply_audio_edit(
     samples: &mut Vec<SampleEntry>,
     track: &TrackDescriptor,
     purpose: DemuxPurpose,
     grouped_pcm: bool,
-) -> Option<usize> {
+) -> (Option<usize>, Option<u32>) {
+    let mut last_tts = None;
     let edit = track.single_media_edit();
     let mut verify_end = None;
     if let Some((_, media)) =
@@ -158,33 +160,35 @@ fn apply_audio_edit(
         let stop = samples
             .partition_point(|s| s.dts < end)
             .max(usize::from(media.duration == 0 && !samples.is_empty()));
+        // mov_fix_index starts at the sync entry at or before one second of
+        // preroll. TTS durations advance from entry zero on that edited index.
+        let from = start.saturating_sub(i64::from(track.time_base.den));
+        let preceding = samples[..stop].partition_point(|s| s.dts <= from);
+        let mut first = 0;
+        if preceding > 1 {
+            first = samples[..preceding]
+                .iter()
+                .rposition(|s| s.is_keyframe)
+                .unwrap_or(preceding - 1);
+            let timestamp = samples[first].dts;
+            let same = samples[..first].partition_point(|s| s.dts < timestamp);
+            if let Some(n) = samples[same..first].iter().position(|s| s.is_keyframe) {
+                first = same + n;
+            }
+        }
+        if first > 0 && !grouped_pcm {
+            last_tts = Some(samples[stop - first - 1].duration);
+        }
         if purpose == DemuxPurpose::Verify {
             verify_end = Some(stop);
         } else {
             samples.truncate(stop);
-            // Decode from the sync entry at or before the one-second preroll.
-            let from = start.saturating_sub(i64::from(track.time_base.den));
-            let preceding = samples.partition_point(|s| s.dts <= from);
-            if preceding > 1 {
-                let mut first = samples[..preceding]
-                    .iter()
-                    .rposition(|s| s.is_keyframe)
-                    .unwrap_or(preceding - 1);
-                // Prefer the first sync entry when several share a decode timestamp.
-                let timestamp = samples[first].dts;
-                let same = samples[..first].partition_point(|s| s.dts < timestamp);
-                if let Some(n) = samples[same..first].iter().position(|s| s.is_keyframe) {
-                    first = same + n;
+            if purpose == DemuxPurpose::PacketReport && !grouped_pcm && first > 0 {
+                for i in (first..samples.len()).rev() {
+                    samples[i].duration = samples[i - first].duration;
                 }
-                if purpose == DemuxPurpose::PacketReport && !grouped_pcm && first > 0 {
-                    // Without CTTS, FFprobe reports TTS durations starting with
-                    // the first STTS run even when the physical index starts later.
-                    for i in (first..samples.len()).rev() {
-                        samples[i].duration = samples[i - first].duration;
-                    }
-                }
-                samples.drain(..first);
             }
+            samples.drain(..first);
         }
     }
     // A grouped PCM packet can have a short reported duration while carrying
@@ -202,7 +206,7 @@ fn apply_audio_edit(
             last.duration = last.duration.min(remaining.min(i64::from(u32::MAX)) as u32);
         }
     }
-    verify_end
+    (verify_end, last_tts)
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +319,8 @@ struct Mp4TrackState {
     sequence: Option<std::sync::Arc<AudioSequence>>,
     present_sequence: bool,
     probe_audio: bool,
+    sample_entry_rate: u32,
+    last_edit_tts: Option<u32>,
     audio_edit_end: Option<i64>,
     verify_edit_end: Option<usize>,
     mp3_postroll: Option<SampleEntry>,
@@ -742,7 +748,7 @@ impl Mp4Demuxer {
             // requests this entry; playback and FFprobe keep their edit view.
             let final_entry = samples.last().copied();
             let stored_count = samples.len();
-            let verify_edit_end =
+            let (verify_edit_end, last_edit_tts) =
                 if sequence.is_none() && !is_fragmented && tps.is_audio() && tps.ctts.is_empty() {
                     apply_audio_edit(
                         &mut samples,
@@ -751,7 +757,7 @@ impl Mp4Demuxer {
                         linear_pcm_width.is_some() || pcm_indexed,
                     )
                 } else {
-                    None
+                    (None, None)
                 };
             let mp3_postroll = final_entry.filter(|last| {
                 purpose == DemuxPurpose::Playback
@@ -804,6 +810,8 @@ impl Mp4Demuxer {
                 sequence: sequence.map(std::sync::Arc::new),
                 present_sequence,
                 probe_audio,
+                sample_entry_rate: stsd.sample_rate,
+                last_edit_tts,
                 audio_edit_end,
                 verify_edit_end,
                 mp3_postroll,
@@ -1441,12 +1449,31 @@ impl Mp4Demuxer {
                         .saturating_sub(edit.media_time.raw())
                         .saturating_add(delay);
                     let total = desc.duration.min(delay.saturating_add(edit.duration));
-                    if pts < total && pts.saturating_add(pkt.duration) > total {
-                        let end = rescale_q(
-                            pts.saturating_add(pkt.duration) - total,
-                            pkt.time_base,
-                            Rational::new(1, audio.sample_rate as i32),
-                        );
+                    let reported = if desc.codec_id == CodecId::Opus {
+                        track.last_edit_tts.map(i64::from).unwrap_or(pkt.duration)
+                    } else {
+                        pkt.duration
+                    };
+                    if pts < total && pts.saturating_add(reported) > total {
+                        let end = if desc.codec_id == CodecId::Flac
+                            && track.current_sample == 1
+                            && let Ok(rate) = i32::try_from(track.sample_entry_rate)
+                            && rate > 0
+                        {
+                            // mov_finalize_packet runs during stream discovery
+                            // for a single-packet FLAC edit. At that point the
+                            // demux rate still comes from stsd, before the
+                            // decoder supplies the full rate from STREAMINFO.
+                            let tb = Rational::new(1, rate);
+                            rescale_q(pkt.duration, pkt.time_base, tb)
+                                - rescale_q(total - pts, pkt.time_base, tb)
+                        } else {
+                            rescale_q(
+                                pts.saturating_add(reported) - total,
+                                pkt.time_base,
+                                Rational::new(1, audio.sample_rate as i32),
+                            )
+                        };
                         if end > 0 {
                             pkt.side_data.push(SideData::SampleTrim {
                                 skip_start: 0,
@@ -1583,8 +1610,17 @@ impl Mp4Demuxer {
                     last_presented
                 };
                 if !self.is_fragmented && last && pkt.pts.raw() < desc.duration {
+                    // The edited TTS cursor may describe a different Vorbis
+                    // packet. Only the physical packet's shortened duration
+                    // can establish additional codec padding here.
+                    let physical_duration = track
+                        .sequence
+                        .as_ref()
+                        .filter(|_| track.present_sequence)
+                        .and_then(|s| s.source_entry(&track.samples, track.current_sample - 1))
+                        .map_or(pkt.duration, |p| i64::from(p.duration));
                     let keep = rescale_q(
-                        pkt.duration.min(desc.duration - pkt.pts.raw()),
+                        physical_duration.min(desc.duration - pkt.pts.raw()),
                         pkt.time_base,
                         sample_tb,
                     );

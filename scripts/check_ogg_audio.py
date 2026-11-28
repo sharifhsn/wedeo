@@ -112,6 +112,8 @@ def main():
             # End trim with variable Opus and Vorbis packet sizes.
             ("libopus", 48000, 819360, ["-frame_duration", "5"], "17.023", []),
             ("libvorbis", 44100, 708687, [], "16.023", []),
+            ("libopus", 48000, 321600, ["-frame_duration", "60", "-page_duration", "2500000"],
+             "6.653", []),
             # A delayed single FLAC packet exposes the high-rate MP4 entry
             # used by the reference demuxer to compute sample discard.
             ("flac", 96000, 288137, [], "0.990", ["-ss", "0.05"]),
@@ -126,6 +128,14 @@ def main():
             sound = pcm(out)
             assert expected and any(sound)
             assert packets(copied) == expected and pcm(copied) == sound, (encoder, start)
+            # Frame-threaded FFmpeg can distribute leading FLAC skips across
+            # workers. Compare each actual decoded sample to one reference decoder.
+            decode = ["-i", copied, "-f", "s16le", "-"]
+            native = sample_array("h", run(*wd, *decode))
+            oracle = sample_array("h", run(*ff, "-threads", "1", *decode))
+            assert native and len(native) == len(oracle), (encoder, rate, start)
+            tolerance = 0 if encoder == "flac" else 1
+            assert max(abs(a - b) for a, b in zip(native, oracle)) <= tolerance, (encoder, start)
         # Generate a stock reference file as an independent input to Wedeo.
         source(wav, 16, 4, 16037, 16000)
         run(*ff, "-i", wav, "-c:a", "libvorbis", "-f", "mp4", ref)
