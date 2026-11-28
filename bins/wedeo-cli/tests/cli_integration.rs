@@ -734,6 +734,42 @@ fn png_export_preserves_straight_alpha_and_verification_drains_one_picture() {
 }
 
 #[test]
+fn rgba_png_preserves_every_alpha_value_and_rejects_partial_rasters() {
+    let pixels: Vec<u8> = (0..=255u8).flat_map(|a| [255 - a, a ^ 85, 37, a]).collect();
+    let header = b"P7\nWIDTH 16\nHEIGHT 16\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n";
+    let pam = [header.as_slice(), &pixels].concat();
+    let pipe = |args: &[&str], data: &[u8]| {
+        let mut child = Command::new(wedeo_bin())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    for (args, input) in [
+        (vec!["frame-png", "pipe:0"], &pam),
+        (vec!["frame-png", "--rgba8", "16x16", "-"], &pixels),
+    ] {
+        let png = pipe(&args, input);
+        assert!(
+            png.status.success(),
+            "{}",
+            String::from_utf8_lossy(&png.stderr)
+        );
+        let back = pipe(&["frame-rgba8", "pipe:0"], &png.stdout);
+        assert!(back.status.success());
+        assert_eq!(back.stdout, pixels);
+    }
+    for bad in [&pam[..pam.len() - 1], &[pam.as_slice(), &[1]].concat()] {
+        let failed = pipe(&["frame-png", "-"], bad);
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+    }
+}
+
+#[test]
 fn inspect_verify_rejects_an_empty_audio_presentation() {
     let wav = temp_path("empty.wav");
     create_synthetic_wav(&wav, 16000, 0);

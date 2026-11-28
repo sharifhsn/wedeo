@@ -1,6 +1,6 @@
 //! A single file-fed PNG image. RGBA8 uses straight alpha and stored row order.
 use png::{BitDepth, ColorType};
-use std::io::{Cursor, Read};
+use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 use wedeo_core::*;
 
@@ -22,13 +22,43 @@ fn parser(data: &[u8]) -> png::Decoder<Cursor<&[u8]>> {
     decoder
 }
 
-fn geometry(info: &png::Info<'_>) -> Result<(u32, u32)> {
-    if info.width == 0
-        || info.height == 0
-        || u64::from(info.width) * u64::from(info.height) > MAX_PIXELS
-    {
+fn check_dimensions(width: u32, height: u32) -> Result<()> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > MAX_PIXELS {
         return Err(invalid("expected 1 to 33554432 pixels"));
     }
+    Ok(())
+}
+
+/// Write one top-down, tightly packed straight-alpha sRGB8 raster as a PNG.
+/// Read exactly four bytes per pixel and require EOF before writing the PNG.
+pub fn write_rgba8_png(
+    width: u32,
+    height: u32,
+    mut rgba: impl Read,
+    out: impl Write,
+) -> Result<()> {
+    check_dimensions(width, height)?;
+    let len = width as usize * height as usize * 4;
+    let mut pixels = vec![0; len];
+    rgba.read_exact(&mut pixels)
+        .map_err(|e| Error::io("png/rgba8", &e))?;
+    match rgba.read_exact(&mut [0u8]) {
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+        Err(e) => return Err(Error::io("png/rgba8", &e)),
+        Ok(()) => return Err(invalid("trailing bytes after RGBA8 raster")),
+    }
+
+    let mut encoder = png::Encoder::new(out, width, height);
+    encoder.set_color(ColorType::Rgba);
+    encoder.set_depth(BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    let mut writer = encoder.write_header().map_err(invalid)?;
+    writer.write_image_data(&pixels).map_err(invalid)?;
+    writer.finish().map_err(invalid)
+}
+
+fn geometry(info: &png::Info<'_>) -> Result<(u32, u32)> {
+    check_dimensions(info.width, info.height)?;
     if info.bit_depth == BitDepth::Sixteen {
         return Err(Error::unsupported(
             "png",

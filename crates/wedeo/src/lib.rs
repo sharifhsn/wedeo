@@ -11,6 +11,8 @@
 pub mod audio;
 #[cfg(feature = "png")]
 mod png;
+#[cfg(feature = "png")]
+pub use png::write_rgba8_png;
 mod reader;
 pub use reader::{open_demuxer, open_demuxer_with_purpose, open_packet_demuxer};
 pub mod video;

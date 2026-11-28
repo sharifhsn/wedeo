@@ -11,6 +11,7 @@ mod decoded_proof;
 mod ffmpeg_compat;
 mod ffprobe;
 mod flac_output;
+mod frame_png;
 mod frame_rgb24;
 mod input_clock;
 mod json;
@@ -77,6 +78,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         }
         "studio" => cmd_studio(rest),
         "inspect" => cmd_inspect(&reg, rest),
+        "frame-png" => frame_png::run(rest),
         "frame-rgba8" => frame_rgb24::rgba8(&reg, rest),
         "frame-rgb24" => frame_rgb24::run(&reg, rest),
         "explain" => cmd_explain(&reg, rest),
@@ -115,6 +117,7 @@ Usage:
 Commands:
   studio        Open the browser studio (use --url to print the link)
   inspect       Inspect container AST, tracks, colorimetry, packets/GOP/NALs, and StreamHealth
+  frame-png     Encode one RGB_ALPHA PAM or packed RGBA8 raster as PNG on stdout
   frame-rgba8   Export one static PNG as straight, tightly packed RGBA8
   frame-rgb24   Write packed RGB pixels from a PNG, JPEG, or first decoded video picture
   explain       Compile pipeline via wedeo-graph without running (nodes, bridges, GPU notes)

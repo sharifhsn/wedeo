@@ -152,6 +152,16 @@ wedeo inspect --verify --json texture.png
 
 Each row contains `width × 4` bytes, in stored top-to-bottom order, with straight red, green, blue and alpha samples. RGB values under fully transparent pixels are preserved. The export also accepts `pipe:0`. It expands grayscale, palette and transparency values to RGBA8 and rejects animated or 16-bit PNGs. It applies no orientation or color-profile transform. The encoded-input limit is 256 MiB and the decoded limit is 33,554,432 pixels.
 
+To encode a Juice transparent render, pass one P7 PAM with `DEPTH 4`, `MAXVAL 255`, and `TUPLTYPE RGB_ALPHA`. For raw top-down RGBA8, supply the dimensions. Both paths tag the PNG as sRGB and preserve every color and alpha byte, including RGB under fully transparent pixels.
+
+```sh
+wedeo frame-png render.pam > render.png
+wedeo frame-png --rgba8 640x480 pipe:0 < render.rgba > render.png
+wedeo frame-rgba8 render.png > recovered.rgba 2> dimensions.json
+```
+
+Both input modes accept a filename or stdin (`pipe:0` or `-`). The encoder reads one raster through EOF, rejects short or trailing data, and allows up to 33,554,432 pixels and an 8 KiB PAM header. Use Juice’s `--render-pam` output for this straight-alpha sRGB8 interface. Its scene-linear premultiplied float pass carries a different representation.
+
 For a valid PNG, inspection reports `format_name: "png"`, `verified: true` and one decoded unit. Audio/video verification requires a clean drain and output from every declared audio/video track. Unsupported or empty tracks cannot produce a successful verification. With `--verify`, check the process exit code before accepting output. `--decoded-proof` alone returns a diagnostic report even when a track has no decoder or no output.
 
 ### What happens to the second audio track?
