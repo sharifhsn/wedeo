@@ -330,6 +330,7 @@ impl Muxer for MkvMuxer {
             };
             let media_type = track.params.media_type();
             let edit = (media_type == MediaType::Video
+                || media_type == MediaType::Audio && self.negative_ts.is_some()
                 || matches!(
                     track.codec_id,
                     CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3

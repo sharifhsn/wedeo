@@ -101,7 +101,7 @@ fn clip(s: &FfmpegInputSpec) -> Result<Option<wedeo::graph::ClipRange>> {
     )
 }
 struct OpenInput {
-    copy_padding: Vec<Option<u32>>,
+    timing: Vec<crate::input_clock::SourceTiming>,
     trim_clock: crate::input_clock::InputTrimClock,
     header: ContainerHeader,
     packets: split::Source,
@@ -181,11 +181,11 @@ impl Compiler<'_> {
             .clone();
         let mut ctx = CodecContext::new(Arc::clone(&self.pool));
         ctx.error_policy = self.policy;
-        let dec = self
+        let factory = self
             .reg
             .find_decoder(t.codec_id)
-            .ok_or_else(|| bad(format!("no decoder for {}", t.codec_id.name())))?
-            .open_ffmpeg(t, ctx)?;
+            .ok_or_else(|| bad(format!("no decoder for {}", t.codec_id.name())))?;
+        let dec = open.timing[port].open_decoder(factory, t, ctx)?;
         let dec = crate::pcm_errors::for_decoder(dec, t.codec_id, self.pcm_errors);
         let pkt = ops::packet_contract_from_track(t);
         let c = AudioContract::new(
@@ -357,7 +357,7 @@ impl Compiler<'_> {
                 port: 0,
                 decoded: true,
                 format: "audio graph",
-                copy_padding: None,
+                timing: Default::default(),
                 input_clip: None,
                 trim_clock: Default::default(),
                 copy_window: None,
@@ -371,7 +371,7 @@ pub(crate) struct Port {
     pub port: usize,
     pub decoded: bool,
     pub format: &'static str,
-    pub copy_padding: Option<u32>,
+    pub timing: crate::input_clock::SourceTiming,
     pub input_clip: Option<wedeo::graph::ClipRange>,
     pub trim_clock: crate::input_clock::InputTrimClock,
     pub copy_window: Option<wedeo::graph::ClipRange>,
@@ -551,17 +551,13 @@ pub fn build(
         spec.inputs.iter().zip(demuxers).zip(enabled).zip(copy_only)
     {
         let source = demux.header();
-        let copy_padding = source
-            .tracks
-            .iter()
-            .map(|track| ops::matroska_copy_padding(track, source.format_name, out_fmt))
-            .collect();
+        let timing = crate::input_clock::SourceTiming::for_input(source, out_fmt, true);
         let trim_clock = input.clock.trim_clock(source);
         let demux = input.clock.apply(demux, ports.into_iter(), copy)?;
         let mut header = demux.header().clone();
         input.layouts.apply_input(&mut header)?;
         opened.push(OpenInput {
-            copy_padding,
+            timing,
             trim_clock,
             header,
             packets: split::Source::packets(demux),
@@ -623,7 +619,7 @@ pub fn build(
                         port,
                         decoded: false,
                         format: input.header.format_name,
-                        copy_padding: input.copy_padding[p],
+                        timing: input.timing[p],
                         input_clip: clip(&spec.inputs[i])?,
                         trim_clock: compiler.opened[i].trim_clock,
                         copy_window: copy_windows[i],

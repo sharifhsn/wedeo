@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-from check_ac3 import run
+from check_ac3 import run, sample_array
 from check_alac import source
 from check_fragmented_aac import top_level
 
@@ -29,6 +29,25 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         wav, classic, frag = [folder/name for name in ("input.wav", "source.mp4", "fragment.mp4")]
+        # A delayed moov with just an open media edit shifts the packet clock.
+        # There is no classic sample index from which to derive a leading skip.
+        source(wav, 16, 4, 24253, 48000)
+        for codec in ("mp2", "libmp3lame", "ac3", "eac3"):
+            run(*ff, "-i", wav, "-c:a", codec, "-frag_duration", "180000",
+                "-movflags", "delay_moov+default_base_moof", frag)
+            for options in ([], ["-itsoffset", "-0.217"], ["-ss", "0"]):
+                opts = [*options, "-i", "pipe:0", "-f", "s16le", "-"]
+                x, y = (sample_array("h", run(*tool, *opts, data=frag.read_bytes())) for tool in (ff, wd))
+                assert len(x) == len(y) and x and max(abs(a-b) for a,b in zip(x,y)) <= 1, (codec, options)
+            remuxed = []
+            for tool, name in ((ff, "ref"), (wd, "native")):
+                dest = folder / (name + ".mkv")
+                run(*tool, "-itsoffset", "-0.217", "-i", frag, "-c", "copy", dest)
+                packets = run(args.oracle.with_name("ffprobe"), "-v", "error", "-show_entries",
+                              "packet=pts,dts,duration,data_hash:packet_side_data", "-show_data_hash",
+                              "sha256", "-of", "json", dest)
+                remuxed.append((json.loads(packets)["packets"], pcm(ff, dest)))
+            assert remuxed[0] == remuxed[1], codec
         for codec, rate, count in (("aac", 44100, 44137), ("mp3", 8000, 1), ("mp3", 16000, 577), ("mp3", 44100, 44137),
                                    ("mp2", 48000, 96037)):
             source(wav, 16, 4, count, rate)

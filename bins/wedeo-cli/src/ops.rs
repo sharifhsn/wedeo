@@ -2384,16 +2384,11 @@ fn build_transcode_graph(
                 demuxer.preserve_track_edits(TrackId(id))?;
             }
         }
-        let source_delays: Vec<_> = demuxer
-            .header()
-            .tracks
-            .iter()
-            .map(|track| {
-                clock.and_then(|_| {
-                    matroska_copy_padding(track, demuxer.header().format_name, &out_fmt)
-                })
-            })
-            .collect();
+        let source_timing = crate::input_clock::SourceTiming::for_input(
+            demuxer.header(),
+            &out_fmt,
+            clock.is_some(),
+        );
         let trim_clock = clock
             .map(|c| c.trim_clock(demuxer.header()))
             .unwrap_or_default();
@@ -2416,7 +2411,7 @@ fn build_transcode_graph(
                 node,
                 port,
                 format: hdr.format_name,
-                copy_padding: source_delays[port],
+                timing: source_timing[port],
                 decoded: false,
                 input_clip: req.input_audio_clip,
                 trim_clock,
@@ -2504,8 +2499,13 @@ fn build_transcode_graph(
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
                 if copy_video {
-                    let mut out_track =
-                        copied_track(in_track, out_id, src.format, &out_fmt, src.copy_padding);
+                    let mut out_track = copied_track(
+                        in_track,
+                        out_id,
+                        src.format,
+                        &out_fmt,
+                        src.timing.copy_padding,
+                    );
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2679,8 +2679,13 @@ fn build_transcode_graph(
                         .get(&in_track.id.0)
                         .map_or((in_track, n_demux, in_port), |(t, n, p)| (t, *n, *p));
                     let in_pkt_contract = packet_contract_from_track(in_track);
-                    let mut out_track =
-                        copied_track(in_track, out_id, src.format, &out_fmt, src.copy_padding);
+                    let mut out_track = copied_track(
+                        in_track,
+                        out_id,
+                        src.format,
+                        &out_fmt,
+                        src.timing.copy_padding,
+                    );
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
@@ -2830,7 +2835,7 @@ fn build_transcode_graph(
                     let mut ctx = CodecContext::new(Arc::clone(&pool));
                     ctx.error_policy = policy;
                     let decoder = if req.ffmpeg_input_clock.is_some() {
-                        dec_factory.open_ffmpeg(in_track, ctx)?
+                        src.timing.open_decoder(dec_factory, in_track, ctx)?
                     } else {
                         dec_factory.open(in_track, ctx)?
                     };
@@ -4153,16 +4158,11 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
     }
     let mut inputs = Vec::with_capacity(opened.len());
     for (i, ((_, _, demuxer), ports)) in opened.into_iter().zip(enabled).enumerate() {
-        let padding: Vec<_> = demuxer
-            .header()
-            .tracks
-            .iter()
-            .map(|track| {
-                req.input_clocks.get(i).and_then(|_| {
-                    matroska_copy_padding(track, demuxer.header().format_name, &out_fmt)
-                })
-            })
-            .collect();
+        let timing = crate::input_clock::SourceTiming::for_input(
+            demuxer.header(),
+            &out_fmt,
+            req.input_clocks.get(i).is_some(),
+        );
         let demuxer = if let Some(clock) = req.input_clocks.get(i) {
             clock.apply(demuxer, ports.into_iter(), true)?
         } else {
@@ -4179,10 +4179,10 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             out_header.attachments.extend(in_hdr.attachments.clone());
         }
 
-        inputs.push((in_hdr, builder.add_demuxer(demuxer), padding));
+        inputs.push((in_hdr, builder.add_demuxer(demuxer), timing));
     }
     for (source, in_port) in selected {
-        let (in_hdr, n_demux, padding) = &inputs[source];
+        let (in_hdr, n_demux, timing) = &inputs[source];
         let in_track = &in_hdr.tracks[in_port];
         let mt = in_track.params.media_type();
         if mt == MediaType::Audio && req.no_audio || mt == MediaType::Video && req.no_video {
@@ -4200,7 +4200,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             out_id,
             in_hdr.format_name,
             &out_fmt,
-            padding[in_port],
+            timing[in_port].copy_padding,
         );
 
         let in_pkt_contract = packet_contract_from_track(in_track);
@@ -4568,36 +4568,6 @@ fn transcode_tracks(
         }
     });
     Ok(selected)
-}
-
-/// Capture the input decoder delay before timestamps are shifted or a packet
-/// cut removes a movie edit. Elementary MP3 carries its LAME skip on packets.
-pub(crate) fn matroska_copy_padding(
-    input: &TrackDescriptor,
-    input_format: &str,
-    output_format: &str,
-) -> Option<u32> {
-    if !matches!(output_format, "mkv" | "matroska" | "webm") {
-        return None;
-    }
-    let a = input.params.audio()?;
-    if input_format == "mp4"
-        && matches!(
-            input.codec_id,
-            CodecId::Aac | CodecId::Mp3 | CodecId::Mp2 | CodecId::Eac3
-        )
-        && let Some((_, edit)) = input.single_media_edit()
-    {
-        return Some(
-            rescale_q(
-                edit.media_time.raw(),
-                edit.time_base,
-                Rational::new(1, a.sample_rate.max(1) as i32),
-            )
-            .clamp(0, i64::from(u32::MAX)) as u32,
-        );
-    }
-    None
 }
 
 fn copied_track(

@@ -1,5 +1,7 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
+mod edits;
 mod transport;
+pub(crate) use edits::SourceTiming;
 use wedeo::core::*;
 
 use wedeo::formats::wav::raw_pcm::RawPcm;

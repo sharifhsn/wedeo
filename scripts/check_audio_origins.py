@@ -63,6 +63,33 @@ def check_edit_packets(root, ff, wd, probe):
                 assert reference and len(got) == len(reference), (encoder, flags, start)
                 assert max(abs(a-b) for a,b in zip(got, reference)) <= 1, (encoder, flags, start)
 
+    # The same input is copied and decoded on distinct graph branches. A
+    # negative file offset may move every packet before zero without trimming PCM.
+    for encoder, mapping in [
+        ("aac", ["-map", "0:a", "-map", "0:a"]),
+        ("libmp3lame", ["-filter_complex", "[0:a]anull[voice]", "-map", "0:a", "-map", "[voice]"]),
+        ("libopus", ["-map", "0:a", "-map", "0:a"]),
+        ("alac", ["-map", "0:a", "-map", "0:a"]),
+    ]:
+        source = root / "offset-source.mp4"
+        run(*ff, "-i", wav, "-c:a", encoder, "-movflags", "+faststart", source)
+        tracks = []
+        for tool, name in ((ff, "reference"), (wd, "native")):
+            dest = root / (name + "-offset.mkv")
+            run(*tool, "-itsoffset", "-4", "-i", "pipe:0", *mapping,
+                "-c:a:0", "copy", "-c:a:1", "flac", dest, data=source.read_bytes())
+            packets = json.loads(run(probe, "-v", "error", "-show_data_hash", "sha256",
+                "-show_entries", "packet=stream_index,pts,dts,duration,data_hash:packet_side_data",
+                "-of", "json", dest))["packets"]
+            for packet in packets:
+                if packet["stream_index"] == 1:
+                    del packet["data_hash"]  # Compare this encoder's decoded samples below.
+            pcm = sample_array("h", run(*ff, "-xerror", "-i", dest, "-map", "0:1", "-f", "s16le", "-"))
+            tracks.append((packets, pcm))
+        (expected, x), (actual, y) = tracks
+        assert actual == expected and len(y) == len(x) > 0, encoder
+        assert max(abs(a-b) for a,b in zip(x,y)) <= 1, encoder
+
     # An Opus seek can yield a short first decoded frame. The FLAC encoder
     # checks the recording deadline on its chosen block size after filtering.
     source = root / "input-opus.mp4"
