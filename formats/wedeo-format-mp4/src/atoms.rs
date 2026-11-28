@@ -96,7 +96,9 @@ pub fn write_moov(
     omit_empty_tracks: bool,
 ) -> Vec<u8> {
     let duration_in_movie = |t: &TrackState| {
-        if t.sample_count == 0 && (tracks.len() != 1 || t.indexed_gapless.is_none()) {
+        if t.negative_end.is_some()
+            || t.sample_count == 0 && (tracks.len() != 1 || t.indexed_gapless.is_none())
+        {
             return 0;
         }
         if t.edit_list.is_empty() {
@@ -390,12 +392,16 @@ fn write_trak(
     fragmented: bool,
 ) -> Vec<u8> {
     let mut content = Vec::new();
-    content.extend_from_slice(&write_tkhd(track, track_id, duration_movie));
+    let track_duration = track
+        .negative_end
+        .map_or(duration_movie, |end| u64::from(end.track as u32));
+    content.extend_from_slice(&write_tkhd(track, track_id, track_duration));
     if !track.edit_list.is_empty() {
         content.extend_from_slice(&write_edts(
             &track.edit_list,
             movie_timescale,
             track.timescale,
+            track.negative_end,
         ));
     }
     content.extend_from_slice(&write_mdia(track, fragmented));
@@ -453,7 +459,12 @@ fn edit_duration(seg: &EditSegment, movie_tb: Rational) -> u64 {
     }
 }
 
-fn write_edts(edits: &[EditSegment], movie_timescale: u32, media_timescale: u32) -> Vec<u8> {
+fn write_edts(
+    edits: &[EditSegment],
+    movie_timescale: u32,
+    media_timescale: u32,
+    negative_end: Option<super::muxer::NegativeTrackEnd>,
+) -> Vec<u8> {
     let movie_tb = Rational::new(1, movie_timescale.max(1) as i32);
     let mut use_v1 = false;
     let mut entries = Vec::with_capacity(edits.len());
@@ -479,10 +490,11 @@ fn write_edts(edits: &[EditSegment], movie_timescale: u32, media_timescale: u32)
         entries.push((dur, mt, rate_int, rate_frac));
     }
 
-    let version = u8::from(use_v1);
+    let version = u8::from(negative_end.map_or(use_v1, |end| end.wide_edit));
     let mut c = Vec::with_capacity(4 + entries.len() * 20);
     c.extend_from_slice(&(entries.len() as u32).to_be_bytes());
     for (dur, mt, ri, rf) in entries {
+        let dur = negative_end.map_or(dur, |end| end.edit as u64);
         if version == 1 {
             c.extend_from_slice(&dur.to_be_bytes());
             c.extend_from_slice(&mt.to_be_bytes());

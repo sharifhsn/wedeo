@@ -644,6 +644,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         mux.strict = strict;
         mux.overwrite = overwrite;
 
+        mux.exit_on_error = pcm_errors.exit_on_error;
         mux.input_clocks = inputs.iter().map(|i| i.clock.clone()).collect();
         mux.extra_inputs = inputs.into_iter().map(|inp| inp.path).collect();
         mux.stream_maps = maps;

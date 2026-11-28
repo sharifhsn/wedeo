@@ -76,6 +76,9 @@ pub struct TrackState {
     fragment_windows: Vec<u32>,
     cut_start: Option<i64>,
     presentation_shift: i64,
+    packet_clock_copy: bool,
+    project_edit: bool,
+    pub(super) negative_end: Option<NegativeTrackEnd>,
     packet_trim: bool,
     limited_fragment_aac: bool,
     pub(super) audio_extent: Option<wedeo_core::AudioExtent>,
@@ -91,6 +94,15 @@ pub struct FragmentSample {
     pub size: u32,
     pub cts_offset: i32,
     pub is_key: bool,
+}
+
+/// Signed movie-clock endpoints serialized by movenc when every packet
+/// precedes time zero. The movie itself still has a nonnegative extent.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NegativeTrackEnd {
+    pub track: i64,
+    pub edit: i64,
+    pub wide_edit: bool,
 }
 
 /// Per-track fragment buffer for fMP4 `traf` / `trun` generation.
@@ -170,6 +182,8 @@ pub struct Mp4Muxer {
     pending_moov: bool,
     clipped_copy: bool,
     limited_encoders: Vec<TrackId>,
+    ffmpeg_copy_tracks: Option<Vec<TrackId>>,
+    exit_on_error: bool,
     omit_empty_tracks: bool,
     initial_index: bool,
     fragment_origin: Option<(i64, Rational)>,
@@ -201,6 +215,8 @@ impl Mp4Muxer {
             pending_moov: false,
             clipped_copy: false,
             limited_encoders: Vec::new(),
+            ffmpeg_copy_tracks: None,
+            exit_on_error: false,
             omit_empty_tracks: false,
             initial_index: false,
             fragment_origin: None,
@@ -238,6 +254,12 @@ impl Mp4Muxer {
     /// Select tracks whose frame-limited exports use the encoder packet clock.
     pub fn use_frame_limit_clock(&mut self, tracks: Vec<TrackId>) {
         self.limited_encoders = tracks;
+    }
+    /// In classic MOV, variable-frame stream copies take their end from the
+    /// submitted packet duration. Encoders may supply a separate audible end.
+    pub fn use_ffmpeg_packet_clocks(&mut self, tracks: Vec<TrackId>, exit_on_error: bool) {
+        self.ffmpeg_copy_tracks = Some(tracks);
+        self.exit_on_error = exit_on_error;
     }
 
     fn find_track(&self, track_id: TrackId) -> Option<usize> {
@@ -466,6 +488,14 @@ impl Muxer for Mp4Muxer {
         self.begin(header)
     }
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
+        self.write_interleaved_packet(p, &mut std::iter::empty())
+    }
+    fn write_interleaved_packet(
+        &mut self,
+        p: &Packet,
+        queued: &mut dyn Iterator<Item = &Packet>,
+    ) -> Result<()> {
+        self.choose_classic_origin(p, queued);
         let i = self
             .find_track(p.track_id)
             .ok_or_else(|| Error::not_found("mp4/muxer", "unknown track"))?;
@@ -561,6 +591,16 @@ impl Mp4Muxer {
         let mut has_audio = false;
 
         for (i, desc) in header.tracks.iter().enumerate() {
+            if self.quicktime
+                && self.ffmpeg_copy_tracks.is_some()
+                && matches!(desc.codec_id, CodecId::Opus | CodecId::Flac)
+            {
+                return Err(Error::invalid_argument(
+                    "mov",
+                    format!("{} only supported in MP4", desc.codec_id.name()),
+                ));
+            }
+
             if self.fragmented
                 && matches!(desc.codec_id, CodecId::Ac3 | CodecId::Eac3)
                 && desc.params.audio().is_none_or(|a| a.extradata.is_empty())
@@ -706,7 +746,30 @@ impl Mp4Muxer {
             let limited_fragment_aac = limited_fragments
                 && desc.codec_id == CodecId::Aac
                 && self.limited_encoders.contains(&desc.id);
+            let packet_clock_copy = !self.fragmented
+                && self
+                    .ffmpeg_copy_tracks
+                    .as_ref()
+                    .is_some_and(|ids| ids.contains(&desc.id))
+                && desc.indexed_gapless().is_none()
+                && (desc.edit_list.is_empty() || desc.single_media_edit().is_some());
+            let simple_edit = desc.single_media_edit();
+            // A moved in-point can become positive at the output. movenc
+            // derives its empty edit from the first submitted PTS in this case.
+            let shifted_copy = simple_edit.is_some_and(|(delay, edit)| {
+                delay > 0 && edit.media_time.raw() > 0 && edit.duration > 0
+            }) && desc.params.audio().is_some()
+                && desc.audio_extent.is_none();
+            let project_edit = packet_clock_copy
+                || (!self.fragmented
+                    && self.ffmpeg_copy_tracks.is_some()
+                    && desc.indexed_gapless().is_none()
+                    && (desc.edit_list.is_empty() || simple_edit.is_some())
+                    && (self.explicit_classic_origin() || shifted_copy));
             self.tracks.push(TrackState {
+                packet_clock_copy,
+                project_edit,
+                negative_end: None,
                 limited_fragment_aac,
                 vorbis,
                 quicktime: self.quicktime,
@@ -723,7 +786,7 @@ impl Mp4Muxer {
                 },
                 timescale,
                 language: desc.language.clone(),
-                edit_list: if self.policy.omit_edits {
+                edit_list: if self.policy.omit_edits || project_edit {
                     Vec::new()
                 } else {
                     desc.edit_list.clone()
@@ -1027,6 +1090,52 @@ impl Mp4Muxer {
         }
     }
 
+    fn explicit_classic_origin(&self) -> bool {
+        !self.fragmented
+            && !self.policy.omit_edits
+            && self.ffmpeg_copy_tracks.is_some()
+            && matches!(
+                self.policy.timestamp_mode,
+                wedeo_core::AvoidNegativeTs::MakeZero
+                    | wedeo_core::AvoidNegativeTs::MakeNonNegative
+            )
+    }
+    fn choose_classic_origin(&mut self, first: &Packet, queued: &mut dyn Iterator<Item = &Packet>) {
+        if self.fragment_origin.is_some() || !self.explicit_classic_origin() {
+            return;
+        }
+        let ticks = |p: &Packet| {
+            let t = &self.tracks[self.find_track(p.track_id)?];
+            let tb = Rational::new(1, t.timescale as i32);
+            let dts = p.dts.get().or(p.pts.get())?;
+            Some((
+                rescale_q(dts, p.time_base, tb).saturating_add(t.presentation_shift),
+                tb,
+            ))
+        };
+        let Some(first) = ticks(first) else {
+            return;
+        };
+        let (start, tb) = queued.filter_map(ticks).fold(first, |a, b| {
+            if i128::from(a.0) * i128::from(b.1.den) <= i128::from(b.0) * i128::from(a.1.den) {
+                a
+            } else {
+                b
+            }
+        });
+        let origin = self.policy.timestamp_mode.explicit_origin(start);
+        self.fragment_origin = Some((origin, tb));
+        for t in &mut self.tracks {
+            let shift = rescale_q_rnd(
+                origin.saturating_neg(),
+                tb,
+                Rational::new(1, t.timescale as i32),
+                Rounding::Up,
+                false,
+            );
+            t.presentation_shift = t.presentation_shift.saturating_add(shift);
+        }
+    }
     fn write_media_packet(&mut self, pkt: &Packet) -> Result<()> {
         let track_idx = self
             .find_track(pkt.track_id)
@@ -1047,6 +1156,9 @@ impl Mp4Muxer {
             Some(d) => rescale_ts(d),
             None => match pkt.pts.get() {
                 Some(p) => rescale_ts(p),
+                None if self.tracks[track_idx].packet_clock_copy => {
+                    self.tracks[track_idx].last_dts.unwrap_or(0)
+                }
                 None => self.tracks[track_idx].next_dts,
             },
         };
@@ -1055,6 +1167,12 @@ impl Mp4Muxer {
             .get()
             .map_or(0, |pts| (rescale_ts(pts) - dts) as i32);
         let track = &mut self.tracks[track_idx];
+        let presentation_shift = if track.project_edit && !self.policy.omit_edits {
+            dts = dts.saturating_add(track.presentation_shift);
+            0
+        } else {
+            track.presentation_shift
+        };
         let vorbis_encoder_clock = track.codec_id == CodecId::Vorbis
             && !self.fragmented
             && self.limited_encoders.contains(&track.track_id);
@@ -1116,11 +1234,14 @@ impl Mp4Muxer {
         }
         // A repeated MOV edit can replay audio preroll at an earlier DTS. In
         // an output with no edits, ffmpeg_mux advances the replay by one tick.
-        if self.policy.omit_edits
+        if (self.policy.omit_edits || track.packet_clock_copy)
             && track.media_type == MediaType::Audio
             && let Some(last) = track.last_dts
             && dts <= last
         {
+            if self.exit_on_error {
+                return Err(Error::invalid_data("mp4", "non-monotonic output DTS"));
+            }
             dts = last
                 .checked_add(1)
                 .ok_or_else(|| Error::invalid_data("mp4", "audio DTS overflow"))?;
@@ -1139,7 +1260,9 @@ impl Mp4Muxer {
         } else {
             None
         };
-        let duration = if track.codec_id == CodecId::Eac3
+        let duration = if track.packet_clock_copy && pkt.duration == 0 {
+            0
+        } else if track.codec_id == CodecId::Eac3
             && self.clipped_copy
             && pkt.duration == 0
             && pkt
@@ -1288,7 +1411,7 @@ impl Mp4Muxer {
                 | CodecId::Mp3
                 | CodecId::Mp2
                 | CodecId::Eac3
-        ) && !ogg_copy_duration && (!self.fragmented || self.policy.omit_edits)
+        ) && !track.packet_clock_copy && !ogg_copy_duration && (!self.fragmented || self.policy.omit_edits)
             // With a variable Opus window and a real container duration,
             // movenc keeps the reported final BlockDuration on stream-copy.
             && !(self.clipped_copy && track.codec_id == CodecId::Opus && pkt.duration > 0 && pkt.time_base != track_tb)
@@ -1414,6 +1537,7 @@ impl Mp4Muxer {
             track.end_pts = Some(track.end_pts.map_or(end, |old| old.max(end)));
             track.edit_end_pts = track.end_pts;
         } else if timed_video
+            || track.project_edit
             || vorbis_encoder_clock
             || self.clipped_copy && track.media_type == MediaType::Audio
         {
@@ -1509,7 +1633,7 @@ impl Mp4Muxer {
         }
         let is_key = pkt.flags.contains(PacketFlags::KEY);
 
-        let cut_dts = dts.saturating_add(self.tracks[track_idx].presentation_shift);
+        let cut_dts = dts.saturating_add(presentation_shift);
         let wire_dts = if self.policy.omit_edits {
             cut_dts
         } else {
@@ -1681,6 +1805,9 @@ impl Mp4Muxer {
                 })?;
                 track.duration_ts += u64::from(lead);
             }
+            if self.ffmpeg_copy_tracks.is_some() && !self.policy.omit_edits {
+                track.negative_end = track.end_before_zero(self.movie_timescale);
+            }
             track.index_pcm_chunks()?;
             // A zero duration means "all future fragments" in the source.
             // Classic sample tables now supply the exact terminal boundary.
@@ -1700,6 +1827,7 @@ impl Mp4Muxer {
             if let Some(start) = track.first_dts
                 && !self.policy.omit_edits
                 && (start != 0
+                    || track.project_edit
                     || track.trailing_media_ticks > 0
                     || track.edit_end_pts != track.end_pts
                     || self.clipped_copy && track.has_cts)
@@ -1844,6 +1972,46 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
 }
 
 impl TrackState {
+    /// Keep movenc's signed endpoints separate from nonnegative media durations.
+    fn end_before_zero(&self, movie_timescale: u32) -> Option<NegativeTrackEnd> {
+        if self.media_type != MediaType::Audio
+            || !(self.edit_list.is_empty()
+                || matches!(self.edit_list.as_slice(), [edit] if edit.media_time.is_known()))
+        {
+            return None;
+        }
+        let shift = if self.project_edit {
+            0
+        } else {
+            self.presentation_shift
+        };
+        let start = self.first_dts?.saturating_add(shift);
+        if start >= 0 {
+            return None;
+        }
+        let end = match self.end_pts {
+            Some(end) => end,
+            None => self
+                .last_dts?
+                .saturating_add(i64::from(*self.sample_durations.last()?))
+                .saturating_sub(self.trailing_media_ticks),
+        };
+        let edit_end = self.edit_end_pts.unwrap_or(end).saturating_add(shift);
+        let end = end.saturating_add(shift);
+        if end >= 0 {
+            return None;
+        }
+        let media = Rational::new(1, self.timescale as i32);
+        let movie = Rational::new(1, movie_timescale as i32);
+        let ticks = |value, rounding| rescale_q_rnd(value, media, movie, rounding, false);
+        let span = ticks(edit_end.saturating_sub(start), Rounding::Up);
+        Some(NegativeTrackEnd {
+            track: ticks(end, Rounding::Up),
+            edit: span.saturating_add(ticks(start, Rounding::Down)),
+            wide_edit: span >= i64::from(i32::MAX),
+        })
+    }
+
     fn index_pcm_chunks(&mut self) -> Result<()> {
         let indexed_geometry = if let Some(width) = self.pcm_frame_bytes {
             Some((width as usize, 1usize))

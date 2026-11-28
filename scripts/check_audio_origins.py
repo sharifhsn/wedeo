@@ -206,6 +206,31 @@ def main():
         root = Path(td)
         check_edit_packets(root, ff, wd, probe)
         check_matroska_origin(root, ff, wd, probe)
+        # MOV writes its edits on the mux packet clock, even when an entire
+        # track is earlier than zero. Check both readers on each writer's file.
+        for codec, offset, mode in [
+            ("libopus", "-0.217", "auto"), ("libopus", "-2", "make_zero"),
+            ("aac", "-2", "disabled"), ("ac3", "-0.506", "auto"), ("eac3", "-2", "auto"),
+            ("pcm_s16le", "-2", "auto"),
+        ]:
+            src = root / "signed-input.mp4"
+            run(*ff, "-i", root / "edit-source.wav", "-t", "0.505270833", "-c:a", codec,
+                "-movie_timescale", "48000", src)
+            results = []
+            for exe, label in ((wd, "wedeo"), (ff, "ffmpeg")):
+                dst = root / (label + "-signed.mp4")
+                run(*exe, "-itsoffset", offset, "-i", src, "-c", "copy", "-avoid_negative_ts", mode, dst)
+                fields = ["-v", "error", "-show_data_hash", "sha256", "-show_entries",
+                          "packet=pts,dts,duration,data_hash:packet_side_data=skip_samples,discard_padding",
+                          "-of", "json", dst]
+                reference = json.loads(run(probe, *fields))["packets"]
+                assert reference and json.loads(run(wd[0], "ffprobe", *fields))["packets"] == reference
+                audio = sample_array("h", run(*ff, "-i", dst, "-f", "s16le", "-"))
+                actual = sample_array("h", run(*wd, "-i", dst, "-f", "s16le", "-"))
+                assert len(audio) == len(actual) and all(abs(x-y) <= 1 for x,y in zip(audio,actual))
+                results.append((reference, audio))
+            assert results[0] == results[1], (codec, offset, mode)
+
         inputs = []
         for i, frames in enumerate((8631, 7211)):
             wav = root / f"{i}.wav"

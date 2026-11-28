@@ -45,6 +45,21 @@ def main():
     full = ["-show_packets", "-count_packets", "-show_data_hash", "sha256", "-show_entries", fields]
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
+        # Contiguous 2.5 ms Opus packets in EBML laces of 2, 3 and 5 on a
+        # 4 ms block clock. Some laces have no independently known timestamp.
+        lace = Path(__file__).resolve().parents[1] / "tests/wedeo-oracle/data/opus_laces_4ms.mka"
+        record = ["-show_data_hash", "sha256", "-show_entries", "packet=pts,dts,duration,size,data_hash"]
+        compare(*record, lace)
+        copies = []
+        for tool, name in ((ff, "oracle"), ([args.wedeo.resolve(), "ffmpeg"], "native")):
+            dest = d / (name + ".mp4")
+            run(tool, "-i", lace, "-c", "copy", dest)
+            copies.append(json.loads(run(probes[0], *record, "-of", "json", dest))["packets"])
+            bad = subprocess.run([*tool, "-y", "-xerror", "-i", lace, "-c", "copy", dest],
+                                 capture_output=True, timeout=20)
+            assert bad.returncode and b"monoton" in bad.stderr.lower(), (name, bad.stderr)
+        assert len(copies[0]) == 20 and copies[0] == copies[1]
+
         raw = d / "signal.bin"
         samples = random.Random(728).randbytes(10037 * 4)
         for size in (0, 1, 4, len(samples)-1, len(samples)):

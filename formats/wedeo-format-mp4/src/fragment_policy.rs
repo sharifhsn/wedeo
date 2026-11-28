@@ -84,7 +84,8 @@ impl FragmentPolicy {
             policy.timestamp_mode,
             wedeo_core::AvoidNegativeTs::Auto | wedeo_core::AvoidNegativeTs::MakeZero
         ) || edit_lists.unwrap_or(policy.flags & DELAY != 0);
-        Ok((policy.omit_edits
+        Ok((policy.timestamp_mode != wedeo_core::AvoidNegativeTs::Auto
+            || policy.omit_edits
             || policy.flags != 0
             || policy.max_us != 0
             || policy.min_us != 0

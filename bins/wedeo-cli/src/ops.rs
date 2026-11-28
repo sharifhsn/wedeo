@@ -2448,6 +2448,7 @@ fn build_transcode_graph(
 
     let trim_clip = build_clip_range_from_sec(req.start_sec, req.duration_sec)?;
     let mut clipped_copy = false;
+    let mut clocks = MuxClocks::default();
 
     for (_, index) in selected {
         let in_track = &in_hdr.tracks[index];
@@ -2675,6 +2676,7 @@ fn build_transcode_graph(
                     ));
                 }
                 if copy_audio {
+                    clocks.observe_copy(out_id, in_track.codec_id, src.format);
                     let (in_track, n_demux, in_port) = stored_ports
                         .get(&in_track.id.0)
                         .map_or((in_track, n_demux, in_port), |(t, n, p)| (t, *n, *p));
@@ -3252,7 +3254,8 @@ fn build_transcode_graph(
         Destination::Stdout => Box::new(std::io::BufWriter::new(std::io::stdout())),
         Destination::Explain => Box::new(MemorySink::new()),
     };
-    let limited_encoders = if bounded_output {
+    clocks.exit_on_error = req.pcm_errors.is_some_and(|errors| errors.exit_on_error);
+    clocks.limited_encoders = if bounded_output {
         out_header
             .tracks
             .iter()
@@ -3274,7 +3277,7 @@ fn build_transcode_graph(
         sink,
         req.ffmpeg_input_clock.is_some(),
         clipped_copy,
-        limited_encoders,
+        clocks,
     )?;
     let muxer = crate::flac_output::muxer(muxer, flac_blocks, &out_header, &req.codec_options)?;
     let track_count = out_header.tracks.len();
@@ -3843,6 +3846,7 @@ fn run_mixed_smart_cut(
 
 #[derive(Debug, Clone)]
 pub struct MuxReq {
+    pub(crate) exit_on_error: bool,
     pub(crate) codec_options: Vec<(String, String)>,
     pub(crate) input_clocks: Vec<crate::input_clock::InputClock>,
     pub stream_maps: Vec<crate::stream_map::Rule>,
@@ -3864,6 +3868,7 @@ pub struct MuxReq {
 impl MuxReq {
     pub fn new(output: impl Into<String>) -> Self {
         Self {
+            exit_on_error: false,
             input_clocks: Vec::new(),
             codec_options: Vec::new(),
             stream_maps: Vec::new(),
@@ -3976,6 +3981,22 @@ fn retain_gapless_copy<'a>(
     }
 }
 
+#[derive(Default)]
+struct MuxClocks {
+    limited_encoders: Vec<TrackId>,
+    variable_frame_copies: Vec<TrackId>,
+    exit_on_error: bool,
+}
+impl MuxClocks {
+    fn observe_copy(&mut self, id: TrackId, codec: CodecId, input: &str) {
+        // MOV reports zero codecpar.frame_size for parsed Opus and Dolby
+        // audio. A Matroska Dolby master can carry a sample-exact CodecDelay.
+        if codec == CodecId::Opus || input == "mp4" && matches!(codec, CodecId::Ac3 | CodecId::Eac3)
+        {
+            self.variable_frame_copies.push(id);
+        }
+    }
+}
 fn configured_muxer(
     factory: &dyn wedeo::core::MuxerFactory,
     out_fmt: &str,
@@ -3983,7 +4004,7 @@ fn configured_muxer(
     sink: Box<dyn ByteSink>,
     ffmpeg: bool,
     clipped_copy: bool,
-    limited_encoders: Vec<TrackId>,
+    clocks: MuxClocks,
 ) -> Result<Box<dyn wedeo::core::Muxer>> {
     let timestamp_policy = || {
         options
@@ -4009,11 +4030,11 @@ fn configured_muxer(
             .transpose()?
             .unwrap_or(20);
         wedeo::syntax::aac::LatmMuxerFactory::with_interval(sink, interval)
-    } else if matches!(out_fmt, "ogg" | "oga") && !limited_encoders.is_empty() {
+    } else if matches!(out_fmt, "ogg" | "oga") && !clocks.limited_encoders.is_empty() {
         let mode = timestamp_policy()?;
         Ok(wedeo::codecs::symphonia::frame_limited_vorbis_muxer(
             sink,
-            limited_encoders,
+            clocks.limited_encoders,
             mode,
         ))
     } else if ffmpeg && matches!(out_fmt, "mkv" | "matroska" | "webm") {
@@ -4027,9 +4048,10 @@ fn configured_muxer(
         let policy =
             wedeo::formats::mp4::muxer::FragmentPolicy::parse(options)?.unwrap_or_default();
         let mut muxer = policy.open(sink, out_fmt == "mov");
-        muxer.use_frame_limit_clock(limited_encoders);
+        muxer.use_frame_limit_clock(clocks.limited_encoders);
         if ffmpeg {
             muxer.omit_empty_tracks();
+            muxer.use_ffmpeg_packet_clocks(clocks.variable_frame_copies, clocks.exit_on_error);
         }
         if clipped_copy {
             muxer.clipped_stream_copy();
@@ -4181,6 +4203,10 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
 
         inputs.push((in_hdr, builder.add_demuxer(demuxer), timing));
     }
+    let mut clocks = MuxClocks {
+        exit_on_error: req.exit_on_error,
+        ..Default::default()
+    };
     for (source, in_port) in selected {
         let (in_hdr, n_demux, timing) = &inputs[source];
         let in_track = &in_hdr.tracks[in_port];
@@ -4195,6 +4221,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
             ));
         }
         let out_id = TrackId(out_header.tracks.len() as u32);
+        clocks.observe_copy(out_id, in_track.codec_id, in_hdr.format_name);
         let out_track = copied_track(
             in_track,
             out_id,
@@ -4249,7 +4276,7 @@ fn mux_output(reg: &Registry, req: &MuxReq, stdout: bool) -> Result<RunReport> {
         sink,
         !req.input_clocks.is_empty(),
         false,
-        Vec::new(),
+        clocks,
     )?;
     let track_count = out_header.tracks.len();
     let n_mux = builder.add_muxer(muxer, out_header, mux_inputs);
