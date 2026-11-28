@@ -789,7 +789,7 @@ fn xing_extent_usable(source: &mut symphonia::core::io::MediaSourceStream) -> Re
     let end = source.pos();
     // The largest Layer III frame is 1441 bytes (including its padding byte).
     let n = source.read_buffer_len().min(1441);
-    let start = source.seek_buffered(end - n as u64);
+    let start = source.seek_buffered(end.saturating_sub(n as u64));
     let mut index = vec![0; (end - start) as usize];
     std::io::Read::read_exact(source, &mut index).map_err(|e| Error::io("mp3/index", &e))?;
     for (i, raw) in index.windows(4).enumerate() {

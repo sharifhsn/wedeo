@@ -802,6 +802,13 @@ impl DemuxerFactory for SymphoniaDemuxerFactory {
         probe_symphonia(head, ext)
     }
 
+    fn open_for_packet_copy_seek(
+        &self,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Self::open_report(source, policy, true)
+    }
     fn open_for_probe(
         &self,
         source: Box<dyn ByteSource>,
