@@ -21,7 +21,7 @@ members = [
     "bins/wedeo-cli",
     "tests/wedeo-oracle",
 ]
-exclude = ["bins/wedeo-wasm", "vendor/rusty_aac"]
+exclude = ["bins/wedeo-wasm", "vendor/rusty_aac", "vendor/opus1"]
 resolver = "3"
 
 [profile.wasm-release]
@@ -71,3 +71,6 @@ wedeo-format-ts = { path = "formats/wedeo-format-ts", version = "0.3.1" }
 wedeo-rav1d = { path = "adapters/wedeo-rav1d", version = "0.3.1" }
 wedeo-rav1e = { path = "adapters/wedeo-rav1e", version = "0.3.1" }
 wedeo-symphonia = { path = "adapters/wedeo-symphonia", version = "0.3.1" }
+
+[patch.crates-io]
+opus1 = { path = "vendor/opus1" }

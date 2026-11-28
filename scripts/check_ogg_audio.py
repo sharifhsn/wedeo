@@ -1,6 +1,10 @@
 """Check Ogg audio through encoders, stream-copy pipes and independent full decoders."""
 import argparse
 import json
+import math
+import random
+import struct
+import wave
 from pathlib import Path
 import subprocess
 import tempfile
@@ -8,6 +12,30 @@ import tempfile
 from check_ac3 import run, sample_array
 from check_alac import source
 from check_aac_encode import snr
+
+
+def check_opus_transients(wav, ff, wd):
+    # Empty short blocks in coupled CELT bands consume the same PRNG across speakers.
+    samples = 24097
+    for channels in (2, 6):
+        rng = random.Random(48)
+        data = bytearray()
+        for i in range(samples):
+            for ch in range(channels):
+                tone = 7200 * math.sin(i * (0.05 + 0.017 * ch))
+                burst = rng.randrange(-15500, 15500) if i % 1411 < 100 else 0
+                data.extend(struct.pack("<h", int(tone + burst)))
+        with wave.open(str(wav), "wb") as output:
+            output.setparams((channels, 2, 48000, 0, "NONE", ""))
+            output.writeframes(data)
+        wire = run(*ff, "-i", wav, "-c:a", "libopus", "-application", "lowdelay",
+                   "-frame_duration", "20", "-b:a", str(48000 * channels), "-f", "ogg", "pipe:1")
+        opts = ["-i", "pipe:0", "-f", "s16le", "pipe:1"]
+        expected = sample_array("h", run(*ff, *opts, data=wire))
+        actual = sample_array("h", run(*wd, *opts, data=wire))
+        assert len(expected) == len(actual) == samples * channels
+        peak = max(abs(a - b) for a, b in zip(actual, expected))
+        assert peak <= 1, (channels, peak)
 
 
 def main():
@@ -30,6 +58,7 @@ def main():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         wav, out, ref, read = (root / name for name in ("in.wav", "out", "ref", "read.wav"))
+        check_opus_transients(wav, ff, wd)
         # The first and last audio packets can share an EOS page on a short
         # frame-limited export. Splitting that page changes the decoder discard.
         source(wav, 16, 4, 24097, 48000)

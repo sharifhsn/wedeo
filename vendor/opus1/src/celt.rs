@@ -8355,6 +8355,7 @@ pub struct CeltDecoder {
     /// and `false` for two channels (celt_decoder.c:261). A reset does not
     /// change it.
     disable_inv: bool,
+    channel_first_anticollapse: bool,
 
     // Everything below is cleared by `reset_state`.
     rng: u32,
@@ -8491,6 +8492,7 @@ impl CeltDecoder {
                 end_band: mode.eff_ebands,
                 complexity: 0,
                 disable_inv: channels == 1,
+                channel_first_anticollapse: false,
 
                 rng: 0,
                 last_pitch_index: 0,
@@ -8593,6 +8595,10 @@ impl CeltDecoder {
     /// of the last frame (`postfilter_period`), 0 when it had none.
     pub fn pitch(&self) -> i32 {
         self.prefilter_period as i32
+    }
+
+    pub(crate) fn set_channel_first_anticollapse(&mut self, enabled: bool) {
+        self.channel_first_anticollapse = enabled;
     }
 
     /// Phase inversion disabling (libopus `OPUS_SET_PHASE_INVERSION_DISABLED`
@@ -9104,21 +9110,45 @@ impl CeltDecoder {
             c,
         );
         if anti_collapse_on {
-            self.rng = crate::bands::anti_collapse(
-                mode,
-                x,
-                collapse_masks,
-                lm as i32,
-                c,
-                frame_size,
-                start_band,
-                end_band,
-                &self.old_band_e,
-                &self.old_band_e2,
-                &self.old_band_e3,
-                pulses,
-                self.rng,
-            );
+            // All coupled bands consume one deterministic noise sequence. FFmpeg
+            // fills a whole channel before advancing to the next channel.
+            let mut fill = |samples: &mut [f32],
+                            masks: &[u32],
+                            channels: usize,
+                            bands: core::ops::Range<usize>| {
+                self.rng = crate::bands::anti_collapse(
+                    mode,
+                    samples,
+                    masks,
+                    lm as i32,
+                    channels,
+                    frame_size,
+                    start_band,
+                    end_band,
+                    &self.old_band_e[bands.clone()],
+                    &self.old_band_e2[bands.clone()],
+                    &self.old_band_e3[bands],
+                    pulses,
+                    self.rng,
+                );
+            };
+            if self.channel_first_anticollapse && c == 2 {
+                for ch in 0..2 {
+                    let mut masks = [0; CELT_NB_EBANDS];
+                    for (dst, pair) in masks.iter_mut().zip(collapse_masks.chunks_exact(2)) {
+                        *dst = pair[ch];
+                    }
+                    fill(
+                        &mut x[ch * frame_size..(ch + 1) * frame_size],
+                        &masks,
+                        1,
+                        ch * nb_ebands..(ch + 1) * nb_ebands,
+                    );
+                }
+            } else {
+                // A mono decoder retains both channels of energy history across stereo transitions.
+                fill(x, collapse_masks, c, 0..self.old_band_e.len());
+            }
         }
         if silence {
             // libopus celt_decoder.c:1530-1534 — silence frames carry no energy;

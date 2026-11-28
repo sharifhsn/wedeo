@@ -158,11 +158,24 @@ def main():
                 a, b = sample_array("h", reference), sample_array("h", expected)
                 public_api = [args.libopus_reference, "-v", "error", "-c:a", "libopus", "-request_sample_fmt", "flt"]
                 libopus = sample_array("h", b"".join(decode(public_api, link, fmt) for link in links))
-                assert len(libopus) == len(b)
-                peak = max(abs(x-y) for x, y in zip(libopus, b))
-                assert peak <= 2, peak
-                print("Opus signed-16 peak differences: FFmpeg native", max(abs(x-y) for x, y in zip(a, b)),
-                      "and libopus", peak)
+                native_pcm = bytearray()
+                for link in links:
+                    selected.write_bytes(link)
+                    typed = root / "native.wav"
+                    run(args.wedeo, "transcode", "-y", "-i", selected, "-o", typed,
+                        "--no-video", "--audio", "pcm_s16le")
+                    start = len(native_pcm) // 2
+                    native_pcm.extend(run(*ff, "-i", typed, "-f", fmt, "-"))
+                    stop = len(native_pcm) // 2
+                    audio = contents(link)[1]
+                    if audio and all(packet[0] >> 3 >= 16 for packet in audio):
+                        assert max(abs(x-y) for x,y in zip(a[start:stop], b[start:stop])) <= 1
+                native = sample_array("h", native_pcm)
+                assert len(libopus) == len(native) == len(a) == len(b)
+                compatibility_peak = max(abs(x-y) for x,y in zip(a,b))
+                native_peak = max(abs(x-y) for x,y in zip(libopus,native))
+                print("Opus signed-16 peaks against FFmpeg and libopus", compatibility_peak, native_peak)
+                assert native_peak <= 2, native_peak
             empty = [headers_only(link) for link in links]
             decoded = [decode(wd, link, fmt) for link in links]
             for order in ((1, 0, 2), (0, 1, 2), (0, 2, 1)):

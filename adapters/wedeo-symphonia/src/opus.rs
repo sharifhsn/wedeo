@@ -32,6 +32,7 @@ const MAX_OPUS_FRAME_SAMPLES: usize = 5760;
 /// `SampleFormat::F32` at the nearest valid Opus output rate (48 kHz by default).
 pub struct OpusDecoderWrapper {
     inner: OpusStreams,
+    channel_first_anticollapse: bool,
     pending_packets: VecDeque<Packet>,
     drained: bool,
     sample_rate: u32,
@@ -68,6 +69,14 @@ pub(crate) const VORBIS_ORDER: [&[usize]; 8] = [
 
 impl OpusDecoderWrapper {
     pub fn new(track: &TrackDescriptor, ctx: CodecContext) -> Result<Self> {
+        Self::with_noise_order(track, ctx, false)
+    }
+
+    fn with_noise_order(
+        track: &TrackDescriptor,
+        ctx: CodecContext,
+        channel_first_anticollapse: bool,
+    ) -> Result<Self> {
         let Some(audio) = track.params.audio() else {
             return Err(Error::invalid_argument(
                 COMPONENT,
@@ -106,6 +115,7 @@ impl OpusDecoderWrapper {
                 };
                 let mut dec = opus1::OpusDecoder::new(opus_rate, count).map_err(init_error)?;
                 dec.set_gain(gain);
+                dec.set_channel_first_anticollapse(channel_first_anticollapse);
                 (
                     OpusStreams::Single(dec),
                     ChannelLayout::default_for_count(channels as u32),
@@ -125,6 +135,11 @@ impl OpusDecoderWrapper {
                 let mut dec = MultistreamDecoder::from_mapping_table(opus_rate, &table)
                     .map_err(init_error)?;
                 dec.set_gain(gain);
+                for i in 0..dec.layout().streams() {
+                    if let Some(stream) = dec.stream_decoder_mut(i) {
+                        stream.set_channel_first_anticollapse(channel_first_anticollapse);
+                    }
+                }
                 // RFC 7845 family 1 has a fixed speaker assignment for each count.
                 let layout = if family == 255 {
                     ChannelLayout::unspec(channels as u32)
@@ -150,6 +165,7 @@ impl OpusDecoderWrapper {
 
         Ok(Self {
             inner,
+            channel_first_anticollapse,
             pending_packets: VecDeque::new(),
             drained: false,
             sample_rate,
@@ -193,7 +209,11 @@ impl Decoder for OpusDecoderWrapper {
                 wedeo_core::SideData::OggLink { header, .. } => header.tracks.first(),
                 _ => None,
             }) {
-                let fresh = Self::new(track, self.ctx.clone())?;
+                let fresh = Self::with_noise_order(
+                    track,
+                    self.ctx.clone(),
+                    self.channel_first_anticollapse,
+                )?;
                 self.inner = fresh.inner;
                 self.header_skip = fresh.header_skip;
                 self.skip_left = None;
@@ -344,6 +364,12 @@ impl DecoderFactory for OpusDecoderFactory {
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
         Ok(Box::new(OpusDecoderWrapper::new(track, ctx)?))
+    }
+
+    fn open_ffmpeg(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        Ok(Box::new(OpusDecoderWrapper::with_noise_order(
+            track, ctx, true,
+        )?))
     }
 
     fn options(&self) -> &'static [OptionSchema] {

@@ -5932,6 +5932,12 @@ impl OpusDecoder {
         self.complexity as u8
     }
 
+    /// Fill transient CELT bands in FFmpeg's channel-first noise order.
+    /// The default is the band-first order of libopus. Resets preserve this setting.
+    pub fn set_channel_first_anticollapse(&mut self, enabled: bool) {
+        self.celt_dec.set_channel_first_anticollapse(enabled);
+    }
+
     /// libopus `OPUS_SET_PHASE_INVERSION_DISABLED` on the decoder: with
     /// `true`, CELT decodes intensity stereo bands without inverting the
     /// sign of the second channel, even where the packet codes the

@@ -37,3 +37,6 @@ opt-level = "s"
 lto = "thin"
 strip = true
 panic = "abort"
+
+[patch.crates-io]
+opus1 = { path = "../../vendor/opus1" }
