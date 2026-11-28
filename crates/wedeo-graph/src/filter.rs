@@ -104,10 +104,18 @@ pub trait AudioFilter: Send {
 /// Reconcile decoded frame timestamps with the number of samples actually emitted.
 #[derive(Default)]
 pub(crate) struct DecodedAudioClock {
+    origin_us: i64,
     next: Option<(u32, i64)>,
 }
 
 impl DecodedAudioClock {
+    pub(crate) fn at_origin(origin_us: i64) -> Self {
+        Self {
+            origin_us,
+            next: None,
+        }
+    }
+
     pub(crate) fn apply(&mut self, block: &mut AudioBlock) -> Result<()> {
         let rate = block.sample_rate;
         if rate == 0 || rate > i32::MAX as u32 {
@@ -120,7 +128,19 @@ impl DecodedAudioClock {
             sample_tb
         };
         let expected = self.next.filter(|(r, _)| *r == rate).map(|(_, n)| n);
-        let pts = match (block.pts.get(), expected) {
+        // ffmpeg_demux applies the input offset in packet ticks before
+        // ffmpeg_dec resolves the sample clock. At a half-sample seek,
+        // rounding an absolute PTS and then subtracting the origin differs.
+        let (input_origin, sample_origin) = if self.origin_us == 0 {
+            (0, 0)
+        } else {
+            (
+                rescale_q(self.origin_us, wedeo_core::TIME_BASE_Q, input_tb),
+                rescale_q(self.origin_us, wedeo_core::TIME_BASE_Q, sample_tb),
+            )
+        };
+        let relative = block.pts.get().map(|p| p.saturating_sub(input_origin));
+        let pts = match (relative, expected) {
             (Some(t), Some(n)) => {
                 let rounded = rescale_q(t, input_tb, sample_tb);
                 // ffmpeg_dec.c resets av_rescale_delta across a forward gap.
@@ -135,7 +155,7 @@ impl DecodedAudioClock {
         };
         self.next = Some((rate, pts.saturating_add(i64::from(block.nb_samples))));
         block.time_base = sample_tb;
-        block.pts = Timestamp::new(pts);
+        block.pts = Timestamp::new(pts.saturating_add(sample_origin));
         block.duration = i64::from(block.nb_samples);
         Ok(())
     }

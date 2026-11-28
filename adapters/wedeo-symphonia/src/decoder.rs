@@ -141,6 +141,7 @@ pub struct SymphoniaDecoderWrapper {
     inner: Backend,
     adpcm: Option<wedeo_syntax::adpcm::WavBlock>,
     pending_packets: VecDeque<Packet>,
+    pending_aac_blocks: VecDeque<AudioBlock>,
     flac_checks: Option<u64>,
     drained: bool,
     pending_skip: usize,
@@ -302,6 +303,7 @@ impl SymphoniaDecoderWrapper {
             inner,
             adpcm,
             pending_packets: VecDeque::new(),
+            pending_aac_blocks: VecDeque::new(),
             flac_checks: (track.codec_id == CodecId::Flac).then_some(0),
             drained: false,
             pending_skip: 0,
@@ -346,6 +348,9 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
+        if let Some(block) = self.pending_aac_blocks.pop_front() {
+            return Ok(RecvStatus::Ready(MediaUnit::Audio(block)));
+        }
         while let Some(pkt) = self.pending_packets.pop_front() {
             if self.restart_aac
                 && let Backend::Symphonia(inner) = &mut self.inner
@@ -557,6 +562,7 @@ impl Decoder for SymphoniaDecoderWrapper {
                     )?
                 }
             };
+            let raw_samples = block.nb_samples as usize;
             let effective_sr = block.sample_rate;
             if self.alac_reorder && block.nb_samples != 0 {
                 // Symphonia names ALAC surrounds as side speakers. At 7/8
@@ -631,6 +637,36 @@ impl Decoder for SymphoniaDecoderWrapper {
                 );
             }
             propagate_non_trim_side_data(&pkt, &mut block);
+            if pkt.time_base == wedeo_syntax::aac::ELEMENTARY_TIME_BASE
+                && let Some(count) = wedeo_syntax::aac::declared_raw_blocks(&pkt).filter(|&n| n > 1)
+            {
+                // Each indexed ADTS packet has one timestamp, even when it
+                // contains several decoder frames. Filters and encoders apply
+                // their recording deadlines at each raw block boundary.
+                let width = raw_samples / usize::from(count);
+                if width == 0 || !raw_samples.is_multiple_of(usize::from(count)) {
+                    return Err(Error::invalid_data(
+                        "aac",
+                        "inconsistent raw block sample count",
+                    ));
+                }
+                let total = block.nb_samples as usize;
+                let first = (width - trim_start % width).min(total);
+                let tb = Rational::new(1, effective_sr as i32);
+                for start in (first..total).step_by(width) {
+                    let length = width.min(total - start);
+                    let mut next = block.clone();
+                    trim_audio_block(&mut next, start, total - start - length);
+                    next.pts = block
+                        .pts
+                        .checked_add(rescale_q(start as i64, tb, effective_tb))
+                        .unwrap_or(Timestamp::NONE);
+                    next.duration = rescale_q(length as i64, tb, effective_tb);
+                    self.pending_aac_blocks.push_back(next);
+                }
+                trim_audio_block(&mut block, 0, total - first);
+                block.duration = rescale_q(first as i64, tb, effective_tb);
+            }
 
             return Ok(RecvStatus::Ready(MediaUnit::Audio(block)));
         }
@@ -643,6 +679,7 @@ impl Decoder for SymphoniaDecoderWrapper {
     }
 
     fn flush(&mut self) {
+        self.pending_aac_blocks.clear();
         if let Backend::Mp3(decoder) = &mut self.inner {
             **decoder = Default::default();
         }

@@ -2327,6 +2327,7 @@ fn build_transcode_graph(
                 decoded: false,
                 input_clip: req.input_audio_clip,
                 input_duration_only: clock.is_some_and(|c| c.seek_us.is_none()),
+                decoder_origin_us: clock.map_or(0, |c| c.decoder_origin_us()),
                 copy_window,
             })
             .collect();
@@ -2773,10 +2774,11 @@ fn build_transcode_graph(
                         in_track.codec_id,
                         req.pcm_errors,
                     );
-                    let n_dec = builder.add_sample_clocked_decoder(
+                    let n_dec = builder.add_sample_clocked_decoder_at(
                         decoder,
                         in_pkt_contract,
                         dec_contract.clone(),
+                        src.decoder_origin_us,
                     );
                     builder.connect(n_demux, in_port, n_dec, 0)?;
                     n_dec

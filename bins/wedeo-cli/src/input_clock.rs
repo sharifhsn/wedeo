@@ -174,6 +174,14 @@ pub(crate) fn recording_trim(
 }
 
 impl InputClock {
+    pub(crate) fn decoder_origin_us(&self) -> i64 {
+        if self.copy_ts {
+            0
+        } else {
+            self.seek_us.unwrap_or(0)
+        }
+    }
+
     pub(crate) fn seek_copy(
         &self,
         demux: &mut dyn Demuxer,

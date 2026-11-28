@@ -329,6 +329,9 @@ impl<F: ElementaryFramer> Demuxer for RawStreamDemuxer<F> {
         Ok(status)
     }
 
+    fn indexed_decode_seek(&self) -> bool {
+        self.header.tracks[0].codec_id == CodecId::Aac
+    }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         if self.header.tracks[0].params.audio().is_none() {
             return Ok(false);

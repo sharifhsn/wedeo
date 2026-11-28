@@ -193,7 +193,12 @@ impl Compiler<'_> {
         );
         let mut builder = GraphBuilder::new();
         let source = open.add_tracks(&mut builder, &[port])?;
-        let mut node = builder.add_sample_clocked_decoder(dec, pkt, c.clone());
+        let mut node = builder.add_sample_clocked_decoder_at(
+            dec,
+            pkt,
+            c.clone(),
+            spec.clock.decoder_origin_us(),
+        );
         builder.connect(source, 0, node, 0)?;
         if let Some(range) = clip(spec)? {
             let trim = builder.add_audio_filter(
@@ -361,6 +366,7 @@ impl Compiler<'_> {
                 format: "audio graph",
                 input_clip: None,
                 input_duration_only: false,
+                decoder_origin_us: 0,
                 copy_window: None,
             },
         ))
@@ -374,6 +380,7 @@ pub(crate) struct Port {
     pub format: &'static str,
     pub input_clip: Option<wedeo::graph::ClipRange>,
     pub input_duration_only: bool,
+    pub decoder_origin_us: i64,
     pub copy_window: Option<wedeo::graph::ClipRange>,
 }
 pub fn build(
@@ -554,6 +561,7 @@ pub fn build(
                         format: input.header.format_name,
                         input_clip: clip(&spec.inputs[i])?,
                         input_duration_only: spec.inputs[i].ss.is_none(),
+                        decoder_origin_us: spec.inputs[i].clock.decoder_origin_us(),
                         copy_window: copy_windows[i],
                     },
                 )

@@ -81,8 +81,7 @@ impl VfrClockTracker {
                 });
             }
 
-            let is_discontinuous = match self.active_anchor.or_else(|| self.anchors.back().copied())
-            {
+            let is_discontinuous = match self.anchors.back().copied().or(self.active_anchor) {
                 None => true,
                 Some(ref_anchor) => {
                     let expected_in_ref_tb = ref_anchor.pts.raw()
@@ -93,7 +92,10 @@ impl VfrClockTracker {
                         );
                     let expected_in_cur_tb =
                         rescale_q(expected_in_ref_tb, ref_anchor.pts_tb, in_tb);
-                    (in_pts.raw() - expected_in_cur_tb).abs() > 1
+                    // A tick on the sample clock is a real sample gap. Coarse
+                    // container clocks can round adjacent blocks a tick apart.
+                    let tolerance = u64::from(in_tb != Rational::new(1, self.in_rate as i32));
+                    in_pts.raw().abs_diff(expected_in_cur_tb) > tolerance
                 }
             };
 

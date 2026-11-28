@@ -1693,8 +1693,20 @@ impl GraphBuilder {
         input: PacketContract,
         output: AudioContract,
     ) -> NodeId {
+        self.add_sample_clocked_decoder_at(decoder, input, output, 0)
+    }
+
+    /// Reconcile timestamps relative to an FFmpeg input seek while keeping
+    /// the source coordinate system for downstream sample trimming.
+    pub fn add_sample_clocked_decoder_at(
+        &mut self,
+        decoder: Box<dyn Decoder>,
+        input: PacketContract,
+        output: AudioContract,
+        origin_us: i64,
+    ) -> NodeId {
         let mut node = DecoderNode::new(decoder, input, PortContract::Audio(output));
-        node.audio_clock = Some(crate::filter::DecodedAudioClock::default());
+        node.audio_clock = Some(crate::filter::DecodedAudioClock::at_origin(origin_us));
         self.add_node(Box::new(node))
     }
 

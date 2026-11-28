@@ -195,6 +195,19 @@ def main():
                     run(*tool, "-ss", seek, "-i", path, "-t", "0.04", "-c:a", "copy", movie, data=data)
                     results.append((packets(movie), read(movie)))
                 assert results[0] == results[1] == results[2] and results[0][1], (elementary, seek)
+                args_out = ["-t", "0.04", "-f", "s16le", "-"]
+                gold = sample_array("h", run(*ff, "-threads", "1", "-ss", seek, "-i", elementary, *args_out))
+                actual = sample_array("h", run(*wd, "-ss", seek, "-i", "pipe:0", *args_out,
+                                               data=elementary.read_bytes()))
+                assert gold and len(gold) == len(actual) and max(abs(a-b) for a,b in zip(gold, actual)) <= 1
+        # At 44.1 kHz this seek falls halfway between samples. The second
+        # decoded PTS advances by one tick after rounding on the shifted clock.
+        source(wav, 16, 3, 22050, 44100)
+        run(*ff, "-i", wav, "-c:a", "aac", "-f", "adts", single)
+        args_out = ["-ss", "0.125", "-i", single, "-t", "0.15", "-f", "s16le", "-"]
+        gold = sample_array("h", run(*ff, "-threads", "1", *args_out))
+        result = sample_array("h", run(*wd, *args_out))
+        assert len(result) == len(gold) and max(abs(a-b) for a,b in zip(gold, result)) <= 1
         packed[6] &= 252  # Three actual blocks declared as one.
         bad = subprocess.run([args.wedeo, "inspect", "--verify", "--decoded-proof", "--json", "pipe:0"],
                              input=packed, capture_output=True, timeout=10)
