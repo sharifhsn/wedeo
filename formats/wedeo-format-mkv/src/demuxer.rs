@@ -201,6 +201,13 @@ impl MkvDemuxer {
             {
                 v.layout = l;
             }
+            #[cfg(feature = "mjpeg")]
+            if desc.packet_presence != Some(true)
+                && desc.codec_id == CodecId::Mjpeg
+                && let StreamParams::Video(v) = &mut desc.params
+            {
+                wedeo_syntax::mjpeg::refine(v, packet.data.data());
+            }
             if desc.packet_presence != Some(true)
                 && desc.codec_id == CodecId::Prores
                 && let StreamParams::Video(v) = &mut desc.params

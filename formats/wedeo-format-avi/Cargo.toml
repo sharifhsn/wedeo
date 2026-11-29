@@ -11,6 +11,7 @@ description = "RIFF AVI media input for Wedeo"
 workspace = true
 
 [features]
+mjpeg = ["wedeo-syntax/mjpeg"]
 ffv1 = ["wedeo-syntax/ffv1"]
 hevc = ["wedeo-syntax/hevc-sps", "dep:oxideav-h265"]
 

@@ -11,6 +11,7 @@ description = "Native Matroska and WebM EBML demuxer and muxer"
 workspace = true
 
 [features]
+mjpeg = ["wedeo-syntax/mjpeg"]
 ffv1 = ["wedeo-syntax/ffv1"]
 
 [dependencies]

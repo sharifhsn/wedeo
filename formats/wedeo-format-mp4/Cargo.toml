@@ -17,3 +17,6 @@ wedeo-syntax = { workspace = true, features = ["adpcm", "alac","ac3", "flac"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tempfile = { version = "3.27.0", default-features = false }
+
+[features]
+mjpeg = ["wedeo-syntax/mjpeg"]

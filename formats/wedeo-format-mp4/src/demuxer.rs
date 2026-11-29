@@ -806,6 +806,7 @@ impl Mp4Demuxer {
             });
             let probe_coded_params =
                 matches!(desc.codec_id, CodecId::Prores | CodecId::Mp2 | CodecId::Mp3)
+                    || cfg!(feature = "mjpeg") && desc.codec_id == CodecId::Mjpeg
                     || desc.codec_id == CodecId::Aac
                         && desc
                             .params
@@ -968,10 +969,13 @@ impl Mp4Demuxer {
             for (desc, track) in self.header.tracks.iter_mut().zip(&mut self.tracks) {
                 if track.probe_coded_params
                     && let Some(first) = track.samples.first()
-                    && (first.size <= 65536 || desc.codec_id == CodecId::Prores)
+                    && (first.size <= 65536
+                        || matches!(desc.codec_id, CodecId::Mjpeg | CodecId::Prores))
                 {
                     let bytes = if desc.codec_id == CodecId::Prores {
                         first.size.min(28)
+                    } else if desc.codec_id == CodecId::Mjpeg {
+                        first.size.min(1024 * 1024)
                     } else {
                         first.size
                     };
@@ -1984,6 +1988,7 @@ fn map_video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
         b"vp09" => Some(CodecId::Vp9),
         b"vp08" => Some(CodecId::Vp8),
         b"mp4v" => Some(CodecId::Mpeg4),
+        b"jpeg" => Some(CodecId::Mjpeg),
         b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Some(CodecId::Prores),
         _ => None,
     }
@@ -1993,6 +1998,10 @@ fn map_video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
 // both Layer II and III. The access unit carries the actual layer and layout.
 fn refine_coded_params(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
     if let StreamParams::Video(v) = &mut desc.params {
+        #[cfg(feature = "mjpeg")]
+        if desc.codec_id == CodecId::Mjpeg {
+            wedeo_syntax::mjpeg::refine(v, data);
+        }
         if desc.codec_id == CodecId::Prores
             && let Some((layout, color)) =
                 wedeo_syntax::prores::picture_signal(data, desc.codec_tag)

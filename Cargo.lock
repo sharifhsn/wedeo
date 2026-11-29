@@ -1718,6 +1718,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-mjpeg"
+version = "0.1.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "df71808e9e127983b8c27b1f83bcb7eb3badb0d337337086a32a1620d0cf1844"
+
+[[package]]
 name = "oxideav-mp2"
 version = "0.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2895,6 +2901,7 @@ dependencies = [
  "oxideav-core",
  "oxideav-ffv1",
  "oxideav-h265",
+ "oxideav-mjpeg",
  "oxideav-mpeg4video",
  "oxideav-prores",
  "oxideav-vp8",
@@ -3124,6 +3131,7 @@ dependencies = [
  "oxideav-core",
  "oxideav-ffv1",
  "oxideav-h265",
+ "oxideav-mjpeg",
  "oxideav-wavpack",
  "rusty_aac",
  "wedeo-core",

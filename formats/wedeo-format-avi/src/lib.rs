@@ -307,8 +307,9 @@ impl Movie {
                         | CodecId::Vp9
                         | CodecId::Mpeg1video
                         | CodecId::Mpeg2video
-                ) || t.codec_id == CodecId::Ffv1
-                    && t.params.video().is_some_and(|v| v.extradata.is_empty())
+                ) || cfg!(feature = "mjpeg") && t.codec_id == CodecId::Mjpeg
+                    || t.codec_id == CodecId::Ffv1
+                        && t.params.video().is_some_and(|v| v.extradata.is_empty())
             })
             .map(|t| t.id)
             .collect::<Vec<_>>();
@@ -385,6 +386,8 @@ impl Movie {
                                 v.extradata.extend_from_slice(&bytes[..end]);
                             }
                         }
+                        #[cfg(feature = "mjpeg")]
+                        CodecId::Mjpeg => wedeo_syntax::mjpeg::refine(v, packet.data.data()),
                         CodecId::Prores => {
                             if let Some((l, c)) = wedeo_syntax::prores::picture_signal(
                                 packet.data.data(),

@@ -21,6 +21,8 @@ mod ffv1_decode;
 mod hevc_annexb;
 #[cfg(feature = "hevc-decode")]
 mod hevc_decode;
+#[cfg(feature = "mjpeg")]
+mod mjpeg;
 #[cfg(feature = "mpeg12")]
 mod mpeg12_decode;
 #[cfg(feature = "mpeg4")]
@@ -336,6 +338,8 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "prores")]
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Prores));
 
+    #[cfg(feature = "mjpeg")]
+    reg.register_decoder(std::sync::Arc::new(mjpeg::Factory));
     #[cfg(feature = "mpeg4")]
     reg.register_decoder(std::sync::Arc::new(mpeg4_decode::Factory));
     #[cfg(feature = "mpeg12")]
