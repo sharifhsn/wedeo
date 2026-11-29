@@ -879,6 +879,7 @@ pub struct Decoder {
     /// Errors from the slice data of pictures decoded on their own threads,
     /// returned by later calls to `decode_nal`.
     deferred_errors: std::collections::VecDeque<DecodeError>,
+    cap_skip_limit: bool,
     next_picture_id: u64,
     /// Frame threading: the threads pictures decode on (created with the
     /// first picture).
@@ -1212,6 +1213,13 @@ impl Decoder {
         decoder
     }
 
+    /// Accept a redundant PPS transform-skip threshold above the largest
+    /// possible transform. Every other PPS and SPS check stays in force.
+    pub fn with_capped_transform_skip_limit(mut self) -> Self {
+        self.cap_skip_limit = true;
+        self
+    }
+
     /// Output frames in display order, as the spec's output process does
     /// (C.5.2, "bumping"), instead of in decoding order. This is the
     /// recommended mode: it handles reordering, `pic_output_flag` and
@@ -1441,7 +1449,11 @@ impl Decoder {
                 err.map_or(Ok(None), Err)
             }
             NalUnitType::Pps => {
-                let parsed = parse_pps(&nal.rbsp);
+                let parsed = if self.cap_skip_limit {
+                    crate::pps::parse_pps_with_skip_limit(&nal.rbsp, true)
+                } else {
+                    parse_pps(&nal.rbsp)
+                };
                 let id = match &parsed {
                     Ok(pps) => Some(pps.pps_pic_parameter_set_id),
                     Err(_) => crate::pps::peek_pps_id(&nal.rbsp),
@@ -1555,7 +1567,13 @@ impl Decoder {
             if pps.column_widths_in_ctbs.is_empty() {
                 // Resolved once per activation, before any slice of it is
                 // handed to a picture thread (otherwise this clones).
-                Arc::make_mut(pps).resolve_tile_geometry(sps)?;
+                let pps = Arc::make_mut(pps);
+                if self.cap_skip_limit {
+                    pps.log2_max_transform_skip_block_size = pps
+                        .log2_max_transform_skip_block_size
+                        .min(sps.max_tb_log2_size_y);
+                }
+                pps.resolve_tile_geometry(sps)?;
             }
             if self.tile_tables.is_none() {
                 self.tile_tables = Some(Arc::new(TileScanTables::build(sps, pps)));

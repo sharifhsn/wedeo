@@ -29,6 +29,20 @@ impl DecoderFactory for Factory {
             .video()
             .ok_or_else(|| invalid("missing video parameters"))?;
         if v.extradata.is_empty() && track.time_base.num == 0 {
+            if v.layout.subsampling == PixelLayout::YUV422P.subsampling {
+                let geometry = Geometry {
+                    width: v.width,
+                    height: v.height,
+                    layout: v.layout,
+                };
+                return Ok(Box::new(Pictures::new(
+                    geometry,
+                    v.color,
+                    track.time_base,
+                    Vec::new(),
+                    None,
+                )?));
+            }
             return Ok(Box::new(super::hevc_annexb::Pictures::new(
                 v.color,
                 track.time_base,
@@ -76,20 +90,13 @@ impl DecoderFactory for Factory {
         ) {
             return Ok(Box::new(decoder));
         }
-        let decoder = sequence(&record.nal_units)?;
-        Ok(Box::new(Pictures {
+        Ok(Box::new(Pictures::new(
             geometry,
-            color: v.color,
-            config: record.nal_units,
-            decoder: Some(decoder),
-            length: record.length_size,
-            time_base: track.time_base,
-            clocks: BTreeMap::new(),
-            reorder: Vec::new(),
-            next_au: 0,
-            draining: false,
-            health: StreamHealth::new(),
-        }))
+            v.color,
+            track.time_base,
+            record.nal_units,
+            Some(record.length_size),
+        )?))
     }
 }
 
@@ -113,7 +120,7 @@ struct Pictures {
     color: ColorDesc,
     config: Vec<NalUnit>,
     decoder: Option<SequenceDecoder>,
-    length: usize,
+    length: Option<usize>,
     time_base: Rational,
     clocks: BTreeMap<u64, Clock>,
     reorder: Vec<(DecodedFrame, Clock)>,
@@ -123,44 +130,81 @@ struct Pictures {
 }
 
 impl Pictures {
+    fn new(
+        geometry: Geometry,
+        color: ColorDesc,
+        time_base: Rational,
+        config: Vec<NalUnit>,
+        length: Option<usize>,
+    ) -> Result<Self> {
+        let decoder = sequence(&config)?;
+        Ok(Self {
+            geometry,
+            color,
+            time_base,
+            config,
+            length,
+            decoder: Some(decoder),
+            clocks: BTreeMap::new(),
+            reorder: Vec::new(),
+            next_au: 0,
+            draining: false,
+            health: StreamHealth::new(),
+        })
+    }
+
+    fn submit_unit(&mut self, nal: &[u8], picture: &mut bool) -> Result<()> {
+        let unit = hvcc::nal_unit_from_coded(nal).map_err(invalid)?;
+        if unit.header.nuh_layer_id != 0 {
+            return Err(unsupported("multiple HEVC layers"));
+        }
+        if unit.header.nal_unit_type == 33 && Geometry::from_sps(&unit.rbsp)? != self.geometry {
+            return Err(unsupported("sequence geometry changed"));
+        }
+        if unit.header.nal_unit_type < 32 {
+            let start = unit
+                .rbsp
+                .first()
+                .ok_or_else(|| invalid("empty coded slice"))?
+                & 0x80
+                != 0;
+            if start && *picture {
+                return Err(unsupported("multiple pictures in one sample"));
+            }
+            *picture |= start;
+        }
+        self.decoder
+            .as_mut()
+            .ok_or_else(|| invalid("uninitialized sequence"))?
+            .push_nal_unit(unit)
+            .map_err(invalid)
+    }
+
     fn submit(&mut self, p: &Packet) -> Result<()> {
         let mut bytes = p.data.data();
         let mut picture = false;
-        let decoder = self
-            .decoder
-            .as_mut()
-            .ok_or_else(|| invalid("uninitialized sequence"))?;
-        while !bytes.is_empty() {
-            let (prefix, rest) = bytes
-                .split_at_checked(self.length)
-                .ok_or_else(|| invalid("truncated NAL length"))?;
-            let size = prefix
-                .iter()
-                .fold(0usize, |n, &b| (n << 8) | usize::from(b));
-            let (nal, tail) = rest
-                .split_at_checked(size)
-                .ok_or_else(|| invalid("short NAL unit"))?;
-            let unit = hvcc::nal_unit_from_coded(nal).map_err(invalid)?;
-            if unit.header.nuh_layer_id != 0 {
-                return Err(unsupported("multiple HEVC layers"));
+        if let Some(length) = self.length {
+            while !bytes.is_empty() {
+                let (prefix, rest) = bytes
+                    .split_at_checked(length)
+                    .ok_or_else(|| invalid("truncated NAL length"))?;
+                let size = prefix
+                    .iter()
+                    .fold(0usize, |n, &b| (n << 8) | usize::from(b));
+                let (nal, tail) = rest
+                    .split_at_checked(size)
+                    .ok_or_else(|| invalid("short NAL unit"))?;
+                self.submit_unit(nal, &mut picture)?;
+                bytes = tail;
             }
-            if unit.header.nal_unit_type == 33 && Geometry::from_sps(&unit.rbsp)? != self.geometry {
-                return Err(unsupported("sequence geometry changed"));
+        } else {
+            let mut units = wedeo_syntax::hevc::iter_annexb_nals(bytes).peekable();
+            if units.peek().is_none() {
+                return Err(invalid("empty elementary access unit"));
             }
-            if unit.header.nal_unit_type < 32 {
-                let start = unit
-                    .rbsp
-                    .first()
-                    .ok_or_else(|| invalid("empty coded slice"))?
-                    & 0x80
-                    != 0;
-                if start && picture {
-                    return Err(unsupported("multiple pictures in one sample"));
-                }
-                picture |= start;
+            for unit in units {
+                self.submit_unit(unit?.raw, &mut picture)?;
             }
-            decoder.push_nal_unit(unit).map_err(invalid)?;
-            bytes = tail;
         }
         if picture {
             if self.clocks.len() >= 64 {

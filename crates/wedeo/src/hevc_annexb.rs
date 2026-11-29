@@ -40,6 +40,7 @@ impl Pictures {
                 max_picture_pixels: 32 * 1024 * 1024,
                 ..Default::default()
             })
+            .with_capped_transform_skip_limit()
             .with_display_order(),
             ready: VecDeque::new(),
             draining: false,

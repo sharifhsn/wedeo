@@ -214,6 +214,13 @@ pub fn peek_pps_id(rbsp: &[u8]) -> Option<u32> {
 }
 
 pub fn parse_pps(rbsp: &[u8]) -> Result<Pps, DecodeError> {
+    parse_pps_with_skip_limit(rbsp, false)
+}
+
+pub(crate) fn parse_pps_with_skip_limit(
+    rbsp: &[u8],
+    cap_skip_limit: bool,
+) -> Result<Pps, DecodeError> {
     let mut r = BitstreamReader::new(rbsp);
 
     let pps_pic_parameter_set_id = r.read_ue()?;
@@ -363,12 +370,12 @@ pub fn parse_pps(rbsp: &[u8]) -> Result<Pps, DecodeError> {
             // pps_range_extension() (spec 7.3.2.3.2).
             if transform_skip_enabled_flag {
                 let minus2 = r.read_ue()?;
-                if minus2 > 3 {
+                if minus2 > 3 && !cap_skip_limit {
                     return Err(DecodeError::InvalidSyntax(
                         "log2_max_transform_skip_block_size_minus2 > 3",
                     ));
                 }
-                log2_max_transform_skip_block_size = minus2 as u8 + 2;
+                log2_max_transform_skip_block_size = minus2.min(3) as u8 + 2;
             }
             cross_component_prediction_enabled_flag = r.read_bit()? == 1;
             chroma_qp_offset_list_enabled_flag = r.read_bit()? == 1;
