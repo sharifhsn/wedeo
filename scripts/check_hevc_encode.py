@@ -18,7 +18,7 @@ def sha(data):
 
 
 def inspect_packets(ffprobe, path):
-    fields = "stream=width,height,codec_name,codec_tag_string,pix_fmt,extradata,time_base:packet=data,flags,pts,dts,duration"
+    fields = "stream=width,height,codec_name,codec_tag_string,pix_fmt,color_range,extradata,time_base:packet=data,flags,pts,dts,duration"
     return json.loads(run(ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets", "-show_streams",
                           "-show_entries", fields, "-show_data", "-of", "json", path))
 
@@ -65,8 +65,15 @@ def check(a, src, dest, name, source_decoder=None):
         if key: keys.append(i)
     assert keys[0] == 0
     source_probe = (source_decoder or a.ffmpeg).with_name("ffprobe")
-    geometry = json.loads(run(source_probe,"-v","error","-select_streams","v:0","-show_entries","stream=width,height,pix_fmt","-of","json",src))["streams"][0]
-    assert all(track[key]==value for key,value in geometry.items()),(src,geometry,track)
+    geometry = json.loads(run(source_probe,"-v","error","-select_streams","v:0","-show_entries","stream=width,height,pix_fmt,color_range","-of","json",src))["streams"][0]
+    assert (track["width"],track["height"])==(geometry["width"],geometry["height"])
+    # FFmpeg labels full-range eight-bit HEVC yuvj420p, while FFV1 can report
+    # yuv420p plus color_range=pc for the same native plane layout and range.
+    source_format=geometry["pix_fmt"]
+    if track["pix_fmt"]!=source_format:
+        assert track["pix_fmt"]=="yuvj420p" and source_format=="yuv420p"
+        assert track.get("color_range")==geometry.get("color_range")=="pc"
+
     expected_pts = clocks(source_probe,src)
     actual_pts = clocks(a.ffprobe,dest)
     assert len(expected_pts)==len(actual_pts)==len(p["packets"])
