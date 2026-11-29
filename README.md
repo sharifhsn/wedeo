@@ -179,6 +179,7 @@ input. To request all 32 bits, use `-c:a flac -sample_fmt s32 -strict experiment
 ```sh
 wedeo ffmpeg -i animation.gif -c:v ffv1 animation.mkv
 wedeo ffmpeg -i movie.mp4 -an -c:v libvpx -crf 12 -g 48 movie.webm
+wedeo ffmpeg -i source-10bit.mkv -an -c:v libvpx-vp9 -crf 24 -b:v 0 -g 48 deep.webm
 wedeo frame-image --to tiff texture.webp > texture.tiff
 wedeo frame-image --to rgba8 texture.tiff > texture.rgba
 wedeo frame-image --to png pipe:0 < texture-16bit.pam > texture-16bit.png
@@ -191,7 +192,7 @@ wedeo inspect --verify --picture-hash --json lossless.mkv
 
 The VP8 encoder writes single-pass, constant-quality 8-bit YUV420P video. `-crf` accepts 0 through 63 and `-g` sets the maximum keyframe interval. Target bitrate and lookahead are outside this mode.
 
-The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
+VP9 defaults to lossless 8-bit YUV420P. Pass a positive `-crf` or `-lossless 0` for lossy VP9. That path preserves planar 4:2:0, 4:2:2 and 4:4:4 at 8, 10 and 12 bits and chooses the corresponding VP9 profile. `-g` sets the keyframe interval. Positive target bitrates are unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 

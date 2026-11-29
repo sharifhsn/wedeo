@@ -26,27 +26,8 @@ fn ffv1_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>
     codecs.first_encoder(params)
 }
 
-#[cfg(feature = "vp8-encode")]
-fn vp8_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>> {
-    // A one-picture window has one visible packet per submission and no
-    // invisible anchor to drain. The backend keeps its reconstructed references.
-    let config = oxideav_vp8::Vp8EncoderConfig {
-        qindex: params
-            .options
-            .get("qindex")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(24),
-        golden_interval: params
-            .options
-            .get("gop")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(48),
-        lookahead_window: 1,
-        alt_ref_interval: 0,
-        ..Default::default()
-    };
-    oxideav_vp8::make_encoder_with_config(params, config)
-}
+#[cfg(any(feature = "vp8-encode", feature = "vp9-encode"))]
+mod vpx;
 
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
@@ -69,7 +50,7 @@ impl EncoderFactory for Factory {
             Self::Vp9 => &EncoderDescriptor {
                 codec_id: CodecId::Vp9,
                 name: "vp9",
-                long_name: "Lossless VP9 (8-bit YUV420P, OxideAV)",
+                long_name: "VP9 lossless 8-bit or constant-quality 8/10/12-bit (OxideAV)",
                 media_type: MediaType::Video,
             },
             #[cfg(feature = "ffv1-encode")]
@@ -96,8 +77,10 @@ impl EncoderFactory for Factory {
         pass: PassMode,
         options: &[(&str, &str)],
     ) -> Result<Box<dyn Encoder>> {
-        if !matches!(self.descriptor().codec_id, CodecId::Hevc | CodecId::Vp8)
-            && !options.is_empty()
+        if !matches!(
+            self.descriptor().codec_id,
+            CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
+        ) && !options.is_empty()
         {
             return Err(Error::unsupported(
                 "video encoder",
@@ -120,60 +103,21 @@ impl EncoderFactory for Factory {
         let mut params = ox::CodecParameters::video(ox::CodecId::new(self.descriptor().name));
         params.width = Some(v.width);
         params.height = Some(v.height);
-        let make: MakeEncoder = match self {
+        let (make, key_interval): (MakeEncoder, Option<u32>) = match self {
             #[cfg(feature = "hevc-encode")]
             Self::Hevc => {
                 hevc::configure(&mut params, v, options)?;
-                oxideav_h265::encoder::make_movie_encoder
+                (oxideav_h265::encoder::make_movie_encoder, None)
             }
             #[cfg(feature = "vp8-encode")]
             Self::Vp8 => {
-                if v.layout != PixelLayout::YUV420P || v.bit_rate != 0 {
-                    return Err(Error::unsupported(
-                        "vp8 encoder",
-                        "requires 8-bit YUV420P and constant quality",
-                    ));
-                }
-                params.pixel_format = Some(ox::PixelFormat::Yuv420P);
-                for &(key, value) in options {
-                    match key {
-                        "g" => {
-                            let g = value
-                                .parse::<u32>()
-                                .ok()
-                                .filter(|g| *g > 0)
-                                .ok_or_else(|| invalid("invalid VP8 GOP length"))?;
-                            params.options.insert("gop", g.to_string());
-                        }
-                        "crf" => {
-                            let q = value
-                                .parse::<u8>()
-                                .ok()
-                                .filter(|q| *q <= 63)
-                                .ok_or_else(|| invalid("VP8 CRF must be in 0..63"))?;
-                            params
-                                .options
-                                .insert("qindex", (u16::from(q) * 127 / 63).to_string());
-                        }
-                        "bf" if value == "0" => (),
-                        _ => {
-                            return Err(Error::unsupported(
-                                "vp8 encoder",
-                                format!("unsupported option '{key}'"),
-                            ));
-                        }
-                    }
-                }
-                vp8_encoder
+                vpx::configure_vp8(&mut params, v, options)?;
+                (vpx::vp8_encoder, None)
             }
             #[cfg(feature = "vp9-encode")]
             Self::Vp9 => {
-                if v.layout != PixelLayout::YUV420P {
-                    return Err(Error::unsupported("vp9 encoder", "requires 8-bit YUV420P"));
-                }
-                params.pixel_format = Some(ox::PixelFormat::Yuv420P);
-                params.options.insert("lossless", "true");
-                oxideav_vp9::make_encoder
+                let gop = vpx::configure_vp9(&mut params, v, options)?;
+                (oxideav_vp9::make_encoder, gop)
             }
             #[cfg(feature = "ffv1-encode")]
             Self::Ffv1 => {
@@ -203,7 +147,7 @@ impl EncoderFactory for Factory {
                     )
                     .map_err(invalid)?;
                 }
-                ffv1_encoder
+                (ffv1_encoder, None)
             }
         };
         let encoder = make(&params).map_err(invalid)?;
@@ -224,6 +168,7 @@ impl EncoderFactory for Factory {
         };
         Ok(Box::new(Writer {
             packing,
+            key_interval: key_interval.map(|period| (period, 0)),
             params,
             backend: Some(encoder),
             make,
@@ -251,6 +196,8 @@ enum Packing {
 }
 
 struct Writer {
+    // A backend without its own configurable GOP can re-key after this many submissions.
+    key_interval: Option<(u32, u32)>,
     packing: Packing,
     params: ox::CodecParameters,
     backend: Option<Box<dyn ox::Encoder>>,
@@ -309,7 +256,15 @@ impl Encoder for Writer {
             return Err(invalid("incorrect plane count"));
         }
         let planes = encoder_planes(frame, src)?;
-        if hint.force_keyframe || self.backend.is_none() {
+        let restart = hint.force_keyframe
+            || self.backend.is_none()
+            || self
+                .key_interval
+                .is_some_and(|(period, count)| count == period);
+        if restart {
+            if let Some((_, count)) = &mut self.key_interval {
+                *count = 0;
+            }
             self.backend = Some((self.make)(&self.params).map_err(invalid)?);
         }
         let encoder = self
@@ -340,6 +295,9 @@ impl Encoder for Writer {
         out.duration = frame.duration;
         if packet.flags.keyframe {
             out.flags.insert(PacketFlags::KEY)
+        }
+        if let Some((_, count)) = &mut self.key_interval {
+            *count += 1;
         }
         self.ready = Some(out);
         Ok(SendStatus::Accepted)
@@ -414,7 +372,11 @@ fn encoder_planes(frame: &VideoFrame, src: &[BorderedPlane]) -> Result<Vec<ox::V
     Ok(planes)
 }
 
-#[cfg(any(feature = "ffv1-encode", feature = "hevc-encode"))]
+#[cfg(any(
+    feature = "ffv1-encode",
+    feature = "hevc-encode",
+    feature = "vp9-encode"
+))]
 fn planar_pixel_format(layout: PixelLayout) -> Option<ox::PixelFormat> {
     Some(match layout {
         PixelLayout::GRAY8 => ox::PixelFormat::Gray8,

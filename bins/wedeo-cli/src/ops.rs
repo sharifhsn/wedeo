@@ -2672,7 +2672,7 @@ fn build_transcode_graph(
                 out_vp.color = dst_color;
                 out_vp.sar = steps.last().map_or(vp.sar, |step| step.sar);
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
-                out_vp.bit_rate = if matches!(out_codec_id, CodecId::Vp9 | CodecId::Ffv1) {
+                out_vp.bit_rate = if out_codec_id == CodecId::Ffv1 {
                     if req.video_bitrate.is_some() {
                         return Err(Error::unsupported(
                             "lossless video encoder",
@@ -2680,7 +2680,7 @@ fn build_transcode_graph(
                         ));
                     }
                     0
-                } else if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8) {
+                } else if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9) {
                     req.video_bitrate.unwrap_or(0)
                 } else {
                     req.video_bitrate.unwrap_or(vp.bit_rate)
@@ -2702,12 +2702,14 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8) {
+                let encoder = if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9)
+                {
                     let options: Vec<_> = [
                         "g",
                         "qp",
                         "bf",
                         "crf",
+                        "lossless",
                         "preset",
                         "x265-params",
                         "tune",
