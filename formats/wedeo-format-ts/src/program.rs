@@ -55,9 +55,38 @@ impl DemuxerFactory for Factory {
         if crate::Layout::detect(data).is_some() {
             return 0;
         }
-        for c in data.windows(12).take(512) {
-            if c[..4] == [0, 0, 1, 0xba] && (c[4] & 0xf1 == 0x21 || c[4] & 0xc4 == 0x44) {
-                return 100;
+        for (offset, start) in data.windows(4).take(512).enumerate() {
+            if start != [0, 0, 1, 0xba] {
+                continue;
+            }
+            let pack = &data[offset + 4..];
+            // A length field in an ISO movie can itself read 00 00 01 ba.
+            // Require the complete system clock markers and another system code
+            // at the indicated boundary, including any MPEG-2 stuffing.
+            let len = if pack.len() >= 10
+                && pack[0] & 0xc4 == 0x44
+                && pack[2] & 4 != 0
+                && pack[4] & 4 != 0
+                && pack[5] & 1 != 0
+                && pack[8] & 3 == 3
+            {
+                10 + usize::from(pack[9] & 7)
+            } else if pack.len() >= 8
+                && pack[0] & 0xf1 == 0x21
+                && pack[2] & 1 != 0
+                && pack[4] & 1 != 0
+                && pack[5] & 0x80 != 0
+                && pack[7] & 1 != 0
+            {
+                8
+            } else {
+                continue;
+            };
+            if let Some(next) = pack.get(len..len + 4)
+                && next[..3] == [0, 0, 1]
+                && next[3] >= 0xb9
+            {
+                return if offset == 0 { 100 } else { 65 };
             }
         }
         0
