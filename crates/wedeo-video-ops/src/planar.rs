@@ -1,6 +1,6 @@
 //! Separable planar integer resize. Coefficient generation and normalization
 //! follow FFmpeg n9.1 libswscale/utils.c:initFilter (LGPL-2.1-or-later).
-use crate::SwsScaler;
+use crate::{SwsScaler, VideoContract};
 use std::sync::Arc;
 use wedeo_core::*;
 
@@ -49,14 +49,15 @@ impl Axis {
     fn new(
         src: usize,
         dst: usize,
-        position: i64,
+        src_position: i64,
+        dst_position: i64,
         kernel: SwsScaler,
         horizontal: bool,
         bitexact: bool,
     ) -> Result<Self> {
         let inc = (((src as i64) << 16) + (dst / 2) as i64) / dst as i64;
         let unit = if horizontal { 16384 } else { 4096 };
-        if (inc - 65536).abs() < 10 && src == dst {
+        if (inc - 65536).abs() < 10 && src_position == dst_position && src == dst {
             return Ok(Self {
                 starts: (0..dst).collect(),
                 coeff: vec![unit as i16; dst],
@@ -64,7 +65,7 @@ impl Axis {
             });
         }
         if kernel == SwsScaler::Point {
-            let first = ((position * inc) >> 8) - position * 256;
+            let first = ((dst_position * inc) >> 8) - src_position * 256;
             let starts = (0..dst)
                 .map(|i| ((first + i as i64 * inc + 32768) >> 16).clamp(0, src as i64 - 1) as usize)
                 .collect();
@@ -99,7 +100,7 @@ impl Axis {
         let mut max_taps = 1;
         for i in (0..dst).rev() {
             let row = &mut rows[i * count..(i + 1) * count];
-            let center = ((position * inc) >> 7) - position * 512 + 2 * i as i64 * inc;
+            let center = ((dst_position * inc) >> 7) - src_position * 512 + 2 * i as i64 * inc;
             let mut start = (center - (count as i64 - 2) * 65536) / 131072;
             for (j, c) in row.iter_mut().enumerate() {
                 let mut d = (((start + j as i64) * 131072 - center).abs()) << 13;
@@ -174,6 +175,18 @@ impl Axis {
     }
 }
 
+// FFmpeg's ordered 7-bit dither for high-precision input to 8-bit output.
+const DITHER: [[u8; 8]; 8] = [
+    [36, 68, 60, 92, 34, 66, 58, 90],
+    [100, 4, 124, 28, 98, 2, 122, 26],
+    [52, 84, 44, 76, 50, 82, 42, 74],
+    [116, 20, 108, 12, 114, 18, 106, 10],
+    [32, 64, 56, 88, 38, 70, 62, 94],
+    [96, 0, 120, 24, 102, 6, 126, 30],
+    [48, 80, 40, 72, 54, 86, 46, 78],
+    [112, 16, 104, 8, 118, 22, 110, 14],
+];
+
 struct Plane {
     x: Axis,
     y: Axis,
@@ -183,7 +196,9 @@ struct Plane {
     ring: Vec<i32>,
     tags: Vec<usize>,
     vertical_sub: bool,
-    depth: u8,
+    src_depth: u8,
+    dst_depth: u8,
+    dither_offset: usize,
     accurate: bool,
 }
 
@@ -194,9 +209,9 @@ impl Plane {
         dst: &mut BorderedPlane,
         full_height: u32,
     ) -> Result<()> {
-        let deep = self.depth > 8;
-        let internal = if self.depth == 16 { 19 } else { 15 };
-        let shift = 14 + self.depth - internal;
+        let deep = self.src_depth > 8;
+        let internal = if self.dst_depth == 16 { 19 } else { 15 };
+        let shift = 14 + self.src_depth - internal;
         let limit = (1i32 << internal) - 1;
         for dy in 0..self.height {
             let sy = self.y.starts[dy];
@@ -243,15 +258,20 @@ impl Plane {
                 .ok_or_else(|| Error::invalid_data("scale", "missing destination row"))?;
             let fast = cfg!(target_arch = "x86_64")
                 && !self.accurate
-                && !deep
+                && self.dst_depth == 8
                 && self.y.taps > 1
                 && (dy << usize::from(self.vertical_sub)) + 2 < full_height as usize;
             for dx in 0..self.width {
-                let output_shift = 12 + internal - self.depth;
-                let mut sum = if fast {
-                    (64 + (self.y.taps as i64 - 1) * 8) >> 4
+                let output_shift = 12 + internal - self.dst_depth;
+                let rounding = if deep && self.dst_depth == 8 {
+                    i64::from(DITHER[dy & 7][(dx + self.dither_offset) & 7])
                 } else {
-                    1i64 << (output_shift - 1)
+                    64
+                };
+                let mut sum = if fast {
+                    (rounding + (self.y.taps as i64 - 1) * 8) >> 4
+                } else {
+                    rounding << (output_shift - 7)
                 };
                 for (j, &c) in weights.iter().enumerate() {
                     let v = i64::from(self.ring[((sy + j) % self.y.taps) * self.width + dx])
@@ -259,8 +279,8 @@ impl Plane {
                     sum += if fast { v >> 16 } else { v };
                 }
                 let v = (sum >> if fast { 3 } else { output_shift })
-                    .clamp(0, (1i64 << self.depth) - 1) as u16;
-                if deep {
+                    .clamp(0, (1i64 << self.dst_depth) - 1) as u16;
+                if self.dst_depth > 8 {
                     out[2 * dx..2 * dx + 2].copy_from_slice(&v.to_le_bytes());
                 } else {
                     out[dx] = v as u8;
@@ -279,6 +299,7 @@ pub struct PlanarResize {
     height: u32,
     src: (u32, u32),
     layout: PixelLayout,
+    output_layout: PixelLayout,
 }
 impl PlanarResize {
     pub fn supports(layout: PixelLayout) -> bool {
@@ -298,7 +319,38 @@ impl PlanarResize {
         accurate: bool,
         bitexact: bool,
     ) -> Result<Self> {
-        if !Self::supports(layout)
+        let mut color = ColorDesc::UNSPECIFIED;
+        color.chroma_location = location;
+        Self::convert(
+            &VideoContract::new(src.0, src.1, layout).with_color(color),
+            &VideoContract::new(dst.0, dst.1, layout).with_color(color),
+            kernel,
+            accurate,
+            bitexact,
+        )
+    }
+
+    pub fn can_convert(src: PixelLayout, dst: PixelLayout) -> bool {
+        Self::supports(src)
+            && Self::supports(dst)
+            && src.model == dst.model
+            && src.order == dst.order
+            && src.alpha == dst.alpha
+            && !matches!(src.subsampling, Subsampling::Cs410 | Subsampling::Cs411)
+            && !matches!(dst.subsampling, Subsampling::Cs410 | Subsampling::Cs411)
+    }
+
+    pub fn convert(
+        input: &VideoContract,
+        output: &VideoContract,
+        kernel: SwsScaler,
+        accurate: bool,
+        bitexact: bool,
+    ) -> Result<Self> {
+        let src = (input.width, input.height);
+        let dst = (output.width, output.height);
+        let layout = input.layout;
+        if !Self::can_convert(layout, output.layout)
             || [src.0, src.1, dst.0, dst.1]
                 .iter()
                 .any(|&d| d == 0 || d > 32768)
@@ -310,39 +362,46 @@ impl PlanarResize {
             ));
         }
         let mut planes = Vec::new();
-        let bytes = if layout.depth == SampleDepth::U8 {
-            1
-        } else {
-            2
-        };
         for i in 0..layout.plane_count() {
-            let (sw, sh) = layout.plane_dims(src.0, src.1, i).unwrap();
-            let (dw, dh) = layout.plane_dims(dst.0, dst.1, i).unwrap();
-            let (sw, dw) = (sw / bytes, dw / bytes);
-            let chroma = layout.model == ColorModel::Ycbcr && matches!(i, 1 | 2);
-            let hsub =
-                chroma && matches!(layout.subsampling, Subsampling::Cs420 | Subsampling::Cs422);
-            let vsub = chroma && layout.subsampling == Subsampling::Cs420;
-            let px = if hsub
-                && matches!(
-                    location,
-                    ChromaLocation::Left | ChromaLocation::TopLeft | ChromaLocation::BottomLeft
-                ) {
-                64
-            } else {
-                128
+            let geometry = |c: &VideoContract| {
+                let (w, h) = c.layout.plane_dims(c.width, c.height, i).unwrap();
+                let bytes = if c.layout.depth == SampleDepth::U8 {
+                    1
+                } else {
+                    2
+                };
+                let chroma = c.layout.model == ColorModel::Ycbcr && matches!(i, 1 | 2);
+                let hs = chroma
+                    && matches!(
+                        c.layout.subsampling,
+                        Subsampling::Cs420 | Subsampling::Cs422
+                    );
+                let vs = chroma && c.layout.subsampling == Subsampling::Cs420;
+                let loc = c.color.chroma_location;
+                let x = if hs
+                    && matches!(
+                        loc,
+                        ChromaLocation::Left | ChromaLocation::TopLeft | ChromaLocation::BottomLeft
+                    ) {
+                    64
+                } else {
+                    128
+                };
+                let y = if vs {
+                    match loc {
+                        ChromaLocation::TopLeft | ChromaLocation::Top => 64,
+                        ChromaLocation::BottomLeft | ChromaLocation::Bottom => 192,
+                        _ => 128,
+                    }
+                } else {
+                    128
+                };
+                (w / bytes, h, x, y, vs)
             };
-            let py = if vsub {
-                match location {
-                    ChromaLocation::TopLeft | ChromaLocation::Top => 64,
-                    ChromaLocation::BottomLeft | ChromaLocation::Bottom => 192,
-                    _ => 128,
-                }
-            } else {
-                128
-            };
-            let x = Axis::new(sw, dw, px, kernel, true, bitexact)?;
-            let y = Axis::new(sh, dh, py, kernel, false, bitexact)?;
+            let (sw, sh, sx, sy, _) = geometry(input);
+            let (dw, dh, dx, dy, vsub) = geometry(output);
+            let x = Axis::new(sw, dw, sx, dx, kernel, true, bitexact)?;
+            let y = Axis::new(sh, dh, sy, dy, kernel, false, bitexact)?;
             let ring = vec![0; dw * y.taps];
             let tags = vec![usize::MAX; y.taps];
             planes.push(Plane {
@@ -354,12 +413,19 @@ impl PlanarResize {
                 ring,
                 tags,
                 vertical_sub: vsub,
-                depth: layout.depth.bits(),
+                src_depth: layout.depth.bits(),
+                dst_depth: output.layout.depth.bits(),
+                dither_offset: if layout.model == ColorModel::Ycbcr && i == 2 {
+                    3
+                } else {
+                    0
+                },
                 accurate: accurate || bitexact,
             });
         }
         Ok(Self {
             planes,
+            output_layout: output.layout,
             width: dst.0,
             height: dst.1,
             src,
@@ -378,14 +444,59 @@ impl PlanarResize {
         }
         let mut out = Vec::with_capacity(original.len());
         for (i, (src, plan)) in original.iter().zip(&mut self.planes).enumerate() {
-            let (w, h) = self.layout.plane_dims(self.width, self.height, i).unwrap();
+            let (w, h) = self
+                .output_layout
+                .plane_dims(self.width, self.height, i)
+                .unwrap();
             let mut dst = BorderedPlane::new_reused(pool, w, h, BorderPadding::NONE);
             plan.render(src, &mut dst, self.height)?;
             out.push(dst);
         }
         frame.storage = VideoStorage::Cpu(out);
+        frame.layout = self.output_layout;
         frame.width = self.width;
         frame.height = self.height;
         Ok(frame)
+    }
+}
+
+/// CPU backend for explicitly requested plane-preserving scale operations.
+pub struct PlanarBackend {
+    pub sar: Rational,
+    pub accurate: bool,
+    pub bitexact: bool,
+}
+struct Compiled {
+    resize: PlanarResize,
+    sar: Rational,
+}
+impl crate::SwsBackend for PlanarBackend {
+    fn compile(&self, ops: &crate::SwsOpList) -> Result<Box<dyn crate::CompiledSws>> {
+        let resize = PlanarResize::convert(
+            &ops.src,
+            &ops.dst,
+            ops.options.scaler,
+            self.accurate,
+            self.bitexact,
+        )?;
+        Ok(Box::new(Compiled {
+            resize,
+            sar: self.sar,
+        }))
+    }
+}
+impl crate::CompiledSws for Compiled {
+    fn execute(&mut self, frame: &VideoFrame, pool: &Arc<BufferPool>) -> Result<VideoFrame> {
+        let mut out = self.resize.execute(frame.clone(), pool)?;
+        out.sar = self.sar;
+        Ok(out)
+    }
+    fn blend_overlay(
+        &mut self,
+        dst: &mut VideoFrame,
+        overlays: &[PositionedPlane],
+        pool: &Arc<BufferPool>,
+    ) -> Result<()> {
+        crate::cpu::blend_overlays_in_place(dst, overlays, pool)
     }
 }

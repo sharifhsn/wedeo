@@ -1926,6 +1926,41 @@ impl GraphBuilder {
         let mut conversion_notes: Vec<ConversionNote> = Vec::new();
         let mut auto_bridges: Vec<NodeId> = Vec::new();
 
+        // Explicit filtergraph scalers describe the same conversion as an
+        // automatically negotiated bridge, including its place in the plan.
+        let mut scale_inputs = vec![None; self.nodes.len()];
+        for edge in &original_edges {
+            if self.nodes[edge.to_node.index()].as_any().is::<SwsNode>() {
+                scale_inputs[edge.to_node.index()] = Some(edge.from_node);
+            }
+        }
+        for edge in &original_edges {
+            if let Some(from) = scale_inputs[edge.from_node.index()]
+                && let Some(sws) = self.nodes[edge.from_node.index()]
+                    .as_any()
+                    .downcast_ref::<SwsNode>()
+            {
+                let op = sws.ops();
+                let reasons = classify_video_conversion_loss(&op.src, &op.dst);
+                let summary = format!(
+                    "SwsOpList {}x{} {} -> {}x{} {}",
+                    op.src.width,
+                    op.src.height,
+                    op.src.layout.name(),
+                    op.dst.width,
+                    op.dst.height,
+                    op.dst.layout.name()
+                );
+                conversion_notes.push(ConversionNote::new(
+                    from,
+                    edge.to_node,
+                    edge.from_node,
+                    !reasons.is_empty(),
+                    summary,
+                    reasons,
+                ));
+            }
+        }
         for edge in original_edges {
             let src_contract =
                 self.nodes[edge.from_node.index()].output_contracts()[edge.from_port].clone();

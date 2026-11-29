@@ -278,6 +278,26 @@ pub fn parse_pixel_layout(name: &str) -> Option<PixelLayout> {
         "gray16le" => Some(PixelLayout::GRAY16LE),
         "yuyv422" => Some(PixelLayout::YUYV422),
         "uyvy422" => Some(PixelLayout::UYVY422),
+        "yuv422p16le" => Some(PixelLayout::YUV422P16LE),
+        "yuv444p16le" => Some(PixelLayout::YUV444P16LE),
+        "yuva420p" => Some(PixelLayout::YUVA420P),
+        "yuva420p10le" => Some(PixelLayout::YUVA420P10LE),
+        "yuva420p12le" => Some(PixelLayout::YUVA420P12LE),
+        "yuva420p16le" => Some(PixelLayout::YUVA420P16LE),
+        "yuva422p" => Some(PixelLayout::YUVA422P),
+        "yuva422p10le" => Some(PixelLayout::YUVA422P10LE),
+        "yuva422p12le" => Some(PixelLayout::YUVA422P12LE),
+        "yuva422p16le" => Some(PixelLayout::YUVA422P16LE),
+        "yuva444p" => Some(PixelLayout::YUVA444P),
+        "yuva444p10le" => Some(PixelLayout::YUVA444P10LE),
+        "yuva444p12le" => Some(PixelLayout::YUVA444P12LE),
+        "yuva444p16le" => Some(PixelLayout::YUVA444P16LE),
+        "gbrp12le" => Some(PixelLayout::GBRP12LE),
+        "gbrp16le" => Some(PixelLayout::GBRP16LE),
+        "gbrap" => Some(PixelLayout::GBRAP),
+        "gbrap10le" => Some(PixelLayout::GBRAP10LE),
+        "gbrap12le" => Some(PixelLayout::GBRAP12LE),
+        "gbrap16le" => Some(PixelLayout::GBRAP16LE),
         _ => None,
     }
 }
@@ -2749,8 +2769,8 @@ fn build_transcode_graph(
                     cur_node,
                     cur_contract,
                     &steps,
+                    dst_layout,
                     req.prefer_gpu,
-                    &pool,
                 )?;
                 let contract = PortContract::Video(enc_contract);
                 let n_enc =

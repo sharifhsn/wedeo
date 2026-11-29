@@ -82,6 +82,12 @@ def main():
             "scale=64:40:force_original_aspect_ratio=decrease:reset_sar=1",
         ):
             compare(src,['-vf',expression],'dimension-expression')
+        for src_fmt in ('yuv420p','yuv422p','yuv420p10le','yuv422p12le','yuv444p16le'):
+            src=a.fixtures/(src_fmt+'-unspecified.mkv')
+            for target in ('yuv420p','yuv422p','yuv444p','yuv420p10le','yuv422p12le','yuv444p16le'):
+                if target==src_fmt:continue
+                for flags in ('bicubic','bicubic+accurate_rnd'):
+                    compare(src,['-vf',f'scale=47:35:flags={flags}','-pix_fmt',target],'sample-conversion')
         negatives=[]
         for opts in (['-vf','scale=48:32','-c:v','copy'],['-vf','scale=48:32:flags=nonsense','-c:v','ffv1'],
                      ['-vf','unsupported_filter=7','-c:v','ffv1'],['-vf','scale=iw/0:ih','-c:v','ffv1']):

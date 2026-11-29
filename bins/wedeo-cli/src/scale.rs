@@ -1,10 +1,10 @@
 //! FFmpeg output scaling. Evaluate dimensions against each selected video stream.
 mod expression;
-use std::sync::Arc;
 use wedeo::core::*;
-use wedeo::graph::{GraphBuilder, NodeId, VideoFilter};
+use wedeo::graph::{GraphBuilder, NodeId};
 use wedeo::video_ops::{
-    IDENTITY_DISPLAY_MATRIX, SwsOpList, SwsOptions, SwsScaler, VideoContract, planar::PlanarResize,
+    IDENTITY_DISPLAY_MATRIX, SwsOpList, SwsOptions, SwsScaler, VideoContract,
+    planar::{PlanarBackend, PlanarResize},
 };
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -256,68 +256,46 @@ impl Dimensions<'_> {
     }
 }
 
-struct PlaneFilter {
-    resize: PlanarResize,
-    pool: Arc<BufferPool>,
-    dst: VideoContract,
-    sar: Rational,
-}
-impl VideoFilter for PlaneFilter {
-    fn negotiate(&mut self, _: &VideoContract) -> Result<VideoContract> {
-        Ok(self.dst.clone())
-    }
-    fn process(&mut self, frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
-        let mut out = self.resize.execute(frame, &self.pool)?;
-        out.sar = self.sar;
-        Ok(Some(out))
-    }
-}
 pub(crate) fn attach(
     builder: &mut GraphBuilder,
     mut node: NodeId,
     mut src: VideoContract,
     steps: &[Step],
+    output_layout: PixelLayout,
     gpu: bool,
-    pool: &Arc<BufferPool>,
 ) -> Result<NodeId> {
-    for s in steps {
-        let dst = VideoContract::new(s.size.0, s.size.1, src.layout).with_color(src.color);
+    for (i, s) in steps.iter().enumerate() {
+        let layout = if i + 1 == steps.len() {
+            output_layout
+        } else {
+            src.layout
+        };
+        let dst = VideoContract::new(s.size.0, s.size.1, layout).with_color(src.color);
         if src == dst {
             continue;
         }
+        let opts = SwsOptions {
+            scaler: s.flags.kernel,
+            ..Default::default()
+        };
+        let mut ops = SwsOpList::build(&src, &dst, opts)?;
         let next = if !gpu
-            && PlanarResize::supports(src.layout)
+            && PlanarResize::can_convert(src.layout, dst.layout)
             && src.crop == CropRect::ZERO
             && src.display_matrix == IDENTITY_DISPLAY_MATRIX
         {
-            let resize = PlanarResize::new(
-                (src.width, src.height),
-                s.size,
-                src.layout,
-                src.color.chroma_location,
-                s.flags.kernel,
-                s.flags.accurate,
-                s.flags.bitexact,
-            )?;
-            builder.add_video_filter(
-                "scale",
-                src.clone(),
-                PlaneFilter {
-                    resize,
-                    pool: Arc::clone(pool),
-                    dst: dst.clone(),
-                    sar: s.sar,
-                },
-            )?
+            // Keep the original chroma-location tags: legacy swscale interprets
+            // unspecified siting as centered for a plane-only conversion.
+            ops.src = src.clone();
+            ops.dst = dst.clone();
+            let backend = PlanarBackend {
+                sar: s.sar,
+                accurate: s.flags.accurate,
+                bitexact: s.flags.bitexact,
+            };
+            builder.add_sws_with_backend(ops, &backend)?
         } else {
-            builder.add_sws(SwsOpList::build(
-                &src,
-                &dst,
-                SwsOptions {
-                    scaler: s.flags.kernel,
-                    ..Default::default()
-                },
-            )?)?
+            builder.add_sws(ops)?
         };
         builder.connect(node, 0, next, 0)?;
         node = next;
