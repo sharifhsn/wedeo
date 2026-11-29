@@ -235,6 +235,9 @@ impl Geometry {
     pub fn from_sps(rbsp: &[u8]) -> Result<Self> {
         let s = oxideav_h265::SeqParameterSet::parse(rbsp)
             .map_err(|e| Error::invalid_data("hevc/sps", e.to_string()))?;
+        Self::from_parsed(&s)
+    }
+    fn from_parsed(s: &oxideav_h265::SeqParameterSet) -> Result<Self> {
         if s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
             return Err(Error::unsupported("hevc/sps", "unequal component depths"));
         }
@@ -336,11 +339,12 @@ fn access_unit_params(_unit: &[u8]) -> Option<crate::raw::FrameParams> {
         }
         if n.header.nal_unit_type == HevcNalUnitType::Sps && n.header.nuh_layer_id == 0 {
             let nal = oxideav_h265::hvcc::nal_unit_from_coded(n.raw).ok()?;
-            let g = Geometry::from_sps(&nal.rbsp).ok()?;
+            let sps = oxideav_h265::SeqParameterSet::parse(&nal.rbsp).ok()?;
+            let g = Geometry::from_parsed(&sps).ok()?;
+            let mut video = VideoStreamParams::new(g.width, g.height, g.layout);
+            fill_sps_color(&sps, &mut video.color);
             return Some(crate::raw::FrameParams {
-                stream_params: Some(StreamParams::Video(VideoStreamParams::new(
-                    g.width, g.height, g.layout,
-                ))),
+                stream_params: Some(StreamParams::Video(video)),
                 ..Default::default()
             });
         }
@@ -502,6 +506,67 @@ pub struct HevcDecoderConfig {
     /// Byte length of NAL unit length prefixes (`1..=4`).
     pub nal_length_size: u8,
     pub arrays: Vec<HvccNalArray>,
+}
+
+/// Complete missing container color metadata from the base-layer sequence
+/// header, following FFmpeg hevcdec.c:export_stream_params.
+pub fn fill_hvcc_color(_data: &[u8], _color: &mut wedeo_core::ColorDesc) {
+    #[cfg(feature = "hevc-sps")]
+    if let Ok(config) = parse_hvcc(_data) {
+        for array in config
+            .arrays
+            .into_iter()
+            .filter(|a| a.nal_unit_type == HevcNalUnitType::Sps)
+        {
+            for raw in array.nalus {
+                if let Ok(nal) = oxideav_h265::hvcc::nal_unit_from_coded(&raw)
+                    && nal.header.nuh_layer_id == 0
+                    && let Ok(sps) = oxideav_h265::SeqParameterSet::parse(&nal.rbsp)
+                {
+                    fill_sps_color(&sps, _color);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "hevc-sps")]
+fn fill_sps_color(sps: &oxideav_h265::SeqParameterSet, color: &mut wedeo_core::ColorDesc) {
+    use wedeo_core::{
+        ChromaLocation, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristic,
+    };
+    let vui = sps.vui_parameters.as_ref();
+    let signal = vui.and_then(|v| v.video_signal_type);
+    if color.range == ColorRange::Unspecified {
+        color.range = if signal.is_some_and(|v| v.video_full_range_flag) {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
+    }
+    if color.chroma_location == ChromaLocation::Unspecified && sps.chroma_format_idc == 1 {
+        color.chroma_location = match vui.map_or(0, |v| v.chroma_sample_loc_type_top_field) {
+            0 => ChromaLocation::Left,
+            1 => ChromaLocation::Center,
+            2 => ChromaLocation::TopLeft,
+            3 => ChromaLocation::Top,
+            4 => ChromaLocation::BottomLeft,
+            5 => ChromaLocation::Bottom,
+            _ => ChromaLocation::Unspecified,
+        };
+    }
+    if let Some(c) = signal.and_then(|s| s.colour_description) {
+        if color.primaries == ColorPrimaries::Unspecified {
+            color.primaries = ColorPrimaries::from_cicp(c.colour_primaries);
+        }
+        if color.transfer == TransferCharacteristic::Unspecified {
+            color.transfer = TransferCharacteristic::from_cicp(c.transfer_characteristics);
+        }
+        if color.matrix == MatrixCoefficients::Unspecified {
+            color.matrix = MatrixCoefficients::from_cicp(c.matrix_coeffs);
+        }
+    }
 }
 
 /// Pixel layout advertised by the hvcC configuration record. The decoder

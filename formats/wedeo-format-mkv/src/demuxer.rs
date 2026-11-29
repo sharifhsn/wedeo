@@ -208,6 +208,9 @@ impl MkvDemuxer {
             {
                 v.layout = layout;
                 v.color = color;
+                if codec_id == CodecId::Hevc {
+                    wedeo_syntax::hevc::fill_hvcc_color(&codec_private, &mut v.color);
+                }
             }
             if desc.packet_presence != Some(true)
                 && matches!(desc.codec_id, CodecId::Mpeg1video | CodecId::Mpeg2video)

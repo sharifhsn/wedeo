@@ -582,6 +582,9 @@ impl Mp4Demuxer {
                 );
                 vp.crop = stsd.crop;
                 vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
+                if codec_id == CodecId::Hevc {
+                    wedeo_syntax::hevc::fill_hvcc_color(&stsd.extradata, &mut vp.color);
+                }
                 vp.sar = stsd.sar.unwrap_or_else(|| Rational::new(1, 1));
                 vp.display_matrix = tps.display_matrix;
                 vp.bit_rate = stsd.avg_bitrate;
