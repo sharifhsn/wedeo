@@ -302,6 +302,39 @@ pub fn interp_luma_block(
     }
 
     let mut out = vec![0i32; n_pb_w * n_pb_h];
+    if x_frac != 0 && y_frac != 0 {
+        // A horizontally filtered row is shared by eight successive vertical
+        // windows. Keep the intermediate precision and the two spec shifts.
+        let mut horizontal = vec![0; 8 * n_pb_w];
+        let vk = &LUMA_FILTER[y_frac as usize];
+        for iy in 0..n_pb_h + 7 {
+            let slot = (iy % 8) * n_pb_w;
+            for (x, sample) in horizontal[slot..slot + n_pb_w].iter_mut().enumerate() {
+                *sample = interp_luma_sample(
+                    plane,
+                    x_int + x as i32,
+                    y_int + iy as i32 - 3,
+                    x_frac,
+                    0,
+                    bit_depth,
+                );
+            }
+            if iy >= 7 {
+                let y = iy - 7;
+                let row = &mut out[y * n_pb_w..(y + 1) * n_pb_w];
+                for (tap, &weight) in vk.iter().enumerate() {
+                    let start = ((y + tap) % 8) * n_pb_w;
+                    for (dst, &h) in row.iter_mut().zip(&horizontal[start..start + n_pb_w]) {
+                        *dst += weight * h;
+                    }
+                }
+                for dst in row {
+                    *dst >>= 6;
+                }
+            }
+        }
+        return Ok(out);
+    }
     for yl in 0..n_pb_h as i32 {
         for xl in 0..n_pb_w as i32 {
             out[(yl as usize) * n_pb_w + xl as usize] =
@@ -945,6 +978,37 @@ mod tests {
     /// the internal precision: every tap kernel sums to 64, so
     /// `64 * v >> shift1` at 8-bit (`shift1 == 0`) is `64 * v`, matching
     /// the `v << shift3` (`shift3 == 6`) full-pel value.
+    #[test]
+    fn mixed_phase_block_matches_sample_filter_at_all_edges() {
+        for bits in [8u8, 10, 12, 16] {
+            let mask = (1u32 << bits) - 1;
+            let samples: Vec<u16> = (0u32..19 * 13)
+                .map(|n| ((n * 27947 + n * n * 7) & mask) as u16)
+                .collect();
+            let plane = RefPlane::new(&samples, 19, 13).unwrap();
+            for (x, y) in [(-4, -2), (2, 3), (15, 10)] {
+                for xf in 1..4 {
+                    for yf in 1..4 {
+                        let actual = interp_luma_block(&plane, x, y, xf, yf, 7, 5, bits).unwrap();
+                        for (i, sample) in actual.iter().enumerate() {
+                            assert_eq!(
+                                *sample,
+                                interp_luma_sample(
+                                    &plane,
+                                    x + (i % 7) as i32,
+                                    y + (i / 7) as i32,
+                                    xf,
+                                    yf,
+                                    bits
+                                )
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn luma_flat_plane_constant() {
         let plane_samples = vec![100u16; 16 * 16];

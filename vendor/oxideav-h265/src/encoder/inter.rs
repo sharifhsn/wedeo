@@ -1438,18 +1438,46 @@ fn integer_me(
     lambda_me: u64,
     mvp_q: &[Mv],
 ) -> [i32; 2] {
-    // Full-pel prediction == direct (clamped) reference samples.
-    let sad_at = |mx: i32, my: i32| -> u64 {
-        let mut acc = 0u64;
-        for j in 0..h {
-            for i in 0..w {
-                let rx = (x0 as i32 + i as i32 + mx).clamp(0, refp.width as i32 - 1);
-                let ry = (y0 as i32 + j as i32 + my).clamp(0, refp.height as i32 - 1);
-                let r = i32::from(refp.y[ry as usize * refp.width + rx as usize]);
-                acc += u64::from(r.abs_diff(src_y[j * w + i]));
+    // A candidate cannot win once its nonnegative sample errors and motion
+    // cost reach the incumbent. Preserve the strict comparison and tie order.
+    let sad_cost = |mx: i32, my: i32, step: usize, penalty: u64, limit: u64| -> u64 {
+        if penalty >= limit {
+            return limit;
+        }
+        let factor = (step * step) as u64;
+        let bound = (limit - penalty).div_ceil(factor);
+        let left = x0 as i32 + mx;
+        let inside = left >= 0 && left as usize + w <= refp.width;
+        let mut sum = 0u64;
+        for j in (0..h).step_by(step) {
+            let ry = (y0 as i32 + j as i32 + my).clamp(0, refp.height as i32 - 1) as usize;
+            let row = &refp.y[ry * refp.width..(ry + 1) * refp.width];
+            let src = &src_y[j * w..(j + 1) * w];
+            if inside {
+                let samples = &row[left as usize..left as usize + w];
+                sum += if step == 1 {
+                    src.iter()
+                        .zip(samples)
+                        .map(|(&s, &r)| u64::from(s.abs_diff(i32::from(r))))
+                        .sum::<u64>()
+                } else {
+                    src.iter()
+                        .step_by(step)
+                        .zip(samples.iter().step_by(step))
+                        .map(|(&s, &r)| u64::from(s.abs_diff(i32::from(r))))
+                        .sum::<u64>()
+                };
+            } else {
+                for i in (0..w).step_by(step) {
+                    let rx = (left + i as i32).clamp(0, refp.width as i32 - 1) as usize;
+                    sum += u64::from(src[i].abs_diff(i32::from(row[rx])));
+                }
+            }
+            if sum >= bound {
+                return limit;
             }
         }
-        acc
+        sum * factor + penalty
     };
     // Motion-cost proxy at full-pel: cheapest mvd against either MVP.
     let mv_cost = |mx: i32, my: i32| -> u64 {
@@ -1479,7 +1507,7 @@ fn integer_me(
                     (-step, -step),
                 ] {
                     let (mx, my) = (best[0] + dx, best[1] + dy);
-                    let c = sad_at(mx, my) + mv_cost(mx, my);
+                    let c = sad_cost(mx, my, 1, mv_cost(mx, my), best_cost);
                     if c < best_cost {
                         best_cost = c;
                         best = [mx, my];
@@ -1495,7 +1523,7 @@ fn integer_me(
             let mut improved = false;
             for (dx, dy) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
                 let (mx, my) = (best[0] + dx, best[1] + dy);
-                let c = sad_at(mx, my) + mv_cost(mx, my);
+                let c = sad_cost(mx, my, 1, mv_cost(mx, my), best_cost);
                 if c < best_cost {
                     best_cost = c;
                     best = [mx, my];
@@ -1513,7 +1541,7 @@ fn integer_me(
     let mut seed_best = seeds[0];
     let mut seed_cost = u64::MAX;
     for &s in seeds {
-        let c = sad_at(s[0], s[1]) + mv_cost(s[0], s[1]);
+        let c = sad_cost(s[0], s[1], 1, mv_cost(s[0], s[1]), seed_cost);
         if c < seed_cost {
             seed_cost = c;
             seed_best = s;
@@ -1527,24 +1555,18 @@ fn integer_me(
     // minimum on a periodic texture is always visited; its winner is
     // refined the same way and the cheaper final result is kept.
     let sub = usize::from(w * h >= 256) + 1;
-    let sad_sub = |mx: i32, my: i32| -> u64 {
-        let mut acc = 0u64;
-        for j in (0..h).step_by(sub) {
-            for i in (0..w).step_by(sub) {
-                let rx = (x0 as i32 + i as i32 + mx).clamp(0, refp.width as i32 - 1);
-                let ry = (y0 as i32 + j as i32 + my).clamp(0, refp.height as i32 - 1);
-                let r = i32::from(refp.y[ry as usize * refp.width + rx as usize]);
-                acc += u64::from(r.abs_diff(src_y[j * w + i]));
-            }
-        }
-        acc * (sub * sub) as u64
-    };
     let mut grid: Option<([i32; 2], u64)> = None;
     let mut gy = -ME_GRID_RADIUS;
     while gy <= ME_GRID_RADIUS {
         let mut gx = -ME_GRID_RADIUS;
         while gx <= ME_GRID_RADIUS {
-            let c = sad_sub(gx, gy) + mv_cost(gx, gy);
+            let c = sad_cost(
+                gx,
+                gy,
+                sub,
+                mv_cost(gx, gy),
+                grid.map_or(u64::MAX, |(_, c)| c),
+            );
             let better = match grid {
                 Some((_, bc)) => c < bc,
                 None => true,
@@ -1558,7 +1580,8 @@ fn integer_me(
     }
     match grid {
         Some((g, _)) if g != best_a => {
-            let (best_b, cost_b) = refine(g, sad_at(g[0], g[1]) + mv_cost(g[0], g[1]));
+            let (best_b, cost_b) =
+                refine(g, sad_cost(g[0], g[1], 1, mv_cost(g[0], g[1]), u64::MAX));
             if cost_b < cost_a {
                 best_b
             } else {
