@@ -1,8 +1,7 @@
 //! Fixed-geometry single-layer HEVC from hvcC-signalled MP4 and Matroska.
 //! Keep native presentation timestamps in the track clock; the CLI applies container edits.
-use oxideav_core as ox;
-use oxideav_h265::hvcc;
-use std::collections::VecDeque;
+use oxideav_h265::{DecodedFrame, NalUnit, SequenceDecoder, hvcc};
+use std::collections::BTreeMap;
 use wedeo_core::*;
 
 fn invalid(d: impl ToString) -> Error {
@@ -62,24 +61,29 @@ impl DecoderFactory for Factory {
             }
         }
         let geometry = geometry.ok_or_else(|| invalid("missing sequence parameter set"))?;
-        let mut params = ox::CodecParameters::video(ox::CodecId::new("hevc"));
-        params.width = Some(geometry.width);
-        params.height = Some(geometry.height);
-        params.extradata.clone_from(&v.extradata);
-        let decoder = Some(oxideav_h265::make_decoder(&params).map_err(invalid)?);
+        let decoder = sequence(&record.nal_units)?;
         Ok(Box::new(Pictures {
             geometry,
             color: v.color,
-            params,
-            decoder,
+            config: record.nal_units,
+            decoder: Some(decoder),
             length: record.length_size,
             time_base: track.time_base,
-            clocks: VecDeque::new(),
-            pending: false,
+            clocks: BTreeMap::new(),
+            reorder: Vec::new(),
+            next_au: 0,
             draining: false,
             health: StreamHealth::new(),
         }))
     }
+}
+
+fn sequence(config: &[NalUnit]) -> Result<SequenceDecoder> {
+    let mut decoder = SequenceDecoder::new();
+    for unit in config {
+        decoder.push_nal_unit(unit.clone()).map_err(invalid)?;
+    }
+    Ok(decoder)
 }
 
 struct Clock {
@@ -87,23 +91,30 @@ struct Clock {
     dts: Timestamp,
     duration: i64,
     key: bool,
+    discard: bool,
 }
 struct Pictures {
     geometry: Geometry,
     color: ColorDesc,
-    params: ox::CodecParameters,
-    decoder: Option<Box<dyn ox::Decoder>>,
+    config: Vec<NalUnit>,
+    decoder: Option<SequenceDecoder>,
     length: usize,
     time_base: Rational,
-    clocks: VecDeque<Clock>,
-    pending: bool,
+    clocks: BTreeMap<u64, Clock>,
+    reorder: Vec<(DecodedFrame, Clock)>,
+    next_au: u64,
     draining: bool,
     health: StreamHealth,
 }
+
 impl Pictures {
-    // Check framing in place, parsing only replacement SPSs. No copies of slice payloads here.
-    fn check_packet(&self, mut bytes: &[u8]) -> Result<bool> {
+    fn submit(&mut self, p: &Packet) -> Result<()> {
+        let mut bytes = p.data.data();
         let mut picture = false;
+        let decoder = self
+            .decoder
+            .as_mut()
+            .ok_or_else(|| invalid("uninitialized sequence"))?;
         while !bytes.is_empty() {
             let (prefix, rest) = bytes
                 .split_at_checked(self.length)
@@ -114,135 +125,175 @@ impl Pictures {
             let (nal, tail) = rest
                 .split_at_checked(size)
                 .ok_or_else(|| invalid("short NAL unit"))?;
-            if nal.len() < 2 {
-                return Err(invalid("missing HEVC NAL header"));
-            }
-            if (nal[0] & 1) != 0 || nal[1] >> 3 != 0 {
+            let unit = hvcc::nal_unit_from_coded(nal).map_err(invalid)?;
+            if unit.header.nuh_layer_id != 0 {
                 return Err(unsupported("multiple HEVC layers"));
             }
-            let kind = (nal[0] >> 1) & 63;
-            if kind == 33 {
-                let s = hvcc::nal_unit_from_coded(nal).map_err(invalid)?;
-                if Geometry::from_sps(&s.rbsp)? != self.geometry {
-                    return Err(unsupported("sequence geometry changed"));
-                }
+            if unit.header.nal_unit_type == 33 && Geometry::from_sps(&unit.rbsp)? != self.geometry {
+                return Err(unsupported("sequence geometry changed"));
             }
-            if kind < 32 {
-                let start = nal.get(2).ok_or_else(|| invalid("empty coded slice"))? & 0x80 != 0;
+            if unit.header.nal_unit_type < 32 {
+                let start = unit
+                    .rbsp
+                    .first()
+                    .ok_or_else(|| invalid("empty coded slice"))?
+                    & 0x80
+                    != 0;
                 if start && picture {
                     return Err(unsupported("multiple pictures in one sample"));
                 }
                 picture |= start;
             }
+            decoder.push_nal_unit(unit).map_err(invalid)?;
             bytes = tail;
         }
-        Ok(picture)
-    }
-    fn output(&mut self, p: ox::VideoFrame) -> Result<MediaUnit> {
-        let g = self.geometry;
-        if p.image_planes().len() != 3 {
-            return Err(invalid("expected three image planes"));
-        }
-        let mut planes = Vec::with_capacity(3);
-        for (i, src) in p.image_planes().iter().enumerate() {
-            let (w, h) = g
-                .layout
-                .plane_dims(g.width, g.height, i)
-                .ok_or_else(|| invalid("missing plane geometry"))?;
-            if src.stride != w || src.data.len() != w * h {
-                return Err(invalid("decoder picture differs from SPS geometry"));
+        if picture {
+            if self.clocks.len() >= 64 {
+                return Err(invalid("excess unmatched access units"));
             }
-            planes.push(BorderedPlane::from_buffer(
-                Buffer::from_slice(&src.data),
-                0,
-                w as isize,
-                w,
-                h,
-            ));
-        }
-        let mut frame = VideoFrame::from_planes(g.width, g.height, g.layout, planes);
-        frame.pts = p.pts.map_or(Timestamp::NONE, Timestamp::new);
-        frame.time_base = self.time_base;
-        frame.color = self.color;
-        if let Some(i) = self.clocks.iter().position(|c| c.pts == frame.pts) {
-            let c = self.clocks.remove(i).expect("index from same queue");
-            frame.duration = c.duration;
-            frame.pkt_dts = c.dts;
-            if c.key {
-                frame.flags.insert(FrameFlags::KEY);
-            }
-        }
-        Ok(MediaUnit::Video(frame))
-    }
-}
-impl Decoder for Pictures {
-    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
-        if self.pending {
-            return Ok(SendStatus::Full);
-        }
-        if self.decoder.is_none() {
-            self.decoder = Some(oxideav_h265::make_decoder(&self.params).map_err(invalid)?);
-        }
-        if let Some(p) = packet {
-            if self.draining {
-                return Err(invalid("packet after EOS"));
-            }
-            if p.time_base != self.time_base {
-                return Err(unsupported("changing packet clock"));
-            }
-            if p.data.is_empty() {
-                return Err(invalid("empty HEVC sample"));
-            }
-            let picture = self.check_packet(p.data.data())?;
-            let base =
-                ox::TimeBase::new(i64::from(self.time_base.num), i64::from(self.time_base.den));
-            let mut coded = ox::Packet::new(p.track_id.0, base, p.data.data().to_vec());
-            if picture {
-                if self.clocks.len() >= 64 {
-                    return Err(invalid("excess unmatched presentation timestamps"));
-                }
-                coded.pts = (!p.pts.is_none()).then(|| p.pts.raw());
-                self.clocks.push_back(Clock {
+            self.clocks.insert(
+                self.next_au,
+                Clock {
                     pts: p.pts,
                     dts: p.dts,
                     duration: p.duration,
                     key: p.flags.contains(PacketFlags::KEY),
-                });
+                    discard: p.flags.contains(PacketFlags::DISCARD),
+                },
+            );
+            self.next_au += 1;
+        }
+        Ok(())
+    }
+
+    // au_index follows coded input order. Match packet metadata here, before
+    // display reordering. A container edit can hide a reference picture, and
+    // a packet PTS can repeat or decrease across otherwise valid samples.
+    fn collect(&mut self) -> Result<()> {
+        let decoder = self
+            .decoder
+            .as_mut()
+            .ok_or_else(|| invalid("uninitialized sequence"))?;
+        for frame in decoder.take_decoded() {
+            let clock = self
+                .clocks
+                .remove(&frame.au_index)
+                .ok_or_else(|| invalid("missing clock for decoded access unit"))?;
+            self.reorder.push((frame, clock));
+        }
+        if decoder
+            .max_num_reorder_pics()
+            .is_some_and(|limit| limit > 16)
+        {
+            return Err(invalid("reorder depth exceeds single-layer HEVC DPB limit"));
+        }
+        if self.draining && !self.clocks.is_empty() {
+            return Err(invalid("missing decoded access units at end of stream"));
+        }
+        self.reorder.sort_by_key(|(f, _)| (f.cvs_index, f.poc));
+        Ok(())
+    }
+
+    fn output(&self, f: DecodedFrame, c: Clock) -> Result<MediaUnit> {
+        let pic = if f.crop.is_whole(&f.picture) {
+            f.picture
+        } else {
+            f.output_picture()
+        };
+        let g = self.geometry;
+        let wide = g.layout == PixelLayout::YUV420P10LE;
+        let bytes_per_sample = if wide { 2 } else { 1 };
+        let (y, u, v) = pic.into_planes();
+        let mut planes = Vec::with_capacity(3);
+        for (i, samples) in [y, u, v].into_iter().enumerate() {
+            let (w, h) = g
+                .layout
+                .plane_dims(g.width, g.height, i)
+                .ok_or_else(|| invalid("missing plane geometry"))?;
+            if samples.len() != w * h / bytes_per_sample {
+                return Err(invalid("decoder picture differs from SPS geometry"));
             }
-            self.decoder
-                .as_mut()
-                .unwrap()
-                .send_packet(&coded)
-                .map_err(invalid)?;
+            let mut buffer = Buffer::new(w * h);
+            let dest = buffer
+                .try_data_mut()
+                .ok_or_else(|| invalid("shared picture plane"))?;
+            if wide {
+                for (dst, s) in dest.as_chunks_mut::<2>().0.iter_mut().zip(samples) {
+                    *dst = s.to_le_bytes();
+                }
+            } else {
+                for (dst, s) in dest.iter_mut().zip(samples) {
+                    *dst = s as u8;
+                }
+            }
+            planes.push(BorderedPlane::from_buffer(buffer, 0, w as isize, w, h));
+        }
+        let mut frame = VideoFrame::from_planes(g.width, g.height, g.layout, planes);
+        frame.color = self.color;
+        frame.time_base = self.time_base;
+        frame.pts = c.pts;
+        frame.pkt_dts = c.dts;
+        frame.duration = c.duration;
+        if c.key {
+            frame.flags.insert(FrameFlags::KEY);
+        }
+        Ok(MediaUnit::Video(frame))
+    }
+    fn reorder_depth(&self) -> usize {
+        if self.draining {
+            return 0;
+        }
+        self.decoder
+            .as_ref()
+            .and_then(|s| s.max_num_reorder_pics())
+            .unwrap_or(8) as usize
+    }
+}
+
+impl Decoder for Pictures {
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
+        if self.reorder.len() > self.reorder_depth() {
+            return Ok(SendStatus::Full);
+        }
+        if self.decoder.is_none() {
+            self.decoder = Some(sequence(&self.config)?);
+        }
+        if let Some(p) = packet {
+            if self.draining || p.data.is_empty() {
+                return Err(invalid("empty sample or packet after EOS"));
+            }
+            if p.time_base != self.time_base {
+                return Err(unsupported("changing packet clock"));
+            }
+            self.submit(p)?;
         } else if !self.draining {
-            self.decoder.as_mut().unwrap().flush().map_err(invalid)?;
+            let decoder = self.decoder.as_mut().expect("initialized above");
+            decoder.flush().map_err(invalid)?;
+            decoder.release_references();
             self.draining = true;
         }
-        self.pending = true;
+        self.collect()?;
         Ok(SendStatus::Accepted)
     }
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
-        let Some(decoder) = self.decoder.as_mut() else {
-            return Ok(RecvStatus::NeedMore);
-        };
-        match decoder.receive_frame() {
-            Ok(ox::Frame::Video(pic)) => Ok(RecvStatus::Ready(self.output(pic)?)),
-            Ok(_) => Err(invalid("decoder emitted non-video data")),
-            Err(ox::Error::NeedMore) if !self.draining => {
-                self.pending = false;
-                Ok(RecvStatus::NeedMore)
+        let depth = self.reorder_depth();
+        while self.reorder.len() > depth {
+            let (f, c) = self.reorder.remove(0);
+            if f.output && !c.discard {
+                return self.output(f, c).map(RecvStatus::Ready);
             }
-            Err(ox::Error::Eof) if self.draining => {
-                self.pending = false;
-                Ok(RecvStatus::Eof)
-            }
-            Err(e) => Err(invalid(e)),
         }
+        Ok(if self.draining {
+            RecvStatus::Eof
+        } else {
+            RecvStatus::NeedMore
+        })
     }
     fn flush(&mut self) {
         self.decoder = None;
+        self.next_au = 0;
         self.clocks.clear();
-        self.pending = false;
+        self.reorder.clear();
         self.draining = false;
     }
     fn health(&self) -> &StreamHealth {

@@ -1565,6 +1565,22 @@ impl Mp4Demuxer {
                     self.probe_order,
                 );
             }
+            let desc = &self.header.tracks[track_idx];
+            // mov_fix_index marks preroll entries DISCARD only in the
+            // classic sample table. Fragment packets carry skip side data.
+            if !self.is_fragmented
+                && (self.probe_order || desc.codec_id == CodecId::Hevc)
+                && let Some((_, edit)) = desc.single_media_edit()
+            {
+                let start = edit.media_time.raw();
+                if pts_val < start
+                    && (desc.params.audio().is_none()
+                        || desc.codec_id == CodecId::Vorbis
+                        || pts_val.saturating_add(pkt.duration) <= start)
+                {
+                    pkt.flags.insert(PacketFlags::DISCARD);
+                }
+            }
             if self.probe_order {
                 let desc = &mut self.header.tracks[track_idx];
                 if track.current_sample == 1
@@ -1589,20 +1605,6 @@ impl Mp4Demuxer {
                                 skip_end: 0,
                             });
                         }
-                    }
-                }
-                // mov_fix_index marks preroll entries DISCARD only in the
-                // classic sample table. Fragment packets carry skip side data.
-                if !self.is_fragmented
-                    && let Some((_, edit)) = desc.single_media_edit()
-                {
-                    let start = edit.media_time.raw();
-                    if pts_val < start
-                        && (desc.params.audio().is_none()
-                            || desc.codec_id == CodecId::Vorbis
-                            || pts_val.saturating_add(pkt.duration) <= start)
-                    {
-                        pkt.flags.insert(PacketFlags::DISCARD);
                     }
                 }
                 // AC-3 goes through the complete syncframe parser in libavformat.
