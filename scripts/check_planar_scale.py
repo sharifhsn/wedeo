@@ -2,12 +2,17 @@
 """Compare the normal scaler entry points with FFmpeg on complete independent decoded planes."""
 import argparse,hashlib,json,subprocess,tempfile
 from pathlib import Path
-from check_program_stream import clocks,run
+from fractions import Fraction
+from check_program_stream import run
 
 def signature(probe,movie):
-    stream,=json.loads(run(probe,"-v","error","-select_streams","v:0","-show_entries",
-        "stream=width,height,pix_fmt,sample_aspect_ratio,color_range,chroma_location","-of","json",movie))["streams"]
-    return stream,clocks(probe,movie)
+    fields = "stream=width,height,pix_fmt,sample_aspect_ratio,color_range,chroma_location,time_base:frame=pts"
+    result = json.loads(run(probe, "-v", "error", "-select_streams", "v:0", "-show_frames",
+                            "-show_entries", fields, "-of", "json", movie))
+    stream, = result["streams"]
+    time_base = Fraction(stream.pop("time_base"))
+    return stream, [str(frame["pts"] * time_base) for frame in result["frames"]]
+
 
 def pixels(ff,movie):
     return run(ff,"-v","error","-i",movie,"-fps_mode","passthrough","-threads","1","-f","rawvideo","pipe:1")
@@ -52,7 +57,8 @@ def main():
                 run(a.wedeo,'ffmpeg','-y','-copyts','-i','pipe:0' if pipe else src,'-map','0:v:0',*(cli or opts),'-c:v','ffv1',out,data=src.read_bytes() if pipe else None)
             rs,rt=signature(a.ffprobe,ref);ws,wt=signature(a.ffprobe,out)
             x,y=pixels(a.ffmpeg,ref),pixels(a.ffmpeg,out)
-            facts=dict(source=src.name,options=opts,label=label,stream=ws,oracle_stream=rs,timestamps=wt,
+            facts=dict(source=src.name,source_sha256=hashlib.sha256(src.read_bytes()).hexdigest(),options=opts,label=label,
+                       entry_point="transcode" if cli=="native" else "ffmpeg",stdin=pipe,stream=ws,oracle_stream=rs,timestamps=wt,oracle_timestamps=rt,
                        timing_equal=wt==rt,bytes=len(y),sha256=hashlib.sha256(y).hexdigest(),oracle_sha256=hashlib.sha256(x).hexdigest())
             facts['exact']=x==y and rs==ws and wt==rt and bool(wt)
             if not facts['exact'] and len(x)==len(y):
@@ -175,7 +181,8 @@ def main():
             out=d/'invalid.mkv'
             r=subprocess.run([a.wedeo,'ffmpeg','-i',src,*opts,out],capture_output=True)
             negatives.append(dict(options=opts,refused=bool(r.returncode) and not out.exists()))
-    a.receipt.write_text(json.dumps(dict(binary_sha256=hashlib.sha256(a.wedeo.read_bytes()).hexdigest(),cases=cases,mapped_tracks=groups[1],negative=negatives),indent=2)+'\n')
+    a.receipt.write_text(json.dumps(dict(binary_sha256=hashlib.sha256(a.wedeo.read_bytes()).hexdigest(),ffmpeg_sha256=hashlib.sha256(a.ffmpeg.read_bytes()).hexdigest(),
+        ffprobe_sha256=hashlib.sha256(a.ffprobe.read_bytes()).hexdigest(),cases=cases,mapped_tracks=groups[1],negative=negatives),indent=2)+'\n')
     print(sum(r['exact'] for r in cases),'of',len(cases),'exact',flush=True)
     return not(all(r['exact'] for r in cases) and all(r['refused'] for r in negatives))
 
