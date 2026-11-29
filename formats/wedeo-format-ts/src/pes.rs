@@ -331,7 +331,7 @@ impl PesStream {
         out: &mut VecDeque<Packet>,
         policy: ErrorPolicy,
     ) -> Result<bool> {
-        let partial = self
+        let mut partial = self
             .pes
             .get(4..6)
             .is_some_and(|n| usize::from(u16::from_be_bytes([n[0], n[1]])) + 6 > self.pes.len());
@@ -340,7 +340,11 @@ impl PesStream {
         self.finish_pes(desc, out, partial && policy == ErrorPolicy::Resilient)?;
         self.drain(desc, out, true)?;
         if !self.es.is_empty() {
-            return Err(bad("incomplete elementary frame at transport EOF"));
+            if policy == ErrorPolicy::Strict {
+                return Err(bad("incomplete elementary frame at transport EOF"));
+            }
+            partial = true;
+            self.es.clear();
         }
         Ok(partial)
     }

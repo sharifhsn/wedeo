@@ -65,15 +65,34 @@ impl ElementaryFramer for MpegAudio {
     fn probe(_: &[u8]) -> u8 {
         0
     }
-    fn next_unit(&mut self, b: &[u8], _: bool) -> Result<FrameStep> {
+    fn next_unit(&mut self, b: &[u8], eof: bool) -> Result<FrameStep> {
         if b.len() < 4 {
             return Ok(FrameStep::NeedMore);
         }
-        let h = header(b)?;
+        // An MPEG audio PES can start mid-frame when joining a recording.
+        // FFmpeg's parser retains those bytes on the first reported packet.
+        // They must not prevent unrelated video tracks from being opened.
+        let (prefix, h) = if self.signal.is_none() && (b[0] != 0xff || b[1] & 0xe0 != 0xe0) {
+            const LIMIT: usize = 64 * 1024;
+            let found = b.windows(4).take(LIMIT).enumerate().find_map(|(i, bytes)| {
+                if bytes[0] != 0xff || bytes[1] & 0xe0 != 0xe0 {
+                    return None;
+                }
+                let h = header(bytes).ok()?;
+                (h.bytes >= 4 && i + h.bytes <= b.len()).then_some((i, h))
+            });
+            match found {
+                Some(v) => v,
+                None if !eof && b.len() < LIMIT => return Ok(FrameStep::NeedMore),
+                None => return Err(bad("no MPEG audio sync before discovery limit or EOF")),
+            }
+        } else {
+            (0, header(b)?)
+        };
         if h.bytes < 4 {
             return Err(bad("invalid MPEG audio frame size"));
         }
-        if b.len() < h.bytes {
+        if b.len() < prefix + h.bytes {
             return Ok(FrameStep::NeedMore);
         }
         let key = (h.codec, h.rate, h.channels);
@@ -94,8 +113,8 @@ impl ElementaryFramer for MpegAudio {
         };
         self.signal = Some(key);
         Ok(FrameStep::Emit {
-            range: 0..h.bytes,
-            consume: h.bytes,
+            range: 0..prefix + h.bytes,
+            consume: prefix + h.bytes,
             is_key: true,
             params: Some(FrameParams {
                 duration: Some(i64::from(h.samples)),

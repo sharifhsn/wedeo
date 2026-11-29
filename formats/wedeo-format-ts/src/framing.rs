@@ -164,6 +164,22 @@ impl Framer {
         }))
     }
     fn audio(&mut self, b: &[u8], desc: &mut TrackDescriptor, eof: bool) -> Result<Option<Unit>> {
+        if eof
+            && self.report
+            && self.inner.format_name() == "mpa"
+            && b.len() >= 4
+            && let Ok(h) = crate::mpa::header(b)
+            && h.bytes > b.len()
+        {
+            let mut packet = Packet::new(Buffer::from_slice(b), desc.id, CLOCK);
+            packet.flags = PacketFlags::KEY;
+            return Ok(Some(Unit {
+                size: b.len(),
+                packet,
+                ticks: i64::from(h.samples),
+                time_base: Rational::new(1, h.rate as i32),
+            }));
+        }
         if matches!(self.inner.format_name(), "mpa" | "ac3" | "eac3") {
             let step = self.inner.next_unit(b, eof)?;
             let FrameStep::Emit {

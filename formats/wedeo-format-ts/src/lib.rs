@@ -138,9 +138,82 @@ impl Reader {
             } else {
                 r.initial_probe_clocks()?;
             }
+            r.backfill_mpeg_audio_clocks()?;
         }
         r.sealed = true;
         Ok(r)
+    }
+    // A recording can begin with MPEG audio bytes before the first timestamp.
+    // FFmpeg's update_initial_timestamps walks the continuous packet durations
+    // back from the first dated frame. Restrict discovery to the undated prefix.
+    fn backfill_mpeg_audio_clocks(&mut self) -> Result<()> {
+        let tracks: Vec<_> = self
+            .header
+            .tracks
+            .iter()
+            .filter(|t| matches!(t.codec_id, CodecId::Mp2 | CodecId::Mp3))
+            .map(|t| t.id)
+            .filter(|id| {
+                self.queue
+                    .iter()
+                    .find(|p| p.track_id == *id)
+                    .is_some_and(|p| p.pts.is_none() && p.dts.is_none() && p.duration > 0)
+            })
+            .collect();
+        if tracks.is_empty() {
+            return Ok(());
+        }
+        let start = self.pos;
+        let mut waiting: Vec<_> = tracks
+            .iter()
+            .copied()
+            .filter(|id| {
+                !self
+                    .queue
+                    .iter()
+                    .any(|p| p.track_id == *id && p.pts.is_known() && p.dts.is_known())
+            })
+            .collect();
+        while !waiting.is_empty() && !self.eof && self.pos.saturating_sub(start) < 8 * 1024 * 1024 {
+            let before = self.queue.len();
+            self.step()?;
+            for p in self.queue.range(before..) {
+                if p.pts.is_known() && p.dts.is_known() {
+                    waiting.retain(|id| *id != p.track_id);
+                }
+            }
+        }
+        for id in tracks {
+            let mut span = 0i64;
+            let mut clock = None;
+            for p in self.queue.iter().filter(|p| p.track_id == id) {
+                if p.pts.is_known() || p.dts.is_known() {
+                    clock = p.pts.checked_add(-span).zip(p.dts.checked_add(-span));
+                    break;
+                }
+                if p.duration <= 0 {
+                    break;
+                }
+                let Some(end) = span.checked_add(p.duration) else {
+                    break;
+                };
+                span = end;
+            }
+            if let Some((mut pts, mut dts)) = clock {
+                self.header.tracks[self.indices[&(id.0 as u16)]].start_time = pts;
+                for p in self.queue.iter_mut().filter(|p| p.track_id == id) {
+                    if p.pts.is_known() || p.dts.is_known() {
+                        break;
+                    }
+                    p.pts = pts;
+                    p.dts = dts;
+                    pts = pts.checked_add(p.duration).unwrap_or(Timestamp::NONE);
+                    dts = dts.checked_add(p.duration).unwrap_or(Timestamp::NONE);
+                }
+            }
+        }
+        self.header.update_start_from_tracks();
+        Ok(())
     }
     fn initial_probe_clocks(&mut self) -> Result<()> {
         // demux.c:update_initial_durations can backfill the first parsed PES
