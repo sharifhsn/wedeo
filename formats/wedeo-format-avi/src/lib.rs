@@ -15,6 +15,7 @@ mod avc_clock;
 mod header;
 #[cfg(feature = "hevc")]
 mod hevc_clock;
+pub mod muxer;
 mod picture_clock;
 mod pipe;
 use header::{Tags, streams};
@@ -31,6 +32,7 @@ pub fn signature(b: &[u8]) -> bool {
 }
 pub fn register(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(Factory));
+    reg.register_muxer(Arc::new(muxer::Factory));
 }
 struct Factory;
 /// Check outer segment sizes without reading their payloads. An interrupted

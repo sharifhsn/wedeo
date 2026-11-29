@@ -4261,7 +4261,19 @@ fn configured_muxer(
             .transpose()
             .map(Option::unwrap_or_default)
     };
-    if out_fmt == "mpegts" {
+    if out_fmt == "avi" {
+        let limit = options
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "avi_segment_size")
+            .map(|(_, value)| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| Error::invalid_argument("avi", "invalid segment size"))
+            })
+            .transpose()?;
+        wedeo::formats::avi::muxer::create(sink, limit)
+    } else if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
     } else if out_fmt == "latm" {
         let interval = options
@@ -4681,7 +4693,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
         "rawvideo" | "ivf" | "hevc" => mt == MediaType::Video,
-        "mp4" | "mov" | "mpegts" => matches!(mt, MediaType::Video | MediaType::Audio),
+        "mp4" | "mov" | "mpegts" | "avi" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
             matches!(
                 mt,

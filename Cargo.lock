@@ -2987,6 +2987,7 @@ dependencies = [
  "oxideav-avi",
  "oxideav-core",
  "oxideav-h265",
+ "tempfile",
  "wedeo-core",
  "wedeo-syntax",
 ]

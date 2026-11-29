@@ -31,7 +31,7 @@ impl ox::CodecResolver for Tags {
         None
     }
 }
-fn video_id(t: &[u8; 4]) -> CodecId {
+pub(super) fn video_id(t: &[u8; 4]) -> CodecId {
     match t {
         b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" | b"M4S2" | b"MP4S" => CodecId::Mpeg4,
         b"DIV3" | b"MP43" => CodecId::Msmpeg4v3,
