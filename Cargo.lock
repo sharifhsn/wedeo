@@ -1683,6 +1683,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-h265"
+version = "0.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b3361cbebe79d6b5fbcc8c36dede89acf3ce8b5d1b28f673f43f98760d5dc46"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-id3"
 version = "0.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1697,6 +1706,24 @@ name = "oxideav-mp2"
 version = "0.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "385e26f0c5c3d3e1806133069ba7f14ecde67cee7ae2080bb64eb02f8182d773"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-vp8"
+version = "0.2.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "506f2495a728488c2fee1ee54bc7f819ca934dc3246369b4100c83848f057852"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
+name = "oxideav-vp9"
+version = "0.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01151d83fdb9dc1183ea47117e76a17421f8c08b9716506f61eccc493bb70d2c"
 dependencies = [
  "oxideav-core",
 ]
@@ -2843,6 +2870,10 @@ name = "wedeo-cli"
 version = "0.3.1"
 dependencies = [
  "image",
+ "oxideav-core",
+ "oxideav-h265",
+ "oxideav-vp8",
+ "oxideav-vp9",
  "serde_json",
  "sha2",
  "wedeo",

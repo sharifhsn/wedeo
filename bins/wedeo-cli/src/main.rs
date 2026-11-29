@@ -7,6 +7,8 @@
 mod audio_filters;
 mod audio_layout;
 mod complex_audio;
+#[cfg(feature = "codec-trials")]
+mod codec_trial;
 mod decoded_proof;
 mod ffmpeg_compat;
 mod ffprobe;
@@ -79,6 +81,8 @@ fn dispatch(args: &[String]) -> Result<()> {
         }
         "studio" => cmd_studio(rest),
         "inspect" => cmd_inspect(&reg, rest),
+        #[cfg(feature = "codec-trials")]
+        "codec-trial" => codec_trial::run(&reg, rest),
         "frame-image" => frame_rgb24::convert(rest),
         "frame-png" => frame_png::run(rest),
         "frame-rgba8" => frame_rgb24::rgba8(&reg, rest),
