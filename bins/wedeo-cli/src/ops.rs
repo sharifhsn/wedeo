@@ -502,6 +502,7 @@ pub struct InspectReq {
     pub level: InspectLevel,
     pub verify: bool,
     pub decoded_proof: bool,
+    pub picture_hash: bool,
     pub max_packets: Option<usize>,
 }
 
@@ -513,6 +514,7 @@ impl InspectReq {
             level: InspectLevel::Container,
             verify: false,
             decoded_proof: false,
+            picture_hash: false,
             max_packets: None,
         }
     }
@@ -540,10 +542,17 @@ impl InspectReq {
             input,
             level,
             verify,
-            decoded_proof: v
-                .get("decoded_proof")
+            picture_hash: v
+                .get("picture_hash")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
+            decoded_proof: v
+                .get("picture_hash")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false)
+                || v.get("decoded_proof")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false),
             max_packets,
         })
     }
@@ -1329,7 +1338,7 @@ pub(crate) fn inspect_open(
     let mut proofs = req.decoded_proof.then(|| {
         hdr.tracks
             .iter()
-            .map(|t| (t.id.0, TrackProof::new(t)))
+            .map(|t| (t.id.0, TrackProof::new(t, req.picture_hash)))
             .collect::<BTreeMap<_, _>>()
     });
     if proofs.as_ref().is_some_and(|m| m.len() != hdr.tracks.len()) {
@@ -2597,7 +2606,17 @@ fn build_transcode_graph(
                 out_vp.color = dst_color;
                 out_vp.sar = vp.sar;
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
-                out_vp.bit_rate = req.video_bitrate.unwrap_or(vp.bit_rate);
+                out_vp.bit_rate = if out_codec_id == CodecId::Vp9 {
+                    if req.video_bitrate.is_some() {
+                        return Err(Error::unsupported(
+                            "vp9 encoder",
+                            "lossless encoder does not accept a target bitrate",
+                        ));
+                    }
+                    0
+                } else {
+                    req.video_bitrate.unwrap_or(vp.bit_rate)
+                };
                 if req.preserve_all && req.size.is_none() {
                     out_vp.display_matrix = vp.display_matrix;
                 }

@@ -24,7 +24,7 @@ oxideav-core = { version = "0.1", optional = true }
 oxideav-vp8 = { version = "=0.2.7", optional = true }
 oxideav-vp9 = { version = "=0.0.13", optional = true }
 oxideav-h265 = { version = "=0.0.15", optional = true }
-wedeo = { workspace = true, features = ["rav1d"] }
+wedeo = { workspace = true, features = ["rav1d", "vp9-encode"] }
 sha2 = "0.10.9"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 

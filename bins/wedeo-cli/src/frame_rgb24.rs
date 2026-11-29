@@ -89,7 +89,7 @@ fn bmp_alpha(file: &mut File, image: DynamicImage) -> io::Result<DynamicImage> {
             .rows_mut()
             .nth(y as usize)
             .unwrap()
-            .zip(row.chunks_exact(4))
+            .zip(row.as_chunks::<4>().0)
         {
             pixel[3] = bgra[3];
             has_alpha |= bgra[3] != 0;

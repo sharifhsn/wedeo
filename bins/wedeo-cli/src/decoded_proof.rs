@@ -17,13 +17,14 @@ pub struct TrackProof {
     pub status: &'static str,
     pub units: u64,
     pictures: u64,
+    picture_hash: Option<Sha256>,
     frames: u64,
     audio: Option<(SampleFormat, u32, u32)>,
     sha: Option<Sha256>,
     pub flac_crcs: u64,
 }
 impl TrackProof {
-    pub fn new(track: &TrackDescriptor) -> Self {
+    pub fn new(track: &TrackDescriptor, hash_pictures: bool) -> Self {
         Self {
             id: track.id.0,
             kind: track.params.media_type(),
@@ -31,6 +32,8 @@ impl TrackProof {
             status: "no_decoder",
             units: 0,
             pictures: 0,
+            picture_hash: (hash_pictures && track.params.media_type() == MediaType::Video)
+                .then(Sha256::new),
             frames: 0,
             audio: None,
             sha: None,
@@ -41,7 +44,28 @@ impl TrackProof {
     pub fn observe(&mut self, unit: &MediaUnit) -> Result<()> {
         self.units += 1;
         match (self.kind, unit) {
-            (MediaType::Video, MediaUnit::Video(_)) => {
+            (MediaType::Video, MediaUnit::Video(frame)) => {
+                if let Some(hash) = &mut self.picture_hash {
+                    let planes = frame
+                        .planes()
+                        .ok_or_else(|| invalid("picture hash requires CPU planes"))?;
+                    if planes.len() != frame.layout.plane_count() {
+                        return Err(invalid("wrong picture plane count"));
+                    }
+                    for (idx, plane) in planes.iter().enumerate() {
+                        let (width, height) = frame
+                            .layout
+                            .plane_dims(frame.width, frame.height, idx)
+                            .ok_or_else(|| invalid("unknown picture plane geometry"))?;
+                        for y in 0..height {
+                            let row = plane
+                                .row(y)
+                                .and_then(|r| r.get(..width))
+                                .ok_or_else(|| invalid("short picture plane"))?;
+                            hash.update(row);
+                        }
+                    }
+                }
                 self.pictures += 1;
                 self.status = "decoded";
                 Ok(())
@@ -81,7 +105,17 @@ impl TrackProof {
             ("verified_flac_frame_crcs", self.flac_crcs.into()),
         ];
         match self.kind {
-            MediaType::Video => fields.push(("video_pictures", self.pictures.into())),
+            MediaType::Video => {
+                fields.push(("video_pictures", self.pictures.into()));
+                if let Some(hash) = &self.picture_hash {
+                    fields.push((
+                        "picture_sha256",
+                        (self.pictures > 0)
+                            .then(|| format!("{:x}", hash.clone().finalize()))
+                            .into(),
+                    ));
+                }
+            }
             MediaType::Audio => {
                 fields.extend([
                     ("audio_sample_frames", self.frames.into()),

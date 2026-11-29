@@ -6,9 +6,9 @@
 
 mod audio_filters;
 mod audio_layout;
-mod complex_audio;
 #[cfg(feature = "codec-trials")]
 mod codec_trial;
+mod complex_audio;
 mod decoded_proof;
 mod ffmpeg_compat;
 mod ffprobe;
@@ -197,6 +197,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
     let mut level = InspectLevel::Container;
     let mut verify = false;
     let mut decoded_proof = false;
+    let mut picture_hash = false;
     let mut max_packets: Option<usize> = None;
     let mut json_out = false;
 
@@ -205,7 +206,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "Usage: wedeo inspect [--level container|packets|gop|nal] [--verify] [--decoded-proof] [--max-packets N] [--json] <input>"
+                    "Usage: wedeo inspect [--level container|packets|gop|nal] [--verify] [--decoded-proof] [--picture-hash] [--max-packets N] [--json] <input>"
                 );
                 return Ok(());
             }
@@ -215,7 +216,8 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
                 level = InspectLevel::parse(&v)?;
             }
             "--verify" => verify = true,
-            "--decoded-proof" => {
+            "--decoded-proof" | "--picture-hash" => {
+                picture_hash |= args[i] == "--picture-hash";
                 decoded_proof = true;
                 json_out = true;
             }
@@ -253,6 +255,7 @@ fn cmd_inspect(reg: &Registry, args: &[String]) -> Result<()> {
         level,
         verify,
         decoded_proof,
+        picture_hash,
         max_packets,
     };
     let report = run_inspect(reg, &req)?;
@@ -919,6 +922,7 @@ mod tests {
                 level: InspectLevel::Container,
                 verify: true,
                 decoded_proof: false,
+                picture_hash: false,
                 max_packets: None,
             },
         )
@@ -1053,6 +1057,7 @@ mod tests {
                 level: InspectLevel::Packets,
                 verify: true,
                 decoded_proof: false,
+                picture_hash: false,
                 max_packets: None,
             },
         )

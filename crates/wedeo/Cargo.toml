@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -22,6 +22,8 @@ pcm = ["dep:wedeo-codec-pcm"]
 wav = ["dep:wedeo-format-wav"]
 au = ["dep:wedeo-format-wav"]
 h264 = ["dep:wedeo-codec-h264", "syntax"]
+vp9-encode = ["dep:oxideav-core", "dep:oxideav-vp9"]
+vp8 = ["dep:oxideav-vp8"]
 vp9 = ["dep:wedeo-codec-vp9", "syntax"]
 mp4 = ["dep:wedeo-format-mp4", "syntax"]
 mkv = ["dep:wedeo-format-mkv", "syntax"]
@@ -34,6 +36,9 @@ rav1d = ["dep:wedeo-rav1d"]
 png = ["dep:png"]
 
 [dependencies]
+oxideav-core = { version = "0.1", optional = true }
+oxideav-vp9 = { version = "=0.0.13", optional = true }
+oxideav-vp8 = { version = "=0.2.7", optional = true, default-features = false }
 png = { version = "=0.18.1", optional = true }
 wedeo-core.workspace = true
 wedeo-audio-ops = { workspace = true, optional = true }

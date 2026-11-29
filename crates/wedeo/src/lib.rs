@@ -14,6 +14,10 @@ mod png;
 #[cfg(feature = "png")]
 pub use png::write_rgba8_png;
 mod reader;
+#[cfg(feature = "vp8")]
+mod vp8;
+#[cfg(feature = "vp9-encode")]
+mod vp9_encode;
 pub use reader::{
     open_demuxer, open_demuxer_with_options, open_demuxer_with_probe, open_demuxer_with_purpose,
     open_packet_demuxer,
@@ -251,6 +255,12 @@ pub fn native_registry() -> Registry {
     wedeo_format_mkv::register_mkv(&mut reg);
     #[cfg(feature = "ivf")]
     wedeo_format_ivf::register_ivf(&mut reg);
+
+    #[cfg(feature = "vp8")]
+    vp8::register(&mut reg);
+
+    #[cfg(feature = "vp9-encode")]
+    reg.register_encoder(std::sync::Arc::new(vp9_encode::Factory));
 
     // Native codecs.
     #[cfg(feature = "pcm")]

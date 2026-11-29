@@ -168,6 +168,19 @@ wedeo transcode -i master.wav --audio flac -o archive.flac
 The source-built FFmpeg interface follows FFmpeg’s 24-bit default for a 32-bit
 input. To request all 32 bits, use `-c:a flac -sample_fmt s32 -strict experimental -bits_per_raw_sample 32`.
 
+### Convert a still image or encode lossless VP9
+
+```sh
+wedeo frame-image --to tiff texture.webp > texture.tiff
+wedeo frame-image --to rgba8 texture.tiff > texture.rgba
+wedeo ffmpeg -i recording.webm -an -c:v vp9 lossless.mkv
+wedeo inspect --verify --picture-hash --json lossless.mkv
+```
+
+`frame-image` reads the first oriented picture from BMP, GIF, JPEG, PNG, TIFF or WebP and converts it to 8-bit output. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count.
+
+`--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.
