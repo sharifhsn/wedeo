@@ -220,6 +220,63 @@ impl HevcNalHeader {
     }
 }
 
+/// Visible geometry for supported single-layer HEVC SPS configurations.
+#[cfg(feature = "hevc-sps")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Geometry {
+    pub width: u32,
+    pub height: u32,
+    pub layout: PixelLayout,
+}
+#[cfg(feature = "hevc-sps")]
+impl Geometry {
+    pub fn from_sps(rbsp: &[u8]) -> Result<Self> {
+        let s = oxideav_h265::SeqParameterSet::parse(rbsp)
+            .map_err(|e| Error::invalid_data("hevc/sps", e.to_string()))?;
+        if s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
+            return Err(Error::unsupported("hevc/sps", "unequal component depths"));
+        }
+        let (base, crop_scale) = match s.chroma_format_idc {
+            1 => (PixelLayout::YUV420P, 2u32),
+            3 if !s.separate_colour_plane_flag => (PixelLayout::YUV444P, 1),
+            _ => {
+                return Err(Error::unsupported(
+                    "hevc/sps",
+                    "unsupported chroma sampling",
+                ));
+            }
+        };
+        let depth = match s.bit_depth_luma_minus8 {
+            0 => wedeo_core::SampleDepth::U8,
+            2 => wedeo_core::SampleDepth::U10,
+            4 => wedeo_core::SampleDepth::U12,
+            _ => return Err(Error::unsupported("hevc/sps", "unsupported sample depth")),
+        };
+        let layout = PixelLayout { depth, ..base };
+        if u64::from(s.pic_width_in_luma_samples) * u64::from(s.pic_height_in_luma_samples)
+            > 32 * 1024 * 1024
+        {
+            return Err(Error::unsupported(
+                "hevc/sps",
+                "coded picture exceeds 32 megapixels",
+            ));
+        }
+        let crop = |size: u32, a: u32, b: u32| {
+            a.checked_add(b)
+                .and_then(|n| n.checked_mul(crop_scale))
+                .and_then(|n| size.checked_sub(n))
+                .filter(|&n| n > 0)
+                .ok_or_else(|| Error::invalid_data("hevc/sps", "invalid conformance window"))
+        };
+        let c = s.conformance_window;
+        Ok(Self {
+            width: crop(s.pic_width_in_luma_samples, c.left_offset, c.right_offset)?,
+            height: crop(s.pic_height_in_luma_samples, c.top_offset, c.bottom_offset)?,
+            layout,
+        })
+    }
+}
+
 /// An HEVC Annex B NAL unit with parsed 2-byte [`HevcNalHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HevcAnnexBNal<'a> {
@@ -255,6 +312,27 @@ impl HevcAnnexBFramer {
     pub fn new() -> Self {
         Self
     }
+}
+
+fn access_unit_params(_unit: &[u8]) -> Option<crate::raw::FrameParams> {
+    #[cfg(feature = "hevc-sps")]
+    for n in iter_annexb_nals(_unit) {
+        let n = n.ok()?;
+        if n.header.nal_unit_type.is_coded_slice() {
+            break;
+        }
+        if n.header.nal_unit_type == HevcNalUnitType::Sps && n.header.nuh_layer_id == 0 {
+            let nal = oxideav_h265::hvcc::nal_unit_from_coded(n.raw).ok()?;
+            let g = Geometry::from_sps(&nal.rbsp).ok()?;
+            return Some(crate::raw::FrameParams {
+                stream_params: Some(StreamParams::Video(VideoStreamParams::new(
+                    g.width, g.height, g.layout,
+                ))),
+                ..Default::default()
+            });
+        }
+    }
+    None
 }
 
 impl ElementaryFramer for HevcAnnexBFramer {
@@ -339,7 +417,7 @@ impl ElementaryFramer for HevcAnnexBFramer {
                             range: 0..sc_off,
                             consume: sc_off,
                             is_key,
-                            params: None,
+                            params: access_unit_params(&buf[..sc_off]),
                         });
                     }
                 } else if nut.is_coded_slice() {
@@ -351,7 +429,7 @@ impl ElementaryFramer for HevcAnnexBFramer {
                                 range: 0..sc_off,
                                 consume: sc_off,
                                 is_key,
-                                params: None,
+                                params: access_unit_params(&buf[..sc_off]),
                             });
                         }
                         frame_start_found = true;
@@ -370,7 +448,7 @@ impl ElementaryFramer for HevcAnnexBFramer {
                 range: 0..buf.len(),
                 consume: buf.len(),
                 is_key,
-                params: None,
+                params: access_unit_params(buf),
             })
         } else {
             Ok(FrameStep::NeedMore)

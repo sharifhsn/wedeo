@@ -22,7 +22,7 @@ pcm = ["dep:wedeo-codec-pcm"]
 wav = ["dep:wedeo-format-wav"]
 au = ["dep:wedeo-format-wav"]
 h264 = ["dep:wedeo-codec-h264", "syntax"]
-hevc-decode = ["dep:oxideav-core", "dep:oxideav-h265"]
+hevc-decode = ["syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-core", "dep:oxideav-h265"]
 vp9-high-depth = ["vp9", "wedeo-codec-vp9/high-depth"]
 vp9-encode = ["dep:oxideav-core", "dep:oxideav-vp9"]
 vp8 = ["dep:oxideav-vp8"]
@@ -38,6 +38,7 @@ rav1d = ["dep:wedeo-rav1d"]
 png = ["dep:png"]
 
 [dependencies]
+rust_h265 = { version = "=0.4.1", optional = true }
 oxideav-h265 = { version = "=0.0.15", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 oxideav-vp9 = { version = "=0.0.13", optional = true }

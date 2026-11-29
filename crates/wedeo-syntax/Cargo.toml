@@ -22,8 +22,10 @@ flac = []
 alac = []
 wavpack = ["dep:oxideav-wavpack"]
 hevc = []
+hevc-sps = ["hevc", "dep:oxideav-h265"]
 
 [dependencies]
+oxideav-h265 = { version = "=0.0.15", optional = true }
 oxideav-aac = { version = "=0.1.7", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 oxideav-ac3 = { version = "=0.0.11", optional = true }

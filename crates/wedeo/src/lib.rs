@@ -14,6 +14,8 @@ mod png;
 #[cfg(feature = "png")]
 pub use png::write_rgba8_png;
 #[cfg(feature = "hevc-decode")]
+mod hevc_annexb;
+#[cfg(feature = "hevc-decode")]
 mod hevc_decode;
 mod reader;
 #[cfg(feature = "vp8")]

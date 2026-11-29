@@ -1,7 +1,7 @@
 //! Fixed-geometry single-layer HEVC from hvcC-signalled MP4 and Matroska.
 //! Keep native presentation timestamps in the track clock; the CLI applies container edits.
 use oxideav_core as ox;
-use oxideav_h265::{SeqParameterSet, hvcc};
+use oxideav_h265::hvcc;
 use std::collections::VecDeque;
 use wedeo_core::*;
 
@@ -12,43 +12,7 @@ fn unsupported(d: &'static str) -> Error {
     Error::unsupported("hevc", d)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Geometry {
-    width: u32,
-    height: u32,
-    layout: PixelLayout,
-}
-impl Geometry {
-    fn from_sps(rbsp: &[u8]) -> Result<Self> {
-        let s = SeqParameterSet::parse(rbsp).map_err(invalid)?;
-        if s.chroma_format_idc != 1 || s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
-            return Err(unsupported("requires 4:2:0 and equal component depths"));
-        }
-        let layout = match s.bit_depth_luma_minus8 {
-            0 => PixelLayout::YUV420P,
-            2 => PixelLayout::YUV420P10LE,
-            _ => return Err(unsupported("only 8-bit and 10-bit HEVC are qualified")),
-        };
-        if u64::from(s.pic_width_in_luma_samples) * u64::from(s.pic_height_in_luma_samples)
-            > 32 * 1024 * 1024
-        {
-            return Err(unsupported("coded picture exceeds 32 megapixels"));
-        }
-        let crop = |size: u32, a: u32, b: u32| {
-            a.checked_add(b)
-                .and_then(|n| n.checked_mul(2))
-                .and_then(|n| size.checked_sub(n))
-                .filter(|&n| n > 0)
-                .ok_or_else(|| invalid("invalid conformance window"))
-        };
-        let c = s.conformance_window;
-        Ok(Self {
-            width: crop(s.pic_width_in_luma_samples, c.left_offset, c.right_offset)?,
-            height: crop(s.pic_height_in_luma_samples, c.top_offset, c.bottom_offset)?,
-            layout,
-        })
-    }
-}
+use wedeo_syntax::hevc::Geometry;
 
 pub(crate) struct Factory;
 impl DecoderFactory for Factory {
@@ -65,6 +29,12 @@ impl DecoderFactory for Factory {
             .params
             .video()
             .ok_or_else(|| invalid("missing video parameters"))?;
+        if v.extradata.is_empty() && track.time_base.num == 0 {
+            return Ok(Box::new(super::hevc_annexb::Pictures::new(
+                v.color,
+                track.time_base,
+            )));
+        }
         if v.extradata.first() != Some(&1) {
             return Err(unsupported("requires an hvcC track configuration"));
         }
@@ -79,6 +49,12 @@ impl DecoderFactory for Factory {
             }
             if n.header.nal_unit_type == 33 {
                 let candidate = Geometry::from_sps(&n.rbsp)?;
+                if !matches!(
+                    candidate.layout,
+                    PixelLayout::YUV420P | PixelLayout::YUV420P10LE
+                ) {
+                    return Err(unsupported("hvcC decoder requires 8- or 10-bit 4:2:0"));
+                }
                 if geometry.is_some_and(|g| g != candidate) {
                     return Err(unsupported("changing sequence geometry"));
                 }
