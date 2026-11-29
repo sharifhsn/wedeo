@@ -177,6 +177,7 @@ input. To request all 32 bits, use `-c:a flac -sample_fmt s32 -strict experiment
 ### Convert a still image or encode lossless VP9
 
 ```sh
+wedeo ffmpeg -i animation.gif -c:v ffv1 animation.mkv
 wedeo frame-image --to tiff texture.webp > texture.tiff
 wedeo frame-image --to rgba8 texture.tiff > texture.rgba
 wedeo frame-image --to png pipe:0 < texture-16bit.pam > texture-16bit.png
@@ -185,7 +186,9 @@ wedeo ffmpeg -i recording.webm -an -c:v vp9 lossless.mkv
 wedeo inspect --verify --picture-hash --json lossless.mkv
 ```
 
-`frame-image` reads the first oriented picture from a file or stdin. It recognizes BMP, GIF, JPEG, PNG, TIFF, WebP and Netpbm images. PNG, TIFF and PAM exports retain 16-bit integer samples, including partial alpha. A grayscale-plus-alpha TIFF export uses RGBA to preserve both channels. For raw output choose `rgba8` or `rgba64le`. Both write tightly packed top-down pixels to stdout and a JSON shape and stride to stderr. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
+`frame-image` reads the first oriented picture from a file or stdin. It recognizes BMP, GIF, JPEG, PNG, TIFF, WebP and Netpbm images. PNG, TIFF and PAM exports retain 16-bit integer samples, including partial alpha. A grayscale-plus-alpha TIFF export uses RGBA to preserve both channels. For raw output choose `rgba8` or `rgba64le`. Both write tightly packed top-down pixels to stdout and a JSON shape and stride to stderr. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. For animated GIF input, `wedeo ffmpeg` decodes one pass through all pictures with their individual delays. Use FFV1 in Matroska for a lossless movie with transparency, or `-pix_fmt bgra -f rawvideo pipe:1` for tightly packed full-frame canvases. Input seeks replay the preceding pictures to reconstruct the requested canvas.
+
+The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 

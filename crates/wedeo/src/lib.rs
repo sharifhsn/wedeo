@@ -9,6 +9,8 @@
 #![forbid(unsafe_code)]
 
 pub mod audio;
+#[cfg(feature = "gif")]
+mod gif_movie;
 #[cfg(feature = "png")]
 mod png;
 #[cfg(feature = "png")]
@@ -276,6 +278,8 @@ pub fn native_registry() -> Registry {
 
     #[cfg(feature = "png")]
     png::register(&mut reg);
+    #[cfg(feature = "gif")]
+    gif_movie::register(&mut reg);
 
     raw_video::register(&mut reg);
     // Native container formats first (highest probe priority).

@@ -47,7 +47,7 @@ def main():
             expected_cut=run(a.ffmpeg,'-v','error',*cut)
             assert expected_cut and run(a.wedeo,'ffmpeg',*cut)==expected_cut,(fmt,'seek')
             archive=False
-            if fmt in ('gray16le','yuv420p','yuva420p','yuv422p10le','yuv444p12le','gbrp10le','yuva444p16le'):
+            if fmt in ('bgra','rgba','argb','abgr','gray16le','yuv420p','yuva420p','yuv422p10le','yuv444p12le','gbrp10le','yuva444p16le'):
                 out=tmp/'archive.mkv'
                 run(a.wedeo,'ffmpeg','-y',*opts,'-i','pipe:0','-map','0:v:0','-c:v','ffv1',out,data=data)
                 assert run(a.ffmpeg,'-v','error','-i',out,'-fps_mode','passthrough','-threads','1','-pix_fmt',fmt,'-f','rawvideo','pipe:1')==data

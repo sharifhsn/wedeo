@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "gif", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -41,8 +41,10 @@ rav1e = ["dep:wedeo-rav1e"]
 rav1d = ["dep:wedeo-rav1d"]
 
 png = ["dep:png"]
+gif = ["dep:gif"]
 
 [dependencies]
+gif = { version = "=0.14.2", optional = true, default-features = false, features = ["std"] }
 veloster-mpeg2v = { version="=0.1.10", optional=true, default-features=false }
 oxideav-prores = { version="=0.1.1", optional=true }
 oxideav-ffv1 = { version = "=0.0.11", optional = true }

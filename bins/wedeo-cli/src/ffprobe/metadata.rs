@@ -71,10 +71,14 @@ pub(super) fn metadata_json(
                 ));
             }
             if let Some(ref fps) = t.avg_frame_rate {
-                obj.push((
-                    "r_frame_rate".into(),
-                    JsonValue::Str(clock.ps_rate.map_or_else(|| fps.clone(), |r| r.to_string())),
-                ));
+                if rep.format_name != "gif" {
+                    obj.push((
+                        "r_frame_rate".into(),
+                        JsonValue::Str(
+                            clock.ps_rate.map_or_else(|| fps.clone(), |r| r.to_string()),
+                        ),
+                    ));
+                }
                 obj.push((
                     "avg_frame_rate".into(),
                     JsonValue::Str(if rep.format_name == "rawvideo" {
@@ -82,6 +86,17 @@ pub(super) fn metadata_json(
                     } else {
                         fps.clone()
                     }),
+                ));
+            }
+            if rep.format_name == "gif"
+                && t.avg_frame_rate.is_none()
+                && let Some(count) = t.nb_frames
+            {
+                // The GIF demuxer counts delays in graphics control extensions.
+                // A file with no extensions can still present pictures every 10 cs.
+                obj.push((
+                    "avg_frame_rate".into(),
+                    JsonValue::Str(if count > 1 { "1/0" } else { "0/0" }.into()),
                 ));
             }
             if let Some(sr) = t.sample_rate {
@@ -122,7 +137,10 @@ pub(super) fn metadata_json(
                 obj.push(("start_pts".into(), JsonValue::Int(pts)));
                 obj.push(("start_time".into(), seconds(pts, clock.output)));
             }
-            if let Some(ticks) = clock.duration {
+            if let Some(ticks) = clock
+                .duration
+                .or_else(|| (rep.format_name == "gif" && t.nb_frames.is_some()).then_some(0))
+            {
                 obj.push(("duration_ts".into(), JsonValue::Int(ticks)));
                 obj.push(("duration".into(), seconds(ticks, clock.output)));
             }

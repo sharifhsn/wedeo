@@ -113,6 +113,7 @@ pub fn open_demuxer_with_options(
     let capacity = if seek_probe { 64 * 1024 } else { PROBE_BYTES };
     let mut head = vec![0; capacity];
     let mut filled = 0;
+    let mut reached_eof = false;
     while filled < PROBE_BYTES {
         let limit = if filled == 0 && seek_probe {
             capacity
@@ -120,8 +121,22 @@ pub fn open_demuxer_with_options(
             (filled + 4096).min(PROBE_BYTES)
         };
         match source.read(&mut head[filled..limit]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
+            Ok(0) => {
+                reached_eof = true;
+                break;
+            }
+            Ok(n) => {
+                filled += n;
+                // A GIF signature and logical-screen descriptor are conclusive.
+                // A pipe can now deliver one complete image without closing.
+                #[cfg(feature = "gif")]
+                if !source.is_seekable()
+                    && filled >= 13
+                    && crate::gif_movie::signature(&head[..filled])
+                {
+                    break;
+                }
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(Error::io("wedeo::open_demuxer", &e)),
         }
@@ -147,8 +162,7 @@ pub fn open_demuxer_with_options(
         source
     } else {
         Box::new(PrefixedSource {
-            // A short probe exited on EOF. The source still cannot seek.
-            size: if head.len() < PROBE_BYTES {
+            size: if reached_eof {
                 Some(head.len() as u64)
             } else {
                 source.size_hint()

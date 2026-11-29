@@ -44,6 +44,7 @@ pub enum CodecId {
     Mpeg4,
     Mjpeg,
     Png,
+    Gif,
     H264,
     Hevc,
     Vp8,
@@ -161,6 +162,7 @@ impl CodecId {
             Self::Mpeg4 => "mpeg4",
             Self::Mjpeg => "mjpeg",
             Self::Png => "png",
+            Self::Gif => "gif",
             Self::H264 => "h264",
             Self::Hevc => "hevc",
             Self::Vp8 => "vp8",
@@ -225,6 +227,7 @@ impl CodecId {
             "mpeg4" => Self::Mpeg4,
             "mjpeg" => Self::Mjpeg,
             "png" => Self::Png,
+            "gif" => Self::Gif,
             "h264" | "avc" | "libx264" => Self::H264,
             "hevc" | "h265" | "libx265" => Self::Hevc,
             "vp8" | "libvpx" => Self::Vp8,
@@ -293,6 +296,7 @@ impl CodecId {
             | Self::Mpeg4
             | Self::Mjpeg
             | Self::Png
+            | Self::Gif
             | Self::H264
             | Self::Hevc
             | Self::Vp8

@@ -2873,6 +2873,7 @@ dependencies = [
 name = "wedeo"
 version = "0.3.1"
 dependencies = [
+ "gif",
  "oxideav-core",
  "oxideav-ffv1",
  "oxideav-h265",

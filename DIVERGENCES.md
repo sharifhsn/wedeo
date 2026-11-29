@@ -7,6 +7,10 @@ The audio comparisons below identify their reference build and the scope of each
 
 On FFmpeg 9.1 commit `74e439359`, converting tightly packed `gbrp16le` to `gbrap16le` at unchanged dimensions can drop the second half of each color row. In `libswscale/swscale_unscaled.c`, `planarRgbToplanarRgbWrapper` passes the pixel width to the byte-count parameter of `ff_copyPlane`. Wedeo retains every source color byte and adds an opaque 16-bit alpha plane. The `--edges` cases in `scripts/check_raw_rgb_scale.py` record both engines’ hashes and a third hash computed directly from the source and opaque alpha. These cases stay outside exact FFmpeg parity counts.
 
+## Animated GIF packets
+
+The GIF demuxer emits one compressed image per packet as soon as its final data sub-block arrives. FFmpeg 9.1 includes the one-byte GIF trailer in the final packet. Wedeo consumes the trailer at end of stream, so a bounded export can finish while its input pipe is open. The last packet's size and hash reflect that difference. Displayed canvases and centisecond presentation times can be compared directly. Wedeo reads a finite animation once, requires image rectangles inside the logical screen, and omits FFmpeg’s estimated `r_frame_rate` for variable-delay GIFs.
+
 ## Headerless PCM
 
 The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `libavformat/pcmdec.c` and `pcmenc.c`. The input-only `sln` format defaults to 8 kHz mono. The other formats default to 44.1 kHz mono. Use explicit `-f` for generic filenames and pipes. Raw sample data alone cannot identify its encoding.

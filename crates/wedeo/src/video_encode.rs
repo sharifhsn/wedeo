@@ -104,12 +104,32 @@ impl EncoderFactory for Factory {
             }
             #[cfg(feature = "ffv1-encode")]
             Self::Ffv1 => {
-                params.pixel_format = Some(planar_pixel_format(v.layout).ok_or_else(|| {
-                    Error::unsupported("ffv1 encoder", "unsupported planar pixel format")
-                })?);
+                let packed = gbra_indices(v.layout).is_some();
+                params.pixel_format = Some(if packed {
+                    ox::PixelFormat::Gbrap10Le
+                } else {
+                    planar_pixel_format(v.layout).ok_or_else(|| {
+                        Error::unsupported("ffv1 encoder", "unsupported pixel format")
+                    })?
+                });
                 params.options.insert("version", "3");
                 params.options.insert("ec", "true");
                 params.options.insert("gop", "12");
+                if packed {
+                    // OxideAV carries 8-bit RGB+alpha in four 16-bit-word planes.
+                    // Its configuration must explicitly signal the significant 8 bits.
+                    let template = ffv1_encoder(&params).map_err(invalid)?;
+                    let mut setup = oxideav_ffv1::parse_quantization_table_sets(
+                        &template.output_params().extradata,
+                    )
+                    .map_err(invalid)?;
+                    setup.record.bits_per_raw_sample = 8;
+                    params.extradata = oxideav_ffv1::encode_configuration_record_with_quant_tables(
+                        &setup.record,
+                        &setup.quant_table_sets,
+                    )
+                    .map_err(invalid)?;
+                }
                 ffv1_encoder
             }
         };
@@ -203,26 +223,7 @@ impl Encoder for Writer {
         if src.len() != self.layout.plane_count() {
             return Err(invalid("incorrect plane count"));
         }
-        let mut planes = Vec::with_capacity(src.len());
-        for (i, plane) in src.iter().enumerate() {
-            let (width, height) = frame
-                .layout
-                .plane_dims(frame.width, frame.height, i)
-                .ok_or_else(|| invalid("missing plane geometry"))?;
-            let mut data = Vec::with_capacity(width * height);
-            for y in 0..height {
-                data.extend_from_slice(
-                    plane
-                        .row(y)
-                        .and_then(|r| r.get(..width))
-                        .ok_or_else(|| invalid("short plane"))?,
-                );
-            }
-            planes.push(ox::VideoPlane {
-                stride: width,
-                data,
-            });
-        }
+        let planes = encoder_planes(frame, src)?;
         if hint.force_keyframe || self.backend.is_none() {
             self.backend = Some((self.make)(&self.params).map_err(invalid)?);
         }
@@ -268,6 +269,60 @@ impl Encoder for Writer {
         self.ready = None;
         self.drained = false;
     }
+}
+
+fn gbra_indices(layout: PixelLayout) -> Option<[usize; 4]> {
+    Some(match layout {
+        PixelLayout::BGRA8 => [1, 0, 2, 3],
+        PixelLayout::RGBA8 => [1, 2, 0, 3],
+        PixelLayout::ARGB8 => [2, 3, 1, 0],
+        PixelLayout::ABGR8 => [2, 1, 3, 0],
+        _ => return None,
+    })
+}
+
+fn encoder_planes(frame: &VideoFrame, src: &[BorderedPlane]) -> Result<Vec<ox::VideoPlane>> {
+    if let Some(indices) = gbra_indices(frame.layout) {
+        let width = frame.width as usize;
+        let h = frame.height as usize;
+        let mut planes = indices.map(|_| ox::VideoPlane {
+            stride: width * 2,
+            data: Vec::with_capacity(width * h * 2),
+        });
+        for y in 0..h {
+            let row = src[0]
+                .row(y)
+                .and_then(|r| r.get(..width * 4))
+                .ok_or_else(|| invalid("short packed color plane"))?;
+            for px in row.as_chunks::<4>().0 {
+                for (plane, i) in planes.iter_mut().zip(indices) {
+                    plane.data.extend_from_slice(&[px[i], 0]);
+                }
+            }
+        }
+        return Ok(planes.into());
+    }
+    let mut planes = Vec::with_capacity(src.len());
+    for (i, plane) in src.iter().enumerate() {
+        let (width, height) = frame
+            .layout
+            .plane_dims(frame.width, frame.height, i)
+            .ok_or_else(|| invalid("missing plane geometry"))?;
+        let mut data = Vec::with_capacity(width * height);
+        for y in 0..height {
+            data.extend_from_slice(
+                plane
+                    .row(y)
+                    .and_then(|r| r.get(..width))
+                    .ok_or_else(|| invalid("short plane"))?,
+            );
+        }
+        planes.push(ox::VideoPlane {
+            stride: width,
+            data,
+        });
+    }
+    Ok(planes)
 }
 
 #[cfg(any(feature = "ffv1-encode", feature = "hevc-encode"))]
