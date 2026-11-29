@@ -200,6 +200,15 @@ impl MkvDemuxer {
             {
                 v.layout = l;
             }
+            if desc.packet_presence != Some(true)
+                && desc.codec_id == CodecId::Prores
+                && let StreamParams::Video(v) = &mut desc.params
+                && let Some((layout, color)) =
+                    wedeo_syntax::prores::picture_signal(packet.data.data(), desc.codec_tag)
+            {
+                v.layout = layout;
+                v.color = color;
+            }
             desc.packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
@@ -984,6 +993,12 @@ impl MkvDemuxer {
         };
 
         let mut desc = TrackDescriptor::new(track_id, codec_id, self.segment_time_base, params);
+        if codec_id == CodecId::Prores
+            && let StreamParams::Video(v) = &desc.params
+            && let Ok(tag) = <[u8; 4]>::try_from(v.extradata.as_slice())
+        {
+            desc.codec_tag = u32::from_be_bytes(tag);
+        }
         desc.disposition = disposition;
         desc.language = language_bcp47.or(language);
         if let Some(n) = name
@@ -1638,7 +1653,21 @@ impl MkvDemuxer {
             offset = next;
             let desc = &self.header.tracks[track_idx];
             let payload = &frame_payload[range];
-            let buffer = if desc.codec_id == CodecId::WavPack {
+            let buffer = if desc.codec_id == CodecId::Prores && payload.get(4..8) != Some(b"icpf") {
+                // Matroska permits slices without the QuickTime size and frame identifier.
+                let size = u32::try_from(payload.len())
+                    .ok()
+                    .and_then(|v| v.checked_add(8))
+                    .ok_or_else(|| Error::invalid_data("matroska/prores", "frame too large"))?;
+                let mut buf = Buffer::new(size as usize);
+                let bytes = buf
+                    .try_data_mut()
+                    .ok_or_else(|| Error::internal("matroska/prores", "shared packet"))?;
+                bytes[..4].copy_from_slice(&size.to_be_bytes());
+                bytes[4..8].copy_from_slice(b"icpf");
+                bytes[8..].copy_from_slice(payload);
+                buf
+            } else if desc.codec_id == CodecId::WavPack {
                 let audio = desc.params.audio().ok_or_else(|| {
                     Error::invalid_data("mkv/demuxer", "WavPack audio track expected")
                 })?;

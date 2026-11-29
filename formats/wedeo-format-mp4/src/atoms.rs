@@ -664,7 +664,9 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
 
 fn write_stsd(track: &TrackState) -> Vec<u8> {
     let entry = match track.codec_id {
-        CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9 => write_visual_entry(track),
+        CodecId::H264 | CodecId::Hevc | CodecId::Av1 | CodecId::Vp9 | CodecId::Prores => {
+            write_visual_entry(track)
+        }
         CodecId::Mp2 | CodecId::Mp3 if track.quicktime => {
             let tag = if track.codec_id == CodecId::Mp2 {
                 b".mp2"
@@ -775,9 +777,19 @@ fn write_stss(track: &TrackState) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 fn write_visual_entry(track: &TrackState) -> Vec<u8> {
+    let tag = track.codec_tag.to_be_bytes();
     let fourcc = match track.codec_id {
         CodecId::H264 => b"avc1",
         CodecId::Hevc => b"hvc1",
+        CodecId::Prores
+            if matches!(
+                &tag,
+                b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x"
+            ) =>
+        {
+            &tag
+        }
+        CodecId::Prores => b"apcn",
         CodecId::Av1 => b"av01",
         CodecId::Vp9 => b"vp09",
         _ => b"avc1",
@@ -799,6 +811,24 @@ fn write_visual_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&0x0018u16.to_be_bytes()); // depth = 24
     c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined
 
+    if track.crop != wedeo_core::CropRect::ZERO {
+        let crop = track.crop;
+        let (width, height) = crop.display_size(track.width, track.height);
+        let mut aperture = Vec::with_capacity(32);
+        for value in [
+            width as i32,
+            1,
+            height as i32,
+            1,
+            crop.left as i32 - crop.right as i32,
+            2,
+            crop.top as i32 - crop.bottom as i32,
+            2,
+        ] {
+            aperture.extend_from_slice(&value.to_be_bytes());
+        }
+        c.extend_from_slice(&mp4_box(b"clap", &aperture));
+    }
     if !track.extradata.is_empty() {
         match track.codec_id {
             CodecId::H264 => c.extend_from_slice(&mp4_box(b"avcC", &track.extradata)),

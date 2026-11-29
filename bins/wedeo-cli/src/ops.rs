@@ -2590,7 +2590,9 @@ fn build_transcode_graph(
                     dec_contract = dec_contract.with_display_matrix(m);
                 }
 
-                let (dst_w, dst_h) = req.size.unwrap_or((vp.width, vp.height));
+                let (dst_w, dst_h) = req
+                    .size
+                    .unwrap_or_else(|| vp.crop.display_size(vp.width, vp.height));
                 let dst_layout = req
                     .pixel_layout
                     .unwrap_or_else(|| compatible_video_encoder_layout(out_codec_id, vp.layout));

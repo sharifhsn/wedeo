@@ -768,8 +768,29 @@ pub struct StsdEntry {
     pub lpcm_flags: Option<u32>,
     pub color: Option<ColorDesc>,
     pub sar: Option<Rational>,
+    pub crop: wedeo_core::CropRect,
     pub side_data: Vec<SideData>,
     pub extradata: Vec<u8>,
+}
+
+// Pixel-centre arithmetic from FFmpeg's mov_read_clap. Truncate the two
+// endpoints independently; fractional offsets need not describe a centred crop.
+fn aperture_edges(coded: u16, n: i32, d: i32, offset: i32, offset_d: i32) -> Option<(u32, u32)> {
+    let size = i128::from(coded);
+    let n = i128::from(n);
+    let d = i128::from(d);
+    let od = i128::from(offset_d);
+    if size == 0 || n <= 0 || d <= 0 || od <= 0 || n > size * d {
+        return None;
+    }
+    let offset = 2 * i128::from(offset) * d;
+    let denom = 2 * d * od;
+    let left = ((size * d - n) * od + offset) / denom;
+    let last = (((size - 2) * d + n) * od + offset) / denom;
+    if left < 0 || last < left || last >= size {
+        return None;
+    }
+    Some((left as u32, (size - last - 1) as u32))
 }
 
 impl StsdEntry {
@@ -792,6 +813,7 @@ impl StsdEntry {
             lpcm_flags: None,
             color: None,
             sar: None,
+            crop: wedeo_core::CropRect::ZERO,
             side_data: Vec::new(),
             extradata: Vec::new(),
         }
@@ -919,6 +941,24 @@ fn parse_visual_sample_entry(
                                 .push(SideData::IccProfile(Buffer::from_slice(&icc)));
                         }
                     }
+                }
+            }
+            b"clap" if sub_payload >= 32 => {
+                let mut parts = [0i32; 8];
+                for value in &mut parts {
+                    *value = io.read_u32be().map_err(|e| Error::io("mov/clap", &e))? as i32;
+                }
+                if let Some((left, right)) =
+                    aperture_edges(entry.width, parts[0], parts[1], parts[4], parts[5])
+                    && let Some((top, bottom)) =
+                        aperture_edges(entry.height, parts[2], parts[3], parts[6], parts[7])
+                {
+                    entry.crop = wedeo_core::CropRect {
+                        left,
+                        right,
+                        top,
+                        bottom,
+                    };
                 }
             }
             b"pasp" if sub_payload >= 8 => {

@@ -202,6 +202,16 @@ wedeo ffmpeg -i camera.mp4 -an -c:v ffv1 lossless.mkv
 
 The normal CLI recognizes both native FFV1 Matroska tracks and FFmpeg's Video-for-Windows FFV1 tracks. It decodes the original sample precision, carries codec state across inter pictures, and verifies FFV1 slice CRCs when present. Qualified cases include versions 1 and 3, multi-slice pictures and alpha. Stream copy preserves the coded video for an independent decoder. Encoding with `-c:v ffv1` writes a new version-3 stream with slice CRCs, inter pictures and a keyframe every twelve pictures. Output retains the selected native planar precision, including alpha on supported formats.
 
+### Decode or repack a ProRes editing master
+
+```sh
+wedeo inspect --verify --picture-hash --json master.mov
+wedeo ffmpeg -i master.mov -an -c:v ffv1 lossless.mkv
+wedeo ffmpeg -i master.mov -c copy preserved.mkv
+```
+
+The CLI decodes the four ProRes 422 profiles and ProRes 4444 and XQ. It retains native precision and alpha and weaves field-coded pictures in display order. MOV and Matroska copies retain the ProRes profile tag. A QuickTime clean aperture is preserved on a container copy and applied to a picture transcode. Picture hashes describe the complete decoded sample planes before the container crop.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

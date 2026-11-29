@@ -1,13 +1,15 @@
 //! Opt-in qualification of Rust picture decoders, independent of registry selection.
-//! Emit one hash per tightly packed fixed-size I420 picture, in presentation order.
+//! Emit one hash per tightly packed fixed-size picture, in presentation order.
+use std::io::Write;
 use std::path::Path;
+use wedeo::PixelLayout;
 
 use oxideav_core as ox;
 use sha2::{Digest, Sha256};
 use wedeo::core::traits::DemuxItem;
 use wedeo::{CodecId, Error, ErrorPolicy, FileSource, RecvStatus, Registry, Result, StreamParams};
 
-const USAGE: &str = "Usage: wedeo codec-trial <yuv420p|yuv420p10le> <file>\nPrints one SHA-256 and decoder PTS per picture, then EOS and frame count.";
+const USAGE: &str = "Usage: wedeo codec-trial [--raw] <pixel-format> <file>\nPrints one SHA-256 and decoder PTS per picture, then EOS and frame count. --raw writes only the native plane bytes to stdout.";
 
 fn invalid(detail: impl ToString) -> Error {
     Error::invalid_data("codec-trial", detail.to_string())
@@ -18,12 +20,19 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    let (raw, args) = match args.split_first() {
+        Some((flag, rest)) if flag == "--raw" => (true, rest),
+        _ => (false, args),
+    };
     let [layout, path] = args else {
         return Err(Error::invalid_argument("codec-trial", USAGE));
     };
-    let sample_bytes = match layout.as_str() {
-        "yuv420p" => 1usize,
-        "yuv420p10le" => 2,
+    let (wl, ol) = match layout.as_str() {
+        "yuv420p" => (PixelLayout::YUV420P, ox::PixelFormat::Yuv420P),
+        "yuv420p10le" => (PixelLayout::YUV420P10LE, ox::PixelFormat::Yuv420P10Le),
+        "yuv422p10le" => (PixelLayout::YUV422P10LE, ox::PixelFormat::Yuv422P10Le),
+        "yuv444p12le" => (PixelLayout::YUV444P12LE, ox::PixelFormat::Yuv444P12Le),
+        "yuva444p12le" => (PixelLayout::YUVA444P12LE, ox::PixelFormat::Yuva444P12Le),
         _ => return Err(Error::invalid_argument("codec-trial", USAGE)),
     };
     let mut demux = wedeo::open_demuxer(
@@ -54,10 +63,14 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
     params.extradata.clone_from(&video.extradata);
     params.limits.max_pixels_per_frame = 32 * 1024 * 1024;
     let mut decoder = match track.codec_id {
+        CodecId::Prores => {
+            params.pixel_format = Some(ol);
+            oxideav_prores::decoder::make_decoder(&params)
+        }
         CodecId::Vp8 => oxideav_vp8::decoder::make_decoder(&params),
         CodecId::Vp9 => oxideav_vp9::make_decoder(&params),
         CodecId::Hevc => oxideav_h265::make_decoder(&params),
-        _ => return Err(invalid("trial supports VP8, VP9 and HEVC")),
+        _ => return Err(invalid("trial supports VP8, VP9, HEVC and ProRes")),
     }
     .map_err(invalid)?;
     // MOV stores timestamps in media time. Apply the track's presentation edit
@@ -68,7 +81,9 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
     if !track.edit_list.is_empty() && track.single_media_edit().is_none() {
         return Err(invalid("trial does not support complex edit lists"));
     }
-    println!("TIME_BASE {}/{}", track.time_base.num, track.time_base.den);
+    if !raw {
+        println!("TIME_BASE {}/{}", track.time_base.num, track.time_base.den);
+    }
     let mut count = 0u64;
     loop {
         let eof = match DemuxItem::next_packet(&mut *demux)? {
@@ -99,34 +114,41 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
             match decoder.receive_frame() {
                 Ok(ox::Frame::Video(pic)) => {
                     let planes = pic.image_planes();
-                    if planes.len() != 3 {
-                        return Err(invalid("expected three image planes"));
+                    if planes.len() != wl.plane_count() {
+                        return Err(invalid("unexpected plane count"));
                     }
                     let mut hash = Sha256::new();
                     for (idx, plane) in planes.iter().enumerate() {
-                        let (width, height) = if idx == 0 {
-                            (w, h)
-                        } else {
-                            (w.div_ceil(2), h.div_ceil(2))
-                        };
-                        if plane.stride != width * sample_bytes
-                            || plane.data.len() != height * plane.stride
-                        {
+                        let (width, height) = wl
+                            .plane_dims(video.width, video.height, idx)
+                            .ok_or_else(|| invalid("invalid plane index"))?;
+                        if plane.stride != width || plane.data.len() != height * width {
                             return Err(invalid("plane size differs from the fixed trial layout"));
                         }
-                        hash.update(&plane.data);
+                        if raw {
+                            std::io::stdout()
+                                .lock()
+                                .write_all(&plane.data)
+                                .map_err(invalid)?;
+                        } else {
+                            hash.update(&plane.data);
+                        }
                     }
-                    println!(
-                        "{:x} {}",
-                        hash.finalize(),
-                        pic.pts.map_or_else(|| "N/A".into(), |n| n.to_string())
-                    );
+                    if !raw {
+                        println!(
+                            "{:x} {}",
+                            hash.finalize(),
+                            pic.pts.map_or_else(|| "N/A".into(), |n| n.to_string())
+                        );
+                    }
                     count += 1;
                 }
                 Ok(_) => return Err(invalid("unexpected media kind")),
                 Err(ox::Error::NeedMore) if !eof => break,
                 Err(ox::Error::Eof) if eof && count > 0 => {
-                    println!("EOS {count}");
+                    if !raw {
+                        println!("EOS {count}");
+                    }
                     return Ok(());
                 }
                 Err(e) => return Err(invalid(e)),

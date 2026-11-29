@@ -24,6 +24,8 @@ pub struct TrackState {
     pub quicktime: bool,
     pub track_id: TrackId,
     pub codec_id: CodecId,
+    pub codec_tag: u32,
+    pub crop: wedeo_core::CropRect,
     pub media_type: MediaType,
     pub enabled: bool,
     pub alternate_group: u16,
@@ -633,7 +635,8 @@ impl Mp4Muxer {
                 ));
             }
             if !(is_supported_codec(desc.codec_id)
-                || self.quicktime && (ima4 || wav_adpcm.is_some()))
+                || self.quicktime
+                    && (ima4 || wav_adpcm.is_some() || desc.codec_id == CodecId::Prores))
             {
                 return Err(Error::unsupported(
                     "mp4/muxer",
@@ -775,6 +778,11 @@ impl Mp4Muxer {
                 quicktime: self.quicktime,
                 track_id: desc.id,
                 codec_id: desc.codec_id,
+                codec_tag: desc.codec_tag,
+                crop: desc
+                    .params
+                    .video()
+                    .map_or(wedeo_core::CropRect::ZERO, |v| v.crop),
                 wav_adpcm,
                 media_type,
                 enabled,

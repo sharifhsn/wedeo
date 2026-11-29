@@ -324,7 +324,7 @@ struct Mp4TrackState {
     vorbis: Option<wedeo_syntax::vorbis::PacketClock>,
     sequence: Option<std::sync::Arc<AudioSequence>>,
     present_sequence: bool,
-    probe_audio: bool,
+    probe_coded_params: bool,
     sample_entry_rate: u32,
     last_edit_tts: Option<u32>,
     audio_edit_end: Option<i64>,
@@ -512,8 +512,10 @@ impl Mp4Demuxer {
             let linear_pcm_width = map_audio_codec(stsd)
                 .and_then(|(codec, _)| crate::muxer::pcm_bytes(codec, stsd.channel_count))
                 .filter(|&width| {
-                    width == tps.fixed_sample_size
-                        && width != 0
+                    // MOV PCM may declare one byte per sample even for multibyte
+                    // interleaved sound. FFmpeg uses the codec frame size as a floor.
+                    tps.fixed_sample_size != 0
+                        && tps.fixed_sample_size <= width
                         && tps.ctts.is_empty()
                         && matches!(tps.stts.as_slice(), [(_, 1)])
                 });
@@ -536,8 +538,8 @@ impl Mp4Demuxer {
                     block.frames_per_block() as u32,
                     block.block_bytes() as u32,
                 )?
-            } else if linear_pcm_width.is_some() {
-                audio_chunk_index(tps, 1, tps.fixed_sample_size)?
+            } else if let Some(width) = linear_pcm_width {
+                audio_chunk_index(tps, 1, width)?
             } else {
                 build_sample_index(
                     &tps.stts,
@@ -578,6 +580,7 @@ impl Mp4Demuxer {
                         PixelLayout::YUV420P
                     },
                 );
+                vp.crop = stsd.crop;
                 vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
                 vp.sar = stsd.sar.unwrap_or_else(|| Rational::new(1, 1));
                 vp.display_matrix = tps.display_matrix;
@@ -798,12 +801,13 @@ impl Mp4Demuxer {
                     && !samples.is_empty()
                     && samples.len() + 1 == stored_count
             });
-            let probe_audio = matches!(desc.codec_id, CodecId::Mp2 | CodecId::Mp3)
-                || desc.codec_id == CodecId::Aac
-                    && desc
-                        .params
-                        .audio()
-                        .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
+            let probe_coded_params =
+                matches!(desc.codec_id, CodecId::Prores | CodecId::Mp2 | CodecId::Mp3)
+                    || desc.codec_id == CodecId::Aac
+                        && desc
+                            .params
+                            .audio()
+                            .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
             let audio_edit_end = if !is_fragmented
                 && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2)
             {
@@ -846,7 +850,7 @@ impl Mp4Demuxer {
                 vorbis,
                 sequence: sequence.map(std::sync::Arc::new),
                 present_sequence,
-                probe_audio,
+                probe_coded_params,
                 sample_entry_rate: stsd.sample_rate,
                 last_edit_tts,
                 audio_edit_end,
@@ -937,7 +941,7 @@ impl Mp4Demuxer {
             trex_defaults,
             eof: false,
         };
-        demuxer.probe_audio_tracks()?;
+        demuxer.probe_coded_params_tracks()?;
         if is_fragmented {
             for (desc, track) in demuxer.header.tracks.iter_mut().zip(&demuxer.tracks) {
                 if desc.indexed_gapless().is_none()
@@ -950,8 +954,8 @@ impl Mp4Demuxer {
         Ok(demuxer)
     }
 
-    fn probe_audio_tracks(&mut self) -> Result<()> {
-        if !self.is_fragmented && !self.tracks.iter().any(|t| t.probe_audio) {
+    fn probe_coded_params_tracks(&mut self) -> Result<()> {
+        if !self.is_fragmented && !self.tracks.iter().any(|t| t.probe_coded_params) {
             return Ok(());
         }
         if self.io.is_seekable() && !self.is_fragmented {
@@ -959,17 +963,22 @@ impl Mp4Demuxer {
             // Read just one indexed access unit per ambiguous audio track.
             let original = self.io.tell();
             for (desc, track) in self.header.tracks.iter_mut().zip(&mut self.tracks) {
-                if track.probe_audio
+                if track.probe_coded_params
                     && let Some(first) = track.samples.first()
-                    && first.size <= 65536
+                    && (first.size <= 65536 || desc.codec_id == CodecId::Prores)
                 {
-                    let mut data = vec![0; first.size as usize];
+                    let bytes = if desc.codec_id == CodecId::Prores {
+                        first.size.min(28)
+                    } else {
+                        first.size
+                    };
+                    let mut data = vec![0; bytes as usize];
                     if self.io.seek_abs(first.offset).is_ok()
                         && self.io.read_exact_bytes(&mut data).is_ok()
                     {
-                        refine_audio(desc, &data)?;
+                        refine_coded_params(desc, &data)?;
                     }
-                    track.probe_audio = false;
+                    track.probe_coded_params = false;
                 }
             }
             self.io
@@ -978,7 +987,7 @@ impl Mp4Demuxer {
         } else {
             let mut replay = VecDeque::new();
             let mut bytes = 0;
-            while (self.tracks.iter().any(|t| t.probe_audio)
+            while (self.tracks.iter().any(|t| t.probe_coded_params)
                 || self.is_fragmented && self.header.tracks.iter().any(|t| t.start_time.is_none()))
                 && replay.len() < 128
                 && bytes < 8 * 1024 * 1024
@@ -1377,8 +1386,8 @@ impl Mp4Demuxer {
             }
 
             let track = &mut self.tracks[track_idx];
-            if track.probe_audio {
-                refine_audio(&mut self.header.tracks[track_idx], &data)?;
+            if track.probe_coded_params {
+                refine_coded_params(&mut self.header.tracks[track_idx], &data)?;
                 if self.is_fragmented
                     && self.header.tracks[track_idx].indexed_gapless().is_none()
                     && self
@@ -1392,7 +1401,7 @@ impl Mp4Demuxer {
                 {
                     gapless::apply_declared(&mut self.header.tracks[track_idx], value);
                 }
-                track.probe_audio = false;
+                track.probe_coded_params = false;
             }
             track.current_sample += 1;
             track.last_dts = Some(sample.dts);
@@ -1970,14 +1979,24 @@ fn map_video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
         b"vp09" => Some(CodecId::Vp9),
         b"vp08" => Some(CodecId::Vp8),
         b"mp4v" => Some(CodecId::Mpeg4),
-        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" => Some(CodecId::Prores),
+        b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Some(CodecId::Prores),
         _ => None,
     }
 }
 
 // ISO BMFF object types 0x69 and 0x6b describe MPEG audio, including
 // both Layer II and III. The access unit carries the actual layer and layout.
-fn refine_audio(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
+fn refine_coded_params(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
+    if let StreamParams::Video(v) = &mut desc.params {
+        if desc.codec_id == CodecId::Prores
+            && let Some((layout, color)) =
+                wedeo_syntax::prores::picture_signal(data, desc.codec_tag)
+        {
+            v.layout = layout;
+            v.color = color;
+        }
+        return Ok(());
+    }
     let StreamParams::Audio(a) = &mut desc.params else {
         return Ok(());
     };

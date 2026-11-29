@@ -21,6 +21,8 @@ mod hevc_annexb;
 mod hevc_decode;
 #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
 mod lossless_encode;
+#[cfg(feature = "prores")]
+mod prores;
 mod reader;
 #[cfg(feature = "vp8")]
 mod vp8;
@@ -275,6 +277,9 @@ pub fn native_registry() -> Registry {
     reg.register_decoder(std::sync::Arc::new(ffv1_decode::Factory));
     #[cfg(feature = "ffv1-encode")]
     reg.register_encoder(std::sync::Arc::new(lossless_encode::Factory::Ffv1));
+
+    #[cfg(feature = "prores")]
+    reg.register_decoder(std::sync::Arc::new(prores::Factory));
 
     // Native codecs.
     #[cfg(feature = "pcm")]

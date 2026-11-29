@@ -417,7 +417,12 @@ impl Muxer for MkvMuxer {
                             "video track width and height must be non-zero",
                         ));
                     }
-                    let codec_private = normalize_video_extradata(track.codec_id, &v.extradata)?;
+                    let codec_private = if track.codec_id == CodecId::Prores && track.codec_tag != 0
+                    {
+                        track.codec_tag.to_be_bytes().to_vec()
+                    } else {
+                        normalize_video_extradata(track.codec_id, &v.extradata)?
+                    };
                     if !codec_private.is_empty() {
                         write_bytes_element(&mut entry, CODEC_PRIVATE, &codec_private);
                     }
