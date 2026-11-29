@@ -21,7 +21,7 @@ members = [
     "bins/wedeo-cli",
     "tests/wedeo-oracle",
 ]
-exclude = ["bins/wedeo-wasm", "vendor/rusty_aac", "vendor/opus1"]
+exclude = ["bins/wedeo-wasm", "vendor/rusty_aac", "vendor/opus1", "vendor/rust_h265"]
 resolver = "3"
 
 [profile.wasm-release]
@@ -73,6 +73,5 @@ wedeo-rav1e = { path = "adapters/wedeo-rav1e", version = "0.3.1" }
 wedeo-symphonia = { path = "adapters/wedeo-symphonia", version = "0.3.1" }
 
 [patch.crates-io]
-rust_h265 = { path = "vendor/rust_h265" }
 veloster-mpeg2v = { path = "vendor/veloster-mpeg2v" }
 opus1 = { path = "vendor/opus1" }
