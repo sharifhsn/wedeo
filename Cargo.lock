@@ -1720,6 +1720,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-mpeg12video"
+version = "0.0.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "200b1423600b8346ea96c2c2b7ee2a5a04094763dd64e92b943627288af60580"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-prores"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2756,6 +2765,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
+name = "veloster-mpeg2v"
+version = "0.1.10"
+dependencies = [
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2869,6 +2885,7 @@ dependencies = [
  "oxideav-vp9",
  "png",
  "rust_h265",
+ "veloster-mpeg2v",
  "wedeo-audio-ops",
  "wedeo-codec-h264",
  "wedeo-codec-pcm",
@@ -2903,6 +2920,7 @@ dependencies = [
  "image",
  "oxideav-core",
  "oxideav-h265",
+ "oxideav-mpeg12video",
  "oxideav-prores",
  "oxideav-vp8",
  "oxideav-vp9",

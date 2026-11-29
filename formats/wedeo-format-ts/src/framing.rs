@@ -30,6 +30,8 @@ impl Framer {
             0x81 => Box::new(crate::dolby::Dolby::new(CodecId::Ac3)),
             0x87 => Box::new(crate::dolby::Dolby::new(CodecId::Eac3)),
             3 | 4 => Box::new(crate::mpa::MpegAudio::default()),
+            1 => Box::new(wedeo_syntax::mpeg12::Elementary::<false>::default()),
+            2 => Box::new(wedeo_syntax::mpeg12::Elementary::<true>::default()),
             0x1b => Box::new(H264AnnexBFramer::new()),
             0x11 => Box::new(LoasFramer::default()),
             _ => {
@@ -52,6 +54,42 @@ impl Framer {
         desc: &mut TrackDescriptor,
         eof: bool,
     ) -> Result<Option<Unit>> {
+        if matches!(desc.codec_id, CodecId::Mpeg1video | CodecId::Mpeg2video) {
+            if b.is_empty() {
+                return Ok(None);
+            }
+            if b.len() > 32 * 1024 * 1024 {
+                return Err(bad("MPEG video access unit exceeds 32 MiB"));
+            }
+            return match self.inner.next_unit(b, eof)? {
+                FrameStep::NeedMore => Ok(None),
+                FrameStep::Skip(_) => Err(bad("invalid MPEG video access unit")),
+                FrameStep::Emit {
+                    range,
+                    consume,
+                    is_key,
+                    params,
+                } => {
+                    let info = params.unwrap_or_default();
+                    if let Some(codec) = wedeo_syntax::mpeg12::coded_codec(&b[range.clone()]) {
+                        desc.codec_id = codec;
+                    }
+                    if let Some(p) = info.stream_params {
+                        desc.params = p;
+                    }
+                    let mut packet = Packet::new(Buffer::from_slice(&b[range]), desc.id, CLOCK);
+                    if is_key {
+                        packet.flags.insert(PacketFlags::KEY);
+                    }
+                    Ok(Some(Unit {
+                        size: consume,
+                        packet,
+                        ticks: info.duration.unwrap_or(0),
+                        time_base: self.inner.default_time_base(),
+                    }))
+                }
+            };
+        }
         if desc.codec_id == CodecId::H264 {
             self.video(b, desc, eof)
         } else {

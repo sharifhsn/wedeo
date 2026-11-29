@@ -166,7 +166,7 @@ impl PesStream {
         out: &mut VecDeque<Packet>,
     ) -> Result<()> {
         if start {
-            self.finish_pes(desc, out)?;
+            self.finish_pes(desc, out, false)?;
             self.pes_pos = Some(pos);
         }
         if self.pes_pos.is_none() {
@@ -179,7 +179,7 @@ impl PesStream {
         if self.pes.len() >= 6 {
             let len = usize::from(u16::from_be_bytes([self.pes[4], self.pes[5]]));
             if len != 0 && self.pes.len() >= 6 + len {
-                self.finish_pes(desc, out)?;
+                self.finish_pes(desc, out, false)?;
             }
         }
         Ok(())
@@ -190,14 +190,19 @@ impl PesStream {
         desc: &mut TrackDescriptor,
         out: &mut VecDeque<Packet>,
     ) -> Result<()> {
-        self.finish(desc, out)?;
+        self.finish(desc, out, ErrorPolicy::Strict)?;
         self.anchors.clear();
         self.pts = None;
         self.dts = None;
         Ok(())
     }
 
-    fn finish_pes(&mut self, desc: &mut TrackDescriptor, out: &mut VecDeque<Packet>) -> Result<()> {
+    fn finish_pes(
+        &mut self,
+        desc: &mut TrackDescriptor,
+        out: &mut VecDeque<Packet>,
+        partial_tail: bool,
+    ) -> Result<()> {
         let Some(position) = self.pes_pos.take() else {
             return Ok(());
         };
@@ -206,7 +211,13 @@ impl PesStream {
             return Err(bad("short PES header"));
         }
         let len = usize::from(u16::from_be_bytes([data[4], data[5]]));
-        let used = if len == 0 { data.len() } else { len + 6 };
+        let used = if len == 0 {
+            data.len()
+        } else if partial_tail {
+            (len + 6).min(data.len())
+        } else {
+            len + 6
+        };
         if used > data.len() || data[used..].iter().any(|&b| b != 0xff) {
             return Err(bad("PES length mismatch"));
         }
@@ -238,7 +249,7 @@ impl PesStream {
         let mut consumed = 0;
         while self.es.len() - consumed >= 3 {
             let b = &self.es[consumed..];
-            let video = self.stream.kind == 0x1b;
+            let video = matches!(self.stream.codec_kind, 1 | 2 | 0x1b);
             let Some(Unit {
                 size,
                 packet: mut pkt,
@@ -314,12 +325,23 @@ impl PesStream {
         self.offset += consumed as u64;
         Ok(())
     }
-    pub fn finish(&mut self, desc: &mut TrackDescriptor, out: &mut VecDeque<Packet>) -> Result<()> {
-        self.finish_pes(desc, out)?;
+    pub fn finish(
+        &mut self,
+        desc: &mut TrackDescriptor,
+        out: &mut VecDeque<Packet>,
+        policy: ErrorPolicy,
+    ) -> Result<bool> {
+        let partial = self
+            .pes
+            .get(4..6)
+            .is_some_and(|n| usize::from(u16::from_be_bytes([n[0], n[1]])) + 6 > self.pes.len());
+        // In a recording cut mid-PES, complete pictures can still precede the last
+        // partial one. Preserve them on resilient playback and flag physical damage.
+        self.finish_pes(desc, out, partial && policy == ErrorPolicy::Resilient)?;
         self.drain(desc, out, true)?;
         if !self.es.is_empty() {
             return Err(bad("incomplete elementary frame at transport EOF"));
         }
-        Ok(())
+        Ok(partial)
     }
 }

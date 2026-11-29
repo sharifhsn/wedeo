@@ -78,7 +78,7 @@ pub fn create(sink: Box<dyn ByteSink>, options: &[(String, String)]) -> Result<B
 impl Writer {
     fn emit(&mut self, i: usize, data: &[u8], pts: i64, dts: i64, key: bool) -> Result<()> {
         let s = &mut self.streams[i];
-        let video = s.kind == 0x1b;
+        let video = matches!(s.kind, 1 | 2 | 0x1b);
         let pcr = dts
             .checked_sub(self.opts.delay)
             .and_then(|v| v.checked_mul(300))
@@ -303,7 +303,7 @@ impl Muxer for Writer {
         let dts = supplied_dts
             .unwrap_or_else(|| rescale_q(s.next, Rational::new(1, s.rate.max(1) as i32), CLOCK));
         let raw_pts = ts(p.pts)?.unwrap_or(dts);
-        if s.kind == 0x1b && supplied_dts.is_none() {
+        if matches!(s.kind, 1 | 2 | 0x1b) && supplied_dts.is_none() {
             return Err(unsupported("untimed AVC transport copy"));
         }
         let bias = *self
@@ -340,7 +340,7 @@ impl Muxer for Writer {
         s.next = s.next.saturating_add(duration);
         let data = s.framer.frame(p)?;
         let key = p.flags.contains(PacketFlags::KEY);
-        let video = s.kind == 0x1b;
+        let video = matches!(s.kind, 1 | 2 | 0x1b);
         if data.is_empty() {
             return Ok(());
         }

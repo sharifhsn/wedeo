@@ -67,10 +67,15 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
             params.pixel_format = Some(ol);
             oxideav_prores::decoder::make_decoder(&params)
         }
+        CodecId::Mpeg1video | CodecId::Mpeg2video => oxideav_mpeg12video::make_decoder(&params),
         CodecId::Vp8 => oxideav_vp8::decoder::make_decoder(&params),
         CodecId::Vp9 => oxideav_vp9::make_decoder(&params),
         CodecId::Hevc => oxideav_h265::make_decoder(&params),
-        _ => return Err(invalid("trial supports VP8, VP9, HEVC and ProRes")),
+        _ => {
+            return Err(invalid(
+                "trial supports MPEG-1/2, VP8, VP9, HEVC and ProRes",
+            ));
+        }
     }
     .map_err(invalid)?;
     // MOV stores timestamps in media time. Apply the track's presentation edit

@@ -73,4 +73,5 @@ wedeo-rav1e = { path = "adapters/wedeo-rav1e", version = "0.3.1" }
 wedeo-symphonia = { path = "adapters/wedeo-symphonia", version = "0.3.1" }
 
 [patch.crates-io]
+veloster-mpeg2v = { path = "vendor/veloster-mpeg2v" }
 opus1 = { path = "vendor/opus1" }

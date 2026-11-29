@@ -209,6 +209,12 @@ impl MkvDemuxer {
                 v.layout = layout;
                 v.color = color;
             }
+            if desc.packet_presence != Some(true)
+                && matches!(desc.codec_id, CodecId::Mpeg1video | CodecId::Mpeg2video)
+                && let StreamParams::Video(v) = &mut desc.params
+            {
+                wedeo_syntax::mpeg12::SequenceSignal::refine(v, packet.data.data());
+            }
             desc.packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];

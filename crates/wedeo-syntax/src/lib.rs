@@ -18,6 +18,7 @@ pub mod alac;
 pub mod apple_channels;
 #[cfg(feature = "flac")]
 pub mod flac;
+pub mod mpeg12;
 pub mod prores;
 pub mod raw;
 #[cfg(feature = "wavpack")]

@@ -212,6 +212,16 @@ wedeo ffmpeg -i master.mov -c copy preserved.mkv
 
 The CLI decodes the four ProRes 422 profiles and ProRes 4444 and XQ. It retains native precision and alpha and weaves field-coded pictures in display order. MOV and Matroska copies retain the ProRes profile tag. A QuickTime clean aperture is preserved on a container copy and applied to a picture transcode. Picture hashes describe the complete decoded sample planes before the container crop.
 
+### Decode MPEG-1/2 video or copy a broadcast stream
+
+```sh
+wedeo inspect --verify --picture-hash --json recording.m2v
+wedeo ffmpeg -copyts -i broadcast.ts -an -c:v ffv1 broadcast.mkv
+wedeo ffmpeg -copyts -i broadcast.ts -map 0 -c copy -mpegts_copyts 1 -muxdelay 0 copy.ts
+```
+
+The CLI decodes MPEG-1 and MPEG-2 elementary streams, Matroska video tracks and MPEG transport streams. Reconstructed I/P/B pictures retain the timestamp associated with each coded picture, including when display order differs from packet order. The decoder supports 8-bit 4:2:0 and 4:2:2. Source streams with no clock retain unknown PTS. Program streams (`.mpg` or `.vob`) are a separate container.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

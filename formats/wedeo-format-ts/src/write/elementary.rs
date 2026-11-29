@@ -26,6 +26,7 @@ pub(super) enum Framer {
     Aac(Aac),
     Avc(Option<h264::AvcDecoderConfig>),
     MpegAudio(CodecId),
+    MpegVideo(Vec<u8>),
     Dolby(CodecId),
 }
 pub(super) struct Aac {
@@ -48,6 +49,16 @@ impl Framer {
                 Ok((
                     Self::Aac(Aac { writer, frame }),
                     if latm { 0x11 } else { 0x0f },
+                ))
+            }
+            CodecId::Mpeg1video | CodecId::Mpeg2video => {
+                let v = t
+                    .params
+                    .video()
+                    .ok_or_else(|| bad("invalid MPEG video track"))?;
+                Ok((
+                    Self::MpegVideo(v.extradata.clone()),
+                    2, // FFmpeg signals both MPEG video codecs with PMT stream_type 2.
                 ))
             }
             CodecId::H264 => {
@@ -88,6 +99,25 @@ impl Framer {
     pub fn frame(&mut self, p: &Packet) -> Result<Vec<u8>> {
         match self {
             Self::Dolby(codec) => crate::dolby::canonical(*codec, p.data.data()),
+            Self::MpegVideo(config) => {
+                let data = p.data.data();
+                let mut picture = false;
+                let mut sequence = false;
+                for (_, unit) in wedeo_syntax::mpeg12::units(data) {
+                    picture |= unit[0] == 0;
+                    sequence |= unit[0] == 0xb3;
+                }
+                if !picture {
+                    return Err(bad("missing MPEG picture start code"));
+                }
+                if !sequence && !config.is_empty() && p.flags.contains(PacketFlags::KEY) {
+                    let mut payload = config.clone();
+                    payload.extend_from_slice(data);
+                    Ok(payload)
+                } else {
+                    Ok(data.to_vec())
+                }
+            }
             Self::MpegAudio(codec) => {
                 let data = p.data.data();
                 let mut remaining = data;

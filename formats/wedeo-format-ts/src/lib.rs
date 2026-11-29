@@ -57,15 +57,20 @@ impl DemuxerFactory for Factory {
     fn probe(&self, b: &[u8], _: Option<&str>) -> u8 {
         if Layout::detect(b).is_some() { 100 } else { 0 }
     }
-    fn open_for_probe(&self, s: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::open(s, true)?))
+    fn open_for_probe(
+        &self,
+        s: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+    ) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Reader::open(s, true, policy)?))
     }
-    fn open(&self, s: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Reader::open(s, false)?))
+    fn open(&self, s: Box<dyn ByteSource>, policy: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+        Ok(Box::new(Reader::open(s, false, policy)?))
     }
 }
 
 struct Reader {
+    policy: ErrorPolicy,
     source: BufByteSource,
     prefix: Cursor<Vec<u8>>,
     layout: Layout,
@@ -87,13 +92,14 @@ struct Reader {
     seek_targets: BTreeMap<u32, SeekTarget>,
 }
 impl Reader {
-    fn open(source: Box<dyn ByteSource>, report: bool) -> Result<Self> {
+    fn open(source: Box<dyn ByteSource>, report: bool, policy: ErrorPolicy) -> Result<Self> {
         let mut source = BufByteSource::new(source);
         let mut prefix = vec![0; 412];
         source.read_exact(&mut prefix).map_err(io_error)?;
         let layout = Layout::detect(&prefix)
             .ok_or_else(|| bad("expected aligned 188, 192 or 204-byte TS packets"))?;
         let mut r = Self {
+            policy,
             source,
             prefix: Cursor::new(prefix),
             layout,
@@ -145,7 +151,7 @@ impl Reader {
             && self
                 .tracks
                 .iter()
-                .any(|t| t.stream.kind != 0x1b && t.batches_seen < 2)
+                .any(|t| !matches!(t.stream.codec_kind, 1 | 2 | 0x1b) && t.batches_seen < 2)
         {
             self.step()?;
         }
@@ -153,7 +159,7 @@ impl Reader {
         for packet in &mut self.queue {
             let i = self.indices[&(packet.track_id.0 as u16)];
             let track = &self.tracks[i];
-            if track.stream.kind == 0x1b {
+            if matches!(track.stream.codec_kind, 1 | 2 | 0x1b) {
                 continue;
             }
             let (count, pts, dts) = &mut state[i];
@@ -281,6 +287,11 @@ impl Reader {
             && self.programs.keys().all(|k| self.maps.contains_key(k))
             && self.header.tracks.iter().all(|t| match &t.params {
                 StreamParams::Audio(a) => a.sample_rate > 0 && a.channel_layout.nb_channels > 0,
+                StreamParams::Video(v)
+                    if matches!(t.codec_id, CodecId::Mpeg1video | CodecId::Mpeg2video) =>
+                {
+                    v.width > 0 && v.height > 0
+                }
                 StreamParams::Video(v) => !v.extradata.is_empty(),
                 _ => false,
             })
@@ -337,19 +348,46 @@ impl Reader {
     fn step(&mut self) -> Result<()> {
         let mut raw = [0u8; 204];
         let mut input = (&mut self.prefix).chain(&mut self.source);
-        if input.read(&mut raw[..1]).map_err(io_error)? == 0 {
+        let mut used = 0;
+        while used < self.layout.stride {
+            match input.read(&mut raw[used..self.layout.stride]) {
+                Ok(0) => break,
+                Ok(n) => used += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_error(e)),
+            }
+        }
+        if used < self.layout.stride {
+            if used != 0 {
+                if self.policy == ErrorPolicy::Strict {
+                    return Err(bad("truncated transport packet at EOF"));
+                }
+                self.health.dropped_bytes = self.health.dropped_bytes.saturating_add(used as u64);
+                self.health.record(HealthEvent {
+                    track: TrackId(0),
+                    pts: Timestamp::NONE,
+                    byte_offset: Some(self.pos),
+                    kind: HealthIssue::TruncatedPacket,
+                    detail: "truncated transport packet at EOF",
+                });
+            }
             if !self.pat.complete || self.sections.values().any(psi::Sections::unfinished) {
                 return Err(bad("incomplete PAT/PMT section at EOF"));
             }
             for (a, t) in self.tracks.iter_mut().zip(&mut self.header.tracks) {
-                a.finish(t, &mut self.queue)?;
+                if a.finish(t, &mut self.queue, self.policy)? {
+                    self.health.record(HealthEvent {
+                        track: t.id,
+                        pts: Timestamp::NONE,
+                        byte_offset: Some(self.pos),
+                        kind: HealthIssue::TruncatedPacket,
+                        detail: "incomplete final transport PES",
+                    });
+                }
             }
             self.eof = true;
             return Ok(());
         }
-        input
-            .read_exact(&mut raw[1..self.layout.stride])
-            .map_err(io_error)?;
         let pos = if self.report {
             // avio_tell after reading 188 bytes minus the physical packet stride.
             self.pos

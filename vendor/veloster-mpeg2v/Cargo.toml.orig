@@ -1,0 +1,22 @@
+[package]
+name = "veloster-mpeg2v"
+description = "Pure-Rust MPEG-2 Video elementary stream parser and sequence header probe (ISO/IEC 13818-2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+[lints]
+workspace = true
+
+[features]
+default = ["threads"]
+threads = ["dep:rayon"]
+
+[dependencies]
+thiserror = { workspace = true }
+rayon = { workspace = true, optional = true }

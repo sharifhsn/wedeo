@@ -24,6 +24,7 @@ au = ["dep:wedeo-format-wav"]
 h264 = ["dep:wedeo-codec-h264", "syntax"]
 hevc-decode = ["syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-core", "dep:oxideav-h265"]
 vp9-high-depth = ["vp9", "wedeo-codec-vp9/high-depth"]
+mpeg12 = ["syntax", "dep:veloster-mpeg2v"]
 prores = ["syntax", "dep:oxideav-prores"]
 ffv1-encode = ["dep:oxideav-core", "dep:oxideav-ffv1"]
 ffv1-decode = ["syntax", "wedeo-syntax/ffv1", "dep:oxideav-core", "dep:oxideav-ffv1", "wedeo-format-mkv?/ffv1"]
@@ -41,6 +42,7 @@ rav1d = ["dep:wedeo-rav1d"]
 png = ["dep:png"]
 
 [dependencies]
+veloster-mpeg2v = { version="=0.1.10", optional=true, default-features=false }
 oxideav-prores = { version="=0.1.1", optional=true }
 oxideav-ffv1 = { version = "=0.0.11", optional = true }
 rust_h265 = { version = "=0.4.1", optional = true }

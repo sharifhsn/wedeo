@@ -21,6 +21,8 @@ mod hevc_annexb;
 mod hevc_decode;
 #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
 mod lossless_encode;
+#[cfg(feature = "mpeg12")]
+mod mpeg12_decode;
 #[cfg(feature = "prores")]
 mod prores;
 mod reader;
@@ -177,6 +179,30 @@ mod raw_demuxers {
 
     pub(crate) fn register_raw_demuxers(reg: &mut Registry) {
         reg.register_muxer(Arc::new(wedeo_syntax::aac::AdtsMuxerFactory));
+        #[cfg(feature = "mpeg12")]
+        {
+            use wedeo_syntax::mpeg12::Elementary;
+            static MPEG1: DemuxerDescriptor = DemuxerDescriptor {
+                name: "mpeg1video",
+                long_name: "MPEG-1 elementary video",
+                extensions: &["m1v"],
+                mime_types: &[],
+            };
+            static MPEG2: DemuxerDescriptor = DemuxerDescriptor {
+                name: "mpeg2video",
+                long_name: "MPEG-2 elementary video",
+                extensions: &["m2v"],
+                mime_types: &[],
+            };
+            reg.register_demuxer(Arc::new(RawDemuxerFactory::<Elementary<false>> {
+                descriptor: &MPEG1,
+                _marker: PhantomData,
+            }));
+            reg.register_demuxer(Arc::new(RawDemuxerFactory::<Elementary<true>> {
+                descriptor: &MPEG2,
+                _marker: PhantomData,
+            }));
+        }
         static H264_DESC: DemuxerDescriptor = DemuxerDescriptor {
             name: "h264",
             long_name: "Raw H.264 Annex B elementary stream",
@@ -280,6 +306,11 @@ pub fn native_registry() -> Registry {
 
     #[cfg(feature = "prores")]
     reg.register_decoder(std::sync::Arc::new(prores::Factory));
+
+    #[cfg(feature = "mpeg12")]
+    for codec in [CodecId::Mpeg1video, CodecId::Mpeg2video] {
+        reg.register_decoder(std::sync::Arc::new(mpeg12_decode::Factory(codec)));
+    }
 
     // Native codecs.
     #[cfg(feature = "pcm")]
