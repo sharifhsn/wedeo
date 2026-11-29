@@ -187,6 +187,16 @@ wedeo inspect --verify --picture-hash --json lossless.mkv
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 
+### Resize a video
+
+```sh
+wedeo ffmpeg -i input.mkv -vf "scale=w=640:h=-2:flags=lanczos" -c:v ffv1 smaller.mkv
+wedeo ffmpeg -i input.mkv -vf "scale=640:360:force_original_aspect_ratio=decrease:force_divisible_by=2" -c:v ffv1 bounded.mkv
+wedeo transcode -i input.mkv --size 640x360 --video ffv1 -o resized.mkv
+```
+
+The CPU scaler filters planar integer samples at native precision. Point, bilinear, bicubic and Lanczos are available; the FFmpeg spelling for point sampling is `neighbor`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
+
 ### Read and write HEVC
 
 ```sh

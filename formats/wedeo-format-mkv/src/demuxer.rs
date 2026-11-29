@@ -819,7 +819,9 @@ impl MkvDemuxer {
                     &mut color,
                 );
 
-                let sar = if display_unit == 0
+                // A display ratio has the same width/height quotient in pixels, millimeters,
+                // inches, or DisplayUnit=3 (display aspect ratio).
+                let sar = if display_unit < 4
                     && display_width > 0
                     && display_height > 0
                     && pixel_width > 0

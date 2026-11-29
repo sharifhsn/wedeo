@@ -2513,6 +2513,19 @@ fn build_transcode_graph(
 
                 let in_pkt_contract = packet_contract_from_track(in_track);
 
+                let filter = crate::stream_map::output_option(
+                    &req.codec_options,
+                    "filter",
+                    out_id.0,
+                    "v",
+                    video_ordinal,
+                );
+                if copy_video && filter.is_some() {
+                    return Err(Error::invalid_argument(
+                        "ffmpeg",
+                        "video filtering requires decoding and encoding",
+                    ));
+                }
                 if copy_video {
                     let mut out_track = copied_track(
                         in_track,
@@ -2592,16 +2605,28 @@ fn build_transcode_graph(
                     dec_contract = dec_contract.with_display_matrix(m);
                 }
 
-                let (dst_w, dst_h) = req
-                    .size
-                    .unwrap_or_else(|| vp.crop.display_size(vp.width, vp.height));
+                let display_size = vp.crop.display_size(vp.width, vp.height);
+                let steps = crate::scale::steps(
+                    filter,
+                    req.size,
+                    crate::stream_map::output_option(
+                        &req.codec_options,
+                        "sws_flags",
+                        out_id.0,
+                        "v",
+                        video_ordinal,
+                    ),
+                    display_size,
+                    vp.sar,
+                )?;
+                let (dst_w, dst_h) = steps.last().map_or(display_size, |step| step.size);
                 let dst_layout = req
                     .pixel_layout
                     .unwrap_or_else(|| compatible_video_encoder_layout(out_codec_id, vp.layout));
                 let dst_color = vp.color;
                 let mut enc_contract =
                     VideoContract::new(dst_w, dst_h, dst_layout).with_color(dst_color);
-                if req.size.is_none()
+                if steps.is_empty()
                     && req.pixel_layout.is_none()
                     && let Some(m) = vp.display_matrix
                 {
@@ -2610,7 +2635,7 @@ fn build_transcode_graph(
 
                 let mut out_vp = VideoStreamParams::new(dst_w, dst_h, dst_layout);
                 out_vp.color = dst_color;
-                out_vp.sar = vp.sar;
+                out_vp.sar = steps.last().map_or(vp.sar, |step| step.sar);
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
                 out_vp.bit_rate = if matches!(out_codec_id, CodecId::Vp9 | CodecId::Ffv1) {
                     if req.video_bitrate.is_some() {
@@ -2625,7 +2650,7 @@ fn build_transcode_graph(
                 } else {
                     req.video_bitrate.unwrap_or(vp.bit_rate)
                 };
-                if req.preserve_all && req.size.is_none() {
+                if req.preserve_all && steps.is_empty() {
                     out_vp.display_matrix = vp.display_matrix;
                 }
 
@@ -2719,6 +2744,14 @@ fn build_transcode_graph(
                     cur_node = n_trim;
                 }
 
+                cur_node = crate::scale::attach(
+                    &mut builder,
+                    cur_node,
+                    cur_contract,
+                    &steps,
+                    req.prefer_gpu,
+                    &pool,
+                )?;
                 let contract = PortContract::Video(enc_contract);
                 let n_enc =
                     builder.add_encoder(encoder, contract.clone(), enc_pkt_contract.clone());

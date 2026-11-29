@@ -459,6 +459,9 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 let sec = crate::input_clock::duration_us(&val)? as f64 / 1_000_000.;
                 pending_in_to = Some(sec);
             }
+            "-vf" => {
+                codec_options.push(("filter:v".into(), next_arg(args, &mut i, "-vf")?));
+            }
             "-s" => {
                 let val = next_arg(args, &mut i, "-s")?;
                 size = Some(parse_size(&val)?);
@@ -607,6 +610,9 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             || audio_codec.as_deref().is_some_and(|c| c != "copy")
             || frame_limited
             || shortest
+            || codec_options
+                .iter()
+                .any(|(k, _)| k == "filter" || k.starts_with("filter:v"))
             || size.is_some()
             || sample_rate.is_some()
             || channels.is_some()

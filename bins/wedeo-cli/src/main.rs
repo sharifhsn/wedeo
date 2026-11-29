@@ -21,6 +21,7 @@ mod json;
 mod mcp;
 mod ops;
 mod pcm_errors;
+mod scale;
 mod stream_map;
 
 use std::env;
