@@ -2,7 +2,7 @@
 use super::{invalid, planar_pixel_format};
 use oxideav_core as ox;
 use wedeo_core::*;
-use wedeo_syntax::hevc::{HevcDecoderConfig, HvccNalArray, iter_annexb_nals};
+use wedeo_syntax::hevc::{HevcDecoderConfig, iter_annexb_nals};
 
 pub(super) fn configure(
     p: &mut ox::CodecParameters,
@@ -110,54 +110,6 @@ pub(super) fn configure(
         _ => {}
     }
     Ok(())
-}
-
-pub(super) fn configuration(headers: &[u8]) -> Result<HevcDecoderConfig> {
-    let mut arrays = Vec::new();
-    let mut sps = None;
-    for nal in iter_annexb_nals(headers) {
-        let nal = nal?;
-        let kind = nal.header.nal_unit_type;
-        if kind.code() == 33 {
-            let n = oxideav_h265::hvcc::nal_unit_from_coded(nal.raw).map_err(invalid)?;
-            sps = Some(oxideav_h265::SeqParameterSet::parse(&n.rbsp).map_err(invalid)?);
-        }
-        if matches!(kind.code(), 32..=34) {
-            arrays.push(HvccNalArray {
-                array_completeness: true,
-                nal_unit_type: kind,
-                nalus: vec![nal.raw.to_vec()],
-            });
-        }
-    }
-    let s = sps.ok_or_else(|| invalid("encoder did not provide HEVC SPS"))?;
-    if arrays
-        .iter()
-        .map(|a| a.nal_unit_type.code())
-        .ne([32, 33, 34])
-    {
-        return Err(invalid("expected VPS, SPS and PPS"));
-    }
-    Ok(HevcDecoderConfig {
-        configuration_version: 1,
-        general_profile_space: s.ptl.general_profile_space,
-        general_tier_flag: s.ptl.general_tier_flag,
-        general_profile_idc: s.ptl.general_profile_idc,
-        general_profile_compatibility_flags: s.ptl.general_profile_compatibility_flags,
-        general_constraint_indicator_flags: s.ptl.general_constraint_indicator_flags,
-        general_level_idc: s.ptl.general_level_idc,
-        min_spatial_segmentation_idc: 0,
-        parallelism_type: 0,
-        chroma_format_idc: s.chroma_format_idc,
-        bit_depth_luma_minus8: s.bit_depth_luma_minus8,
-        bit_depth_chroma_minus8: s.bit_depth_chroma_minus8,
-        avg_frame_rate: 0,
-        constant_frame_rate: 0,
-        num_temporal_layers: s.max_sub_layers_minus1 + 1,
-        temporal_id_nested: s.temporal_id_nesting_flag,
-        nal_length_size: 4,
-        arrays,
-    })
 }
 
 pub(super) fn movie_sample(au: &[u8], config: &HevcDecoderConfig) -> Result<Buffer> {

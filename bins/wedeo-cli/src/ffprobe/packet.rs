@@ -4,6 +4,7 @@ use wedeo::core::*;
 use wedeo::formats::wav::raw_pcm::RawPcm;
 
 pub(super) struct ProbeClock {
+    pub(super) avi_tag: Option<[u8; 4]>,
     pub(super) output: Rational,
     pub(super) ps_rate: Option<Rational>,
     pub(super) duration: Option<i64>,
@@ -50,7 +51,10 @@ impl ProbeClock {
             Some(t.duration)
         } else if let Some((d, e)) = edit {
             Some(t.duration.min(d.saturating_add(e.duration)))
-        } else if format == "matroska" || t.duration <= 0 {
+        } else if format == "matroska"
+            || (format == "avi" && t.params.audio().is_some())
+            || t.duration <= 0
+        {
             None
         } else {
             Some(t.duration)
@@ -63,6 +67,13 @@ impl ProbeClock {
             0
         };
         Self {
+            avi_tag: (format == "avi").then(|| {
+                if t.params.video().is_some() {
+                    t.codec_tag.to_be_bytes()
+                } else {
+                    t.codec_tag.to_le_bytes()
+                }
+            }),
             output,
             ps_rate: if format == "mpeg" {
                 wedeo::formats::ts::program::probe_rate(t)

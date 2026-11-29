@@ -198,7 +198,7 @@ impl EncoderFactory for Factory {
         let (packing, extradata) = match self {
             #[cfg(feature = "hevc-encode")]
             Self::Hevc => {
-                let config = hevc::configuration(headers)?;
+                let config = wedeo_syntax::hevc::configuration_from_annexb(headers)?;
                 let bytes = wedeo_syntax::hevc::build_hvcc(&config)?;
                 (Packing::Hevc(config), bytes)
             }

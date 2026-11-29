@@ -227,12 +227,15 @@ wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
 wedeo ffmpeg -copyts -i camera-main422-10.mp4 -an -c:v ffv1 archive.mkv
 ```
 
-MPEG-4 Part 2 Simple and Advanced Simple video in MP4 and Matroska can be decoded, exported and remuxed. Wedeo preserves the picture clock across B-frame reordering, including when stream-copying a Matroska input to MP4.
+MPEG-4 Part 2 Simple and Advanced Simple video in AVI, MP4 and Matroska can be decoded, exported and remuxed. Wedeo preserves the picture clock across B-frame reordering, including when stream-copying a Matroska input to MP4.
 
 ```sh
+wedeo ffmpeg -i capture.avi -map 0:v:0 -map 0:a:0 -c copy edit.mkv
 wedeo ffmpeg -copyts -i legacy.mkv -map 0:v:0 -c:v copy archive.mp4
 wedeo ffmpeg -i legacy.mp4 -map 0:v:0 -c:v ffv1 lossless.mkv
 ```
+
+AVI files use the RIFF/OpenDML index when available. Forward-only input parses the stream declarations and emits complete media chunks while the pipe is still open. MPEG-4 AVI stream copy to MOV/MP4 or Matroska separates packed DivX B-pictures and supplies their presentation timestamps. Uncompressed BGR input respects both DIB row order and padding. For tagged Annex B AVC and HEVC input, Wedeo can copy the NAL payloads into length-prefixed movie samples and recover their presentation clock from picture order.
 
 Wedeo also writes ProRes editing masters with the Rust OxideAV encoder. MOV and Matroska support Proxy, LT, Standard, HQ, 4444 and 4444 XQ. Automatic profile selection chooses HQ for subsampled color and 4444 for full chroma or alpha.
 

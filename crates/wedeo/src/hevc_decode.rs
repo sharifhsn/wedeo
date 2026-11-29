@@ -51,15 +51,27 @@ impl DecoderFactory for Factory {
                 track.time_base,
             )));
         }
-        if v.extradata.first() != Some(&1) {
-            return Err(unsupported("requires an hvcC track configuration"));
-        }
-        let (record, used) = hvcc::parse_hvcc_with_len(&v.extradata).map_err(invalid)?;
-        if used != v.extradata.len() {
-            return Err(unsupported("layered track configuration"));
-        }
+        let (nal_units, length) = if v.extradata.first() == Some(&1) {
+            let (record, used) = hvcc::parse_hvcc_with_len(&v.extradata).map_err(invalid)?;
+            if used != v.extradata.len() {
+                return Err(unsupported("layered track configuration"));
+            }
+            (record.nal_units, Some(record.length_size))
+        } else {
+            let mut config = Vec::new();
+            for n in wedeo_syntax::hevc::iter_annexb_nals(&v.extradata) {
+                let n = n?;
+                if matches!(n.header.nal_unit_type.code(), 32..=34) {
+                    config.push(hvcc::nal_unit_from_coded(n.raw).map_err(invalid)?);
+                }
+            }
+            if config.is_empty() {
+                return Err(unsupported("requires hvcC or Annex B parameter sets"));
+            }
+            (config, None)
+        };
         let mut geometry = None;
-        for n in &record.nal_units {
+        for n in &nal_units {
             if n.header.nuh_layer_id != 0 {
                 return Err(unsupported("layered parameter sets"));
             }
@@ -72,8 +84,7 @@ impl DecoderFactory for Factory {
             }
         }
         let geometry = geometry.ok_or_else(|| invalid("missing sequence parameter set"))?;
-        let config = record
-            .nal_units
+        let config = nal_units
             .iter()
             .map(|n| {
                 let mut coded = Vec::with_capacity(n.escaped.len() + 2);
@@ -84,21 +95,17 @@ impl DecoderFactory for Factory {
             .collect();
         // Some optional extensions are supported by only one of the Rust
         // decoders. Select at configuration time, before consuming any samples.
-        if let Ok(decoder) = super::hevc_annexb::Pictures::movie(
-            v.color,
-            track.time_base,
-            config,
-            record.length_size,
-            geometry,
-        ) {
+        if let Ok(decoder) =
+            super::hevc_annexb::Pictures::movie(v.color, track.time_base, config, length, geometry)
+        {
             return Ok(Box::new(decoder));
         }
         Ok(Box::new(Pictures::new(
             geometry,
             v.color,
             track.time_base,
-            record.nal_units,
-            Some(record.length_size),
+            nal_units,
+            length,
         )?))
     }
 }

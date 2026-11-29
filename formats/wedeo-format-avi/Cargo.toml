@@ -1,0 +1,22 @@
+[package]
+name = "wedeo-format-avi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "RIFF AVI media input for Wedeo"
+
+[lints]
+workspace = true
+
+[features]
+ffv1 = ["wedeo-syntax/ffv1"]
+hevc = ["wedeo-syntax/hevc-sps", "dep:oxideav-h265"]
+
+[dependencies]
+oxideav-h265 = { path = "../../vendor/oxideav-h265", version = "=0.0.15", optional = true }
+oxideav-avi = "=0.0.10"
+oxideav-core = "0.1"
+wedeo-core.workspace = true
+wedeo-syntax = { workspace = true, default-features = false, features = ["h264","vp9","hevc"] }

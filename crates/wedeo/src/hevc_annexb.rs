@@ -10,7 +10,7 @@ fn invalid(d: impl ToString) -> Error {
 
 struct Movie {
     config: Vec<Vec<u8>>,
-    length_size: usize,
+    length_size: Option<usize>,
     geometry: Geometry,
 }
 
@@ -53,7 +53,7 @@ impl Pictures {
         color: ColorDesc,
         time_base: Rational,
         config: Vec<Vec<u8>>,
-        length_size: usize,
+        length_size: Option<usize>,
         geometry: Geometry,
     ) -> Result<Self> {
         let mut decoder = Self::new(color, time_base);
@@ -215,11 +215,10 @@ impl Decoder for Pictures {
             return Err(invalid("empty access unit"));
         }
         let mut first_seen = false;
-        if let Some(movie) = &self.movie {
-            if p.time_base != self.time_base {
-                return Err(Error::unsupported("hevc", "changing packet clock"));
-            }
-            let length = movie.length_size;
+        if self.movie.is_some() && p.time_base != self.time_base {
+            return Err(Error::unsupported("hevc", "changing packet clock"));
+        }
+        if let Some(length) = self.movie.as_ref().and_then(|m| m.length_size) {
             let mut bytes = p.data.data();
             while !bytes.is_empty() {
                 let (prefix, rest) = bytes
@@ -235,7 +234,7 @@ impl Decoder for Pictures {
                 bytes = tail;
             }
         } else {
-            if p.pts.is_known() || p.dts.is_known() {
+            if self.movie.is_none() && (p.pts.is_known() || p.dts.is_known()) {
                 return Err(Error::unsupported(
                     "hevc",
                     "expected untimed elementary packets",

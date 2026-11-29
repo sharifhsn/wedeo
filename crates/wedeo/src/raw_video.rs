@@ -118,25 +118,39 @@ impl Decoder for Reader {
             self.drained = true;
             return Ok(SendStatus::Accepted);
         };
-        if self.drained || p.data.len() != self.geometry.size {
-            return Err(bad("incomplete picture or input after EOS"));
+        if self.drained {
+            return Err(bad("raw picture after EOS"));
         }
-        let mut at = 0;
+        let flip = self.params.extradata.ends_with(b"BottomUp\0");
+        let dib = flip || self.params.extradata.ends_with(b"TopDown\0");
+        let packed_dib = dib
+            && self.geometry.planes.len() == 1
+            && matches!(self.params.layout, PixelLayout::BGR24 | PixelLayout::BGRA8);
+        let mut at = 0usize;
         let mut planes = Vec::with_capacity(self.geometry.planes.len());
-        for &(row, rows) in &self.geometry.planes {
-            let end = at + row * rows;
+        for &(width, rows) in &self.geometry.planes {
+            let stride = if packed_dib {
+                width.next_multiple_of(4)
+            } else {
+                width
+            };
+            let end = at + stride * rows;
             let buffer = p
                 .data
                 .subslice(at..end)
-                .ok_or_else(|| bad("invalid raw packet storage"))?;
+                .ok_or_else(|| bad("incomplete raw picture"))?;
+            let (offset, step) = if packed_dib && flip {
+                ((rows - 1) * stride, -(stride as isize))
+            } else {
+                (0, stride as isize)
+            };
             planes.push(BorderedPlane::from_buffer(
-                buffer,
-                0,
-                row as isize,
-                row,
-                rows,
+                buffer, offset, step, width, rows,
             ));
             at = end;
+        }
+        if at != p.data.len() {
+            return Err(bad("unexpected trailing raw picture bytes"));
         }
         let mut frame = VideoFrame::from_planes(
             self.geometry.width,

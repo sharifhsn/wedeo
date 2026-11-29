@@ -14,6 +14,7 @@ members = [
     "formats/wedeo-format-mp4",
     "formats/wedeo-format-mkv",
     "formats/wedeo-format-ivf",
+    "formats/wedeo-format-avi",
     "formats/wedeo-format-ts",
     "adapters/wedeo-rav1d",
     "adapters/wedeo-rav1e",
@@ -65,6 +66,7 @@ wedeo-codec-vp9 = { path = "codecs/wedeo-codec-vp9", version = "0.3.1" }
 wedeo-format-wav = { path = "formats/wedeo-format-wav", version = "0.3.1" }
 wedeo-format-mp4 = { path = "formats/wedeo-format-mp4", version = "0.3.1" }
 wedeo-format-mkv = { path = "formats/wedeo-format-mkv", version = "0.3.1" }
+wedeo-format-avi = { path="formats/wedeo-format-avi", version="0.3.1" }
 wedeo-format-ivf = { path = "formats/wedeo-format-ivf", version = "0.3.1" }
 wedeo-format-ts = { path = "formats/wedeo-format-ts", version = "0.3.1" }
 

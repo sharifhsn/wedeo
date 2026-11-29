@@ -92,6 +92,8 @@ pub use wedeo_gpu_wgpu as gpu_wgpu;
 
 /// Enabled container format crates.
 pub mod formats {
+    #[cfg(feature = "avi")]
+    pub use wedeo_format_avi as avi;
     #[cfg(feature = "ivf")]
     pub use wedeo_format_ivf as ivf;
     #[cfg(feature = "mkv")]
@@ -305,6 +307,8 @@ pub fn native_registry() -> Registry {
     wedeo_format_mp4::register_mp4(&mut reg);
     #[cfg(feature = "mkv")]
     wedeo_format_mkv::register_mkv(&mut reg);
+    #[cfg(feature = "avi")]
+    wedeo_format_avi::register(&mut reg);
     #[cfg(feature = "ivf")]
     wedeo_format_ivf::register_ivf(&mut reg);
 

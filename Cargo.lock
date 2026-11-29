@@ -1662,6 +1662,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-avi"
+version = "0.0.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f47398d7debe2af6d69dd1f529bf70a6bf426326bdcffd22d386126997ac48a"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-core"
 version = "0.1.41"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2898,6 +2907,7 @@ dependencies = [
  "wedeo-codec-pcm",
  "wedeo-codec-vp9",
  "wedeo-core",
+ "wedeo-format-avi",
  "wedeo-format-ivf",
  "wedeo-format-mkv",
  "wedeo-format-mp4",
@@ -2968,6 +2978,17 @@ name = "wedeo-core"
 version = "0.3.1"
 dependencies = [
  "bitflags 2.11.0",
+]
+
+[[package]]
+name = "wedeo-format-avi"
+version = "0.3.1"
+dependencies = [
+ "oxideav-avi",
+ "oxideav-core",
+ "oxideav-h265",
+ "wedeo-core",
+ "wedeo-syntax",
 ]
 
 [[package]]

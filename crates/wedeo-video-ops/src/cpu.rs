@@ -977,6 +977,61 @@ impl CompiledSws for CpuCompiledSws {
             return Ok(src.clone());
         }
 
+        if self.read_crop != CropRect::ZERO
+            && self.read_layout == self.write_layout
+            && self.read_layout.packing == PlanePacking::Planar
+            && self.display_tx.is_identity()
+            && matches!(
+                self.ops.ops.as_slice(),
+                [SwsOp::Read { .. }, SwsOp::Write(_)]
+            )
+            && self.read_crop.display_size(src.width, src.height)
+                == (self.ops.dst.width, self.ops.dst.height)
+        {
+            let (sx, sy) = match self.read_layout.subsampling {
+                Subsampling::Cs420 => (2, 2),
+                Subsampling::Cs422 => (2, 1),
+                Subsampling::Cs411 => (4, 1),
+                Subsampling::Cs410 => (4, 4),
+                _ => (1, 1),
+            };
+            if self.read_crop.left.is_multiple_of(sx) && self.read_crop.top.is_multiple_of(sy) {
+                let input = src
+                    .planes()
+                    .ok_or_else(|| Error::invalid_data("crop", "expected CPU planes"))?;
+                let (w, h) = (self.ops.dst.width, self.ops.dst.height);
+                let mut views = Vec::with_capacity(input.len());
+                for (i, plane) in input.iter().enumerate() {
+                    let (x, y) = src
+                        .layout
+                        .plane_dims(self.read_crop.left, self.read_crop.top, i)
+                        .ok_or_else(|| Error::invalid_data("crop", "invalid source plane"))?;
+                    let (bytes, rows) = src
+                        .layout
+                        .plane_dims(w, h, i)
+                        .ok_or_else(|| Error::invalid_data("crop", "invalid output plane"))?;
+                    if x + bytes > plane.width_bytes || y + rows > plane.height {
+                        return Err(Error::invalid_data("crop", "rectangle exceeds plane"));
+                    }
+                    let origin = plane
+                        .row_offset(y)
+                        .and_then(|n| n.checked_add(x))
+                        .ok_or_else(|| Error::invalid_data("crop", "invalid row offset"))?;
+                    views.push(BorderedPlane::from_buffer(
+                        plane.buffer.clone(),
+                        origin,
+                        plane.stride,
+                        bytes,
+                        rows,
+                    ));
+                }
+                let mut out = VideoFrame::from_planes(w, h, src.layout, views);
+                self.ops
+                    .populate_output_metadata(src, &mut out, self.display_tx);
+                return Ok(out);
+            }
+        }
+
         let mut dst_planes = self.alloc_dst_planes(dst_pool)?;
         if self.v_kernel.is_some() {
             self.execute_scale_v(src, &mut dst_planes)?;

@@ -11,6 +11,10 @@ On FFmpeg 9.1 commit `74e439359`, converting tightly packed `gbrp16le` to `gbrap
 
 The GIF demuxer emits one compressed image per packet as soon as its final data sub-block arrives. FFmpeg 9.1 includes the one-byte GIF trailer in the final packet. Wedeo consumes the trailer at end of stream, so a bounded export can finish while its input pipe is open. The last packet's size and hash reflect that difference. Displayed canvases and centisecond presentation times can be compared directly. Wedeo reads a finite animation once, requires image rectangles inside the logical screen, and omits FFmpeg’s estimated `r_frame_rate` for variable-delay GIFs.
 
+## AVI input seeks
+
+An explicit zero seek on the tested reordered MPEG-4 AVIs starts at the original first picture and audio sample in Wedeo. FFmpeg 9.1's negative decoder-preroll seek can resume later on the same inputs. Beyond EOF Wedeo returns an empty excerpt; FFmpeg returned one buffered picture on two variants of a short B-frame capture. The AVI comparison driver records the exact results for each case. Normal decode, interior seeks, packet reporting and file/pipe output have independent checks.
+
 ## Headerless PCM
 
 The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `libavformat/pcmdec.c` and `pcmenc.c`. The input-only `sln` format defaults to 8 kHz mono. The other formats default to 44.1 kHz mono. Use explicit `-f` for generic filenames and pipes. Raw sample data alone cannot identify its encoding.

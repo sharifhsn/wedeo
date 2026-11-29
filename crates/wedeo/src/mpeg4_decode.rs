@@ -35,6 +35,8 @@ impl DecoderFactory for Factory {
             initialized: false,
             serial: 0,
             first_anchor: None,
+            packed: Default::default(),
+            last_display: None,
             clocks: BTreeMap::new(),
             ready: VecDeque::new(),
             drained: false,
@@ -65,7 +67,9 @@ struct Pictures {
     serial: i64,
     first_anchor: Option<Timestamp>,
     clocks: BTreeMap<i64, Clock>,
-    ready: VecDeque<DecodedFrame>,
+    packed: wedeo_syntax::mpeg4::PackedVops,
+    last_display: Option<Timestamp>,
+    ready: VecDeque<(DecodedFrame, Timestamp)>,
     drained: bool,
     health: StreamHealth,
 }
@@ -118,9 +122,9 @@ impl Pictures {
                 // A keyframe seek into an open GOP can expose leading B-VOPs
                 // whose earlier anchor is outside the selected stream window.
                 if kind == 2
-                    && self.first_anchor.is_some_and(
-                        |a| matches!((value.pts.get(),a.get()),(Some(p),Some(k)) if p<k),
-                    )
+                    && self.first_anchor.is_some_and(|a| {
+                        a.is_none() || matches!((value.pts.get(),a.get()),(Some(p),Some(k)) if p<k)
+                    })
                 {
                     continue;
                 }
@@ -151,11 +155,12 @@ impl Pictures {
                 None
             };
             let frames = self.backend.decode_with_pts(unit, id).map_err(invalid)?;
-            self.ready.extend(frames);
+            let release = clock.map_or(Timestamp::NONE, |c| c.dts);
+            self.ready.extend(frames.into_iter().map(|f| (f, release)));
         }
         Ok(())
     }
-    fn picture(&mut self, f: DecodedFrame) -> Result<VideoFrame> {
+    fn picture(&mut self, f: DecodedFrame, release: Timestamp) -> Result<VideoFrame> {
         let c = f
             .pts()
             .and_then(|id| self.clocks.remove(&id))
@@ -197,8 +202,15 @@ impl Pictures {
             .set(FrameFlags::KEY, pic.picture_type == PictureType::I);
         pic.flags.set(FrameFlags::DISCARD, c.discard);
         pic.flags.insert(c.fields);
-        pic.pts = c.pts;
-        pic.pkt_dts = c.dts;
+        pic.pts = if !c.pts.is_none() {
+            c.pts
+        } else if !release.is_none() {
+            release
+        } else {
+            self.last_display.unwrap_or(Timestamp::NONE)
+        };
+        self.last_display = pic.pts.checked_add(c.duration);
+        pic.pkt_dts = release;
         pic.duration = c.duration;
         pic.time_base = c.base;
         pic.sar = self.params.sar;
@@ -227,8 +239,9 @@ impl Decoder for Pictures {
             if self.drained {
                 return Err(invalid("packet after EOS"));
             }
+            let data = self.packed.next(&p.data)?;
             self.units(
-                p.data.data(),
+                data.data(),
                 Some(Clock {
                     pts: p.pts,
                     dts: p.dts,
@@ -239,14 +252,22 @@ impl Decoder for Pictures {
                 }),
             )?;
         } else if !self.drained {
-            self.ready.extend(self.backend.flush());
+            self.packed.finish();
+            self.ready.extend(
+                self.backend
+                    .flush()
+                    .into_iter()
+                    .map(|f| (f, Timestamp::NONE)),
+            );
             self.drained = true;
         }
         Ok(SendStatus::Accepted)
     }
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
-        if let Some(f) = self.ready.pop_front() {
-            return Ok(RecvStatus::Ready(MediaUnit::Video(self.picture(f)?)));
+        if let Some((f, release)) = self.ready.pop_front() {
+            return Ok(RecvStatus::Ready(MediaUnit::Video(
+                self.picture(f, release)?,
+            )));
         }
         if self.drained && !self.clocks.is_empty() {
             return Err(invalid("incomplete picture at end of stream"));
@@ -265,6 +286,8 @@ impl Decoder for Pictures {
         self.drained = false;
         self.serial = 0;
         self.first_anchor = None;
+        self.packed = Default::default();
+        self.last_display = None;
     }
     fn health(&self) -> &StreamHealth {
         &self.health

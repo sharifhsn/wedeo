@@ -392,7 +392,6 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 }
             }
             s if s.starts_with("-metadata:")
-                || s.starts_with("-bsf")
                 || s.starts_with("-tag:")
                 || s.starts_with("-map_metadata")
                 || s.starts_with("-map_chapters") =>
@@ -805,6 +804,7 @@ pub fn ffmpeg_bsfs_text(tool: &str) -> String {
          aac_adtstoasc\n\
          h264_mp4toannexb\n\
          hevc_mp4toannexb\n\
+         mpeg4_unpack_bframes\n\
          vp9_superframe_split\n\
          null\n",
         ffmpeg_version_text(tool)

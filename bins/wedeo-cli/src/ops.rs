@@ -2556,11 +2556,60 @@ fn build_transcode_graph(
                         &out_fmt,
                         src.timing.copy_padding,
                     );
+                    if src.format == "avi"
+                        && matches!(out_fmt.as_str(), "mp4" | "mov" | "matroska" | "mkv")
+                        && let StreamParams::Video(v) = &mut out_track.params
+                        && v.extradata.first() != Some(&1)
+                    {
+                        match out_track.codec_id {
+                            CodecId::H264 => {
+                                v.extradata = wedeo::syntax::h264::avcc_from_annexb(&v.extradata)?;
+                                (v.width, v.height) = v.crop.display_size(v.width, v.height);
+                                v.crop = wedeo::CropRect::ZERO;
+                            }
+                            CodecId::Hevc => {
+                                v.extradata = wedeo::syntax::hevc::build_hvcc(
+                                    &wedeo::syntax::hevc::configuration_from_annexb(&v.extradata)?,
+                                )?
+                            }
+                            _ => (),
+                        }
+                    }
+                    let avi_visual = src.format == "avi"
+                        && out_track.codec_id == CodecId::Mpeg4
+                        && matches!(out_fmt.as_str(), "mkv" | "matroska" | "mp4" | "mov");
+                    let unpack = avi_visual
+                        || (out_track.codec_id == CodecId::Mpeg4
+                            && crate::stream_map::output_option(
+                                &req.codec_options,
+                                "bsf",
+                                out_id.0,
+                                "v",
+                                video_ordinal,
+                            ) == Some("mpeg4_unpack_bframes"));
+                    if unpack
+                        && let StreamParams::Video(v) = &mut out_track.params
+                        && let Some(at) = wedeo::syntax::mpeg4::packed_marker(&v.extradata)
+                    {
+                        v.extradata[at] = 0;
+                    }
+                    let (source_node, source_port) = if unpack {
+                        let node = builder.add_node(Box::new(crate::avi_copy::AviVisualCopy::new(
+                            in_pkt_contract.clone(),
+                            avi_visual,
+                        )));
+                        builder.connect(n_demux, in_port, node, 0)?;
+                        (node, 0)
+                    } else {
+                        (n_demux, in_port)
+                    };
                     let pkt_contract =
                         packet_contract_for_mux(&out_fmt, &out_track, &in_pkt_contract);
                     let mut remap = PacketTransformNode::new(
                         format!("remap_copy(v:{})", out_id.0),
-                        in_pkt_contract,
+                        // The graph inserts the actual framing conversion before
+                        // this timestamp/track remap when the source is Annex B.
+                        pkt_contract.clone(),
                         pkt_contract.clone(),
                         out_id,
                     );
@@ -2574,7 +2623,7 @@ fn build_transcode_graph(
                         remap.clip_copy(clip, &mut out_track, ff_window, src.format, &out_fmt, req);
                     }
                     let n_remap = builder.add_node(Box::new(remap));
-                    builder.connect(n_demux, in_port, n_remap, 0)?;
+                    builder.connect(source_node, source_port, n_remap, 0)?;
                     mux_inputs.push(PortContract::Packet(pkt_contract));
                     pending_mux_edges.push((n_remap, 0));
                     out_header.tracks.push(out_track);
@@ -2780,6 +2829,18 @@ fn build_transcode_graph(
                 let cur_contract = dec_contract;
 
                 if let Some(clip) = trim_clip {
+                    // On AVI input FFmpeg applies -ss in the packet time base
+                    // before trimming the decoded pictures.
+                    let clip = if src.format == "avi"
+                        && req
+                            .ffmpeg_input_clock
+                            .as_ref()
+                            .is_some_and(|c| c.seek_us.is_some() && !c.copy_ts)
+                    {
+                        clip.rescale(in_track.time_base)
+                    } else {
+                        clip
+                    };
                     let trim = TrimFilter::new(clip, true);
                     let rate = vp.avg_frame_rate;
                     let n_trim = if src.format == "mpeg"

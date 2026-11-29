@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "mpegts", "png", "gif", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "avi", "mpegts", "png", "gif", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -22,20 +22,21 @@ pcm = ["dep:wedeo-codec-pcm"]
 wav = ["dep:wedeo-format-wav"]
 au = ["dep:wedeo-format-wav"]
 h264 = ["dep:wedeo-codec-h264", "syntax"]
-hevc-encode = ["syntax", "dep:oxideav-core", "dep:oxideav-h265"]
-hevc-decode = ["syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-h265"]
+hevc-encode = ["syntax", "wedeo-syntax/hevc-sps", "dep:oxideav-core", "dep:oxideav-h265"]
+hevc-decode = ["wedeo-format-avi?/hevc", "syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-h265"]
 vp9-high-depth = ["vp9", "wedeo-codec-vp9/high-depth"]
-mpeg4 = ["dep:oxideav-mpeg4video"]
+mpeg4 = ["syntax", "dep:oxideav-mpeg4video"]
 mpeg12 = ["syntax", "dep:veloster-mpeg2v"]
 prores = ["syntax", "dep:oxideav-prores", "dep:oxideav-core"]
 ffv1-encode = ["dep:oxideav-core", "dep:oxideav-ffv1"]
-ffv1-decode = ["syntax", "wedeo-syntax/ffv1", "dep:oxideav-core", "dep:oxideav-ffv1", "wedeo-format-mkv?/ffv1"]
+ffv1-decode = ["syntax", "wedeo-syntax/ffv1", "dep:oxideav-core", "dep:oxideav-ffv1", "wedeo-format-mkv?/ffv1", "wedeo-format-avi?/ffv1"]
 vp8-encode = ["dep:oxideav-core", "dep:oxideav-vp8", "oxideav-vp8/registry"]
 vp9-encode = ["dep:oxideav-core", "dep:oxideav-vp9"]
 vp8 = ["dep:oxideav-vp8"]
 vp9 = ["dep:wedeo-codec-vp9", "syntax"]
 mp4 = ["dep:wedeo-format-mp4", "syntax"]
 mkv = ["dep:wedeo-format-mkv", "syntax"]
+avi = ["dep:wedeo-format-avi"]
 ivf = ["dep:wedeo-format-ivf"]
 mpegts = ["dep:wedeo-format-ts"]
 symphonia = ["dep:wedeo-symphonia"]
@@ -46,6 +47,7 @@ png = ["dep:png"]
 gif = ["dep:gif"]
 
 [dependencies]
+wedeo-format-avi = { workspace=true, optional=true }
 oxideav-mpeg4video = { version = "=0.1.8", optional = true }
 gif = { version = "=0.14.2", optional = true, default-features = false, features = ["std"] }
 veloster-mpeg2v = { version="=0.1.10", optional=true, default-features=false }

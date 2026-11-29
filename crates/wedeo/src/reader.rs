@@ -127,6 +127,13 @@ pub fn open_demuxer_with_options(
             }
             Ok(n) => {
                 filled += n;
+                #[cfg(feature = "avi")]
+                if !source.is_seekable()
+                    && filled >= 12
+                    && wedeo_format_avi::signature(&head[..filled])
+                {
+                    break;
+                }
                 // A GIF signature and logical-screen descriptor are conclusive.
                 // A pipe can now deliver one complete image without closing.
                 #[cfg(feature = "gif")]

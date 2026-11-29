@@ -6,6 +6,7 @@
 
 mod audio_filters;
 mod audio_layout;
+mod avi_copy;
 #[cfg(feature = "codec-trials")]
 mod codec_trial;
 mod complex_audio;

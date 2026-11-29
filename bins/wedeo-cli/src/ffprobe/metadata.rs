@@ -47,13 +47,16 @@ pub(super) fn metadata_json(
             if let Some(ref pix) = t.pixel_layout {
                 obj.push(("pix_fmt".into(), JsonValue::Str(pix.clone())));
             }
-            if t.codec == "rawvideo"
-                && let Some(layout) = t
-                    .pixel_layout
-                    .as_ref()
-                    .and_then(|p| crate::ops::parse_pixel_layout(p))
-            {
-                let tag = layout.raw_fourcc().unwrap_or_default();
+            let tag = clock.avi_tag.or_else(|| {
+                (t.codec == "rawvideo").then(|| {
+                    t.pixel_layout
+                        .as_ref()
+                        .and_then(|p| crate::ops::parse_pixel_layout(p))
+                        .and_then(|l| l.raw_fourcc())
+                        .unwrap_or_default()
+                })
+            });
+            if let Some(tag) = tag {
                 let label = tag
                     .iter()
                     .map(|&b| {
@@ -97,6 +100,18 @@ pub(super) fn metadata_json(
                 obj.push((
                     "avg_frame_rate".into(),
                     JsonValue::Str(if count > 1 { "1/0" } else { "0/0" }.into()),
+                ));
+            }
+            if rep.format_name == "avi" && t.media_type == "audio" {
+                obj.push(("r_frame_rate".into(), JsonValue::Str("0/0".into())));
+                obj.push(("avg_frame_rate".into(), JsonValue::Str("0/0".into())));
+            }
+            if rep.format_name == "avi"
+                && let Some(sar) = &t.sar
+            {
+                obj.push((
+                    "sample_aspect_ratio".into(),
+                    JsonValue::Str(sar.replace('/', ":")),
                 ));
             }
             if let Some(sr) = t.sample_rate {

@@ -353,6 +353,14 @@ fn access_unit_params(_unit: &[u8]) -> Option<crate::raw::FrameParams> {
     None
 }
 
+/// Read visible dimensions, precision and color signaling from an Annex B SPS.
+pub fn annexb_video_params(unit: &[u8]) -> Option<VideoStreamParams> {
+    match access_unit_params(unit)?.stream_params? {
+        StreamParams::Video(v) => Some(v),
+        _ => None,
+    }
+}
+
 impl ElementaryFramer for HevcAnnexBFramer {
     fn format_name(&self) -> &'static str {
         "hevc"
@@ -697,7 +705,62 @@ pub fn parse_hvcc(data: &[u8]) -> Result<HevcDecoderConfig> {
     })
 }
 
-/// Serialize an [`HevcDecoderConfig`] into an ISO/IEC 14496-15 `hvcC` record
+/// Build an hvcC configuration from the Annex B parameter sets for a single video layer.
+#[cfg(feature = "hevc-sps")]
+pub fn configuration_from_annexb(headers: &[u8]) -> Result<HevcDecoderConfig> {
+    let invalid = |reason: String| Error::invalid_data("hevc/configuration", reason);
+    let mut arrays = Vec::new();
+    let mut sps = None;
+    for nal in iter_annexb_nals(headers) {
+        let nal = nal?;
+        let kind = nal.header.nal_unit_type;
+        if kind.code() == 33 {
+            let n = oxideav_h265::hvcc::nal_unit_from_coded(nal.raw)
+                .map_err(|e| invalid(e.to_string()))?;
+            sps = Some(
+                oxideav_h265::SeqParameterSet::parse(&n.rbsp)
+                    .map_err(|e| invalid(e.to_string()))?,
+            );
+        }
+        if matches!(kind.code(), 32..=34) {
+            arrays.push(HvccNalArray {
+                array_completeness: true,
+                nal_unit_type: kind,
+                nalus: vec![nal.raw.to_vec()],
+            });
+        }
+    }
+    let s = sps.ok_or_else(|| invalid("missing HEVC SPS".into()))?;
+    if arrays
+        .iter()
+        .map(|a| a.nal_unit_type.code())
+        .ne([32, 33, 34])
+    {
+        return Err(invalid("expected VPS, SPS and PPS".into()));
+    }
+    Ok(HevcDecoderConfig {
+        configuration_version: 1,
+        general_profile_space: s.ptl.general_profile_space,
+        general_tier_flag: s.ptl.general_tier_flag,
+        general_profile_idc: s.ptl.general_profile_idc,
+        general_profile_compatibility_flags: s.ptl.general_profile_compatibility_flags,
+        general_constraint_indicator_flags: s.ptl.general_constraint_indicator_flags,
+        general_level_idc: s.ptl.general_level_idc,
+        min_spatial_segmentation_idc: 0,
+        parallelism_type: 0,
+        chroma_format_idc: s.chroma_format_idc,
+        bit_depth_luma_minus8: s.bit_depth_luma_minus8,
+        bit_depth_chroma_minus8: s.bit_depth_chroma_minus8,
+        avg_frame_rate: 0,
+        constant_frame_rate: 0,
+        num_temporal_layers: s.max_sub_layers_minus1 + 1,
+        temporal_id_nested: s.temporal_id_nesting_flag,
+        nal_length_size: 4,
+        arrays,
+    })
+}
+
+/// Serialize an [`HevcDecoderConfig`] into an ISO/IEC 14496-15 hvcC record
 /// (matching FFmpeg's `hvcc_write` in `libavformat/hevc.c`).
 pub fn build_hvcc(cfg: &HevcDecoderConfig) -> Result<Vec<u8>> {
     if !(1..=4).contains(&cfg.nal_length_size) {
