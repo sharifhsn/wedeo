@@ -3,6 +3,10 @@
 This document tracks known differences between wedeo and FFmpeg's behavior.
 The audio comparisons below identify their reference build and the scope of each check.
 
+## Adding alpha to unscaled deep planar RGB
+
+On FFmpeg 9.1 commit `74e439359`, converting tightly packed `gbrp16le` to `gbrap16le` at unchanged dimensions can drop the second half of each color row. In `libswscale/swscale_unscaled.c`, `planarRgbToplanarRgbWrapper` passes the pixel width to the byte-count parameter of `ff_copyPlane`. Wedeo retains every source color byte and adds an opaque 16-bit alpha plane. The `--edges` cases in `scripts/check_raw_rgb_scale.py` record both engines’ hashes and a third hash computed directly from the source and opaque alpha. These cases stay outside exact FFmpeg parity counts.
+
 ## Headerless PCM
 
 The FFmpeg interface reads and writes the 21 raw PCM formats in FFmpeg 9.1's `libavformat/pcmdec.c` and `pcmenc.c`. The input-only `sln` format defaults to 8 kHz mono. The other formats default to 44.1 kHz mono. Use explicit `-f` for generic filenames and pipes. Raw sample data alone cannot identify its encoding.

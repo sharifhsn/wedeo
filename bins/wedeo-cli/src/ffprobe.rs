@@ -183,6 +183,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     let (mut input, mut format, mut rate, mut codec_rate) = (None, None, None, None);
     let mut ignore_editlist = None;
     let mut layout = LayoutOptions::default();
+    let (mut raw_size, mut raw_layout, mut raw_rate) = (None, None, None);
     let mut sections = Sections::default();
     let mut style = Style::Default {
         wrappers: true,
@@ -202,6 +203,16 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
             "-bsfs" => return write!(out, "{}", ffmpeg_bsfs_text("ffprobe")).map_err(io),
             "-layouts" => return write!(out, "{}", ChannelLayout::catalog()).map_err(io),
             "-h" | "-help" | "--help" => return writeln!(out, "{USAGE}").map_err(io),
+            "-video_size" | "-s" => {
+                raw_size = Some(crate::ops::parse_size(&next_arg(args, &mut i, arg)?)?)
+            }
+            "-framerate" => raw_rate = Some(next_arg(args, &mut i, arg)?),
+            "-pixel_format" | "-pix_fmt" => {
+                let name = next_arg(args, &mut i, arg)?;
+                raw_layout = Some(crate::ops::parse_pixel_layout(&name).ok_or_else(|| {
+                    Error::invalid_argument("rawvideo", format!("unknown pixel format '{name}'"))
+                })?);
+            }
             "-f" => format = Some(next_arg(args, &mut i, arg)?),
             "-ignore_editlist" => {
                 ignore_editlist = Some(crate::ffmpeg_compat::parse_editlist_bool(&next_arg(
@@ -302,13 +313,17 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     }
     let path =
         input.ok_or_else(|| Error::invalid_argument("ffprobe", "an input file is required"))?;
-    let raw = RawInput::resolve(
-        format.as_deref(),
-        &path,
-        codec_rate.or(rate),
-        None,
-        layout.selected(0, 0),
-    );
+    let raw = if RawInput::is_raw_video(format.as_deref(), &path, raw_size) {
+        Some(RawInput::video(raw_size, raw_layout, raw_rate.as_deref())?)
+    } else {
+        RawInput::resolve(
+            format.as_deref(),
+            &path,
+            codec_rate.or(rate),
+            None,
+            layout.selected(0, 0),
+        )
+    };
     let source = stdin_source(&path);
     let policy = ErrorPolicy::Resilient;
     let mut demux = crate::input_clock::open_input(

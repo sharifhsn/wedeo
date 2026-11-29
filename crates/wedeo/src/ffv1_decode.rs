@@ -99,26 +99,62 @@ impl Decoder for Pictures {
         let ox::Frame::Video(frame) = self.decoder.receive_frame().map_err(invalid)? else {
             return Err(invalid("expected a decoded picture"));
         };
-        if frame.image_planes().len() != layout.plane_count() {
-            return Err(invalid("unexpected plane count"));
-        }
         let mut planes = Vec::with_capacity(layout.plane_count());
-        for (i, src) in frame.image_planes().iter().enumerate() {
-            let (w, h) = layout
-                .plane_dims(self.width, self.height, i)
-                .ok_or_else(|| invalid("unknown plane dimensions"))?;
-            if src.stride != w || src.data.len() != w * h {
-                return Err(invalid(
-                    "decoded stride or size disagrees with configuration",
-                ));
+        if layout == PixelLayout::BGRA8 {
+            // Eight significant RGBA bits are carried as unshifted 16-bit
+            // GBRAP words in OxideAV. FFV1's public eight-bit alpha layout is BGRA.
+            let source = frame.image_planes();
+            let n = self.width as usize * self.height as usize;
+            if source.len() != 4
+                || source
+                    .iter()
+                    .any(|p| p.stride != 2 * self.width as usize || p.data.len() != 2 * n)
+            {
+                return Err(invalid("incorrect eight-bit RGBA storage"));
+            }
+            let mut buffer = Buffer::new(n * 4);
+            for (i, px) in buffer
+                .try_data_mut()
+                .unwrap()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                for (d, c) in px.iter_mut().zip([1, 0, 2, 3]) {
+                    let b = &source[c].data;
+                    *d = u8::try_from(u16::from_le_bytes([b[2 * i], b[2 * i + 1]]))
+                        .map_err(|_| invalid("sample exceeds eight coded bits"))?;
+                }
             }
             planes.push(BorderedPlane::from_buffer(
-                Buffer::from_slice(&src.data),
+                buffer,
                 0,
-                w as isize,
-                w,
-                h,
+                4 * self.width as isize,
+                4 * self.width as usize,
+                self.height as usize,
             ));
+        } else {
+            if frame.image_planes().len() != layout.plane_count() {
+                return Err(invalid("unexpected decoded plane count"));
+            }
+            for (i, src) in frame.image_planes().iter().enumerate() {
+                let (w, h) = layout
+                    .plane_dims(self.width, self.height, i)
+                    .ok_or_else(|| invalid("unknown plane dimensions"))?;
+                if src.stride != w || src.data.len() != w * h {
+                    return Err(invalid(
+                        "decoded stride or size disagrees with configuration",
+                    ));
+                }
+                planes.push(BorderedPlane::from_buffer(
+                    Buffer::from_slice(&src.data),
+                    0,
+                    w as isize,
+                    w,
+                    h,
+                ));
+            }
         }
         let mut f = VideoFrame::from_planes(self.width, self.height, layout, planes);
         f.color = self.color;

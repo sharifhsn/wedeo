@@ -11,6 +11,12 @@ pub fn layout(bytes: &[u8], inline: bool) -> Result<PixelLayout> {
         parse_configuration_record(bytes)
     }
     .map_err(|e| Error::invalid_data("ffv1", e.to_string()))?;
+    if conf.colorspace_type == ColorspaceType::Rgb
+        && conf.extra_plane
+        && conf.bits_per_raw_sample == 8
+    {
+        return Ok(PixelLayout::BGRA8);
+    }
     if pixel_format_for(&conf).is_none() {
         return Err(Error::unsupported("ffv1", "unmapped native pixel format"));
     }

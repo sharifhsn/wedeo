@@ -435,6 +435,15 @@ impl Muxer for MkvMuxer {
                     }
 
                     let mut video_el = Vec::new();
+                    if track.codec_id == CodecId::Rawvideo {
+                        let tag = v.layout.raw_fourcc().ok_or_else(|| {
+                            Error::unsupported(
+                                "mkv/rawvideo",
+                                "pixel format has no uncompressed FourCC",
+                            )
+                        })?;
+                        write_bytes_element(&mut video_el, crate::ebml::UNCOMPRESSED_FOURCC, &tag);
+                    }
                     write_uint_element(&mut video_el, PIXEL_WIDTH, u64::from(v.width));
                     write_uint_element(&mut video_el, PIXEL_HEIGHT, u64::from(v.height));
                     if v.crop != CropRect::ZERO {

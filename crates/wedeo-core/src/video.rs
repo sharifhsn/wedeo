@@ -419,6 +419,118 @@ impl PixelLayout {
         }
     }
 
+    /// Canonical raw picture FourCC, following FFmpeg raw_pix_fmt_tags.h.
+    pub fn raw_fourcc(self) -> Option<[u8; 4]> {
+        Some(match self {
+            Self::YUV420P => *b"I420",
+            Self::YUV422P => *b"Y42B",
+            Self::YUV444P => *b"444P",
+            Self::NV12 => *b"NV12",
+            Self::NV21 => *b"NV21",
+            Self::RGB24 => *b"RGB\x18",
+            Self::BGR24 => *b"BGR\x18",
+            Self::RGBA8 => *b"RGBA",
+            Self::BGRA8 => *b"BGRA",
+            Self::ARGB8 => *b"ARGB",
+            Self::ABGR8 => *b"ABGR",
+            Self::YUYV422 => *b"YUY2",
+            Self::UYVY422 => *b"UYVY",
+            Self::GRAY8 => *b"Y800",
+            Self::GRAY16LE => [b'Y', b'1', 0, 16],
+            l if l.packing == PlanePacking::Planar
+                && matches!(l.order, CompOrder::Yuv | CompOrder::Gbr)
+                && matches!(
+                    l.depth,
+                    SampleDepth::U8
+                        | SampleDepth::U10
+                        | SampleDepth::U12
+                        | SampleDepth::U14
+                        | SampleDepth::U16
+                ) =>
+            {
+                let sub = match l.subsampling {
+                    Subsampling::Cs420 => 11,
+                    Subsampling::Cs422 => 10,
+                    Subsampling::Cs444 => 0,
+                    _ => return None,
+                };
+                let mut tag = [
+                    if l.order == CompOrder::Gbr {
+                        b'G'
+                    } else {
+                        b'Y'
+                    },
+                    if l.alpha == AlphaMode::None {
+                        b'3'
+                    } else {
+                        b'4'
+                    },
+                    sub,
+                    l.depth.bits(),
+                ];
+                if l.endian == Endian::Big {
+                    tag.reverse();
+                }
+                tag
+            }
+            _ => return None,
+        })
+    }
+
+    pub fn from_raw_fourcc(tag: [u8; 4]) -> Option<Self> {
+        const RAW: &[PixelLayout] = &[
+            PixelLayout::YUV420P,
+            PixelLayout::YUV422P,
+            PixelLayout::YUV444P,
+            PixelLayout::GRAY8,
+            PixelLayout::GRAY16LE,
+            PixelLayout::RGB24,
+            PixelLayout::BGR24,
+            PixelLayout::RGBA8,
+            PixelLayout::BGRA8,
+            PixelLayout::ARGB8,
+            PixelLayout::ABGR8,
+            PixelLayout::NV12,
+            PixelLayout::NV21,
+            PixelLayout::YUYV422,
+            PixelLayout::UYVY422,
+        ];
+        if let Some(l) = RAW.iter().find(|l| l.raw_fourcc() == Some(tag)) {
+            return Some(*l);
+        }
+        let mut tag = tag;
+        let big = matches!(tag[3], b'Y' | b'G');
+        if big {
+            tag.reverse();
+        }
+        let layout = match (tag[0], tag[2]) {
+            (b'G', 0) => Self::GBRP,
+            (b'Y', 11) => Self::YUV420P,
+            (b'Y', 10) => Self::YUV422P,
+            (b'Y', 0) => Self::YUV444P,
+            _ => return None,
+        };
+        let depth = match tag[3] {
+            8 => SampleDepth::U8,
+            10 => SampleDepth::U10,
+            12 => SampleDepth::U12,
+            14 => SampleDepth::U14,
+            16 => SampleDepth::U16,
+            _ => return None,
+        };
+        let alpha = match tag[1] {
+            b'3' => AlphaMode::None,
+            b'4' => AlphaMode::Straight,
+            _ => return None,
+        };
+        Some(Self {
+            depth,
+            alpha,
+            endian: if big { Endian::Big } else { Endian::Little },
+            ..layout
+        })
+    }
+
     /// Compute `(width_bytes, height_rows)` for plane `plane_idx` of a `width x height` frame,
     /// using ceiling division (`div_ceil`) for odd-dimension chroma subsampling.
     pub const fn plane_dims(

@@ -108,6 +108,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
 
     let mut size: Option<(u32, u32)> = None;
     let mut pixel_layout = None;
+    let mut raw_video_rate = None;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u32> = None;
     let mut graph = None;
@@ -269,13 +270,31 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     }
                 }
                 codec_options.retain(|(k, _)| !k.starts_with("ar:") && !k.starts_with("ac:"));
-                let raw = RawInput::resolve(
-                    format.take().as_deref(),
-                    &path,
-                    sample_rate.take(),
-                    channels.take(),
-                    input_layouts.last_declared(),
-                );
+                let input_format = format.take();
+                let raw = if RawInput::is_raw_video(input_format.as_deref(), &path, size) {
+                    // Input-side -r overrides the raw clock. Keep unrelated output options scoped.
+                    if let Some((_, r)) = codec_options
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| matches!(k.as_str(), "r" | "r:v" | "r:v:0"))
+                    {
+                        raw_video_rate = Some(r.clone());
+                        codec_options.retain(|(k, _)| !matches!(k.as_str(), "r" | "r:v" | "r:v:0"));
+                    }
+                    Some(RawInput::video(
+                        size.take(),
+                        pixel_layout.take(),
+                        raw_video_rate.take().as_deref(),
+                    )?)
+                } else {
+                    RawInput::resolve(
+                        input_format.as_deref(),
+                        &path,
+                        sample_rate.take(),
+                        channels.take(),
+                        input_layouts.last_declared(),
+                    )
+                };
                 let demux_options = wedeo::core::DemuxOptions {
                     probe: probe.take(),
                     ignore_editlist: ignore_editlist.take(),
@@ -462,11 +481,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             "-vf" => {
                 codec_options.push(("filter:v".into(), next_arg(args, &mut i, "-vf")?));
             }
-            "-s" => {
+            "-framerate" => raw_video_rate = Some(next_arg(args, &mut i, arg)?),
+            "-video_size" | "-s" => {
                 let val = next_arg(args, &mut i, "-s")?;
                 size = Some(parse_size(&val)?);
             }
-            "-pix_fmt" => {
+            "-pixel_format" | "-pix_fmt" => {
                 let val = next_arg(args, &mut i, "-pix_fmt")?;
                 pixel_layout = Some(parse_pixel_layout(&val).ok_or_else(|| {
                     Error::invalid_argument("ffmpeg", format!("unknown pixel format '{val}'"))

@@ -2,6 +2,7 @@
 mod expression;
 use wedeo::core::*;
 use wedeo::graph::{GraphBuilder, NodeId};
+use wedeo::video_ops::planar::rgb;
 use wedeo::video_ops::{
     IDENTITY_DISPLAY_MATRIX, SwsOpList, SwsOptions, SwsScaler, VideoContract,
     planar::{Kernel, PlanarBackend, PlanarResize},
@@ -76,6 +77,8 @@ pub(crate) struct Step {
     pub output_location: ChromaLocation,
     input_range: ColorRange,
     pub output_range: ColorRange,
+    input_matrix: MatrixCoefficients,
+    pub output_matrix: MatrixCoefficients,
 }
 
 pub(crate) fn steps(
@@ -91,6 +94,7 @@ pub(crate) fn steps(
     let mut geometry = video.crop.display_size(video.width, video.height);
     let mut sar = video.sar;
     let mut current = video.layout;
+    let mut current_matrix = video.color.matrix;
     let explicit_range = requested_range.map(range).transpose()?.flatten();
     let range_for = |from: PixelLayout, to: PixelLayout, prior: ColorRange| {
         if from.model == to.model {
@@ -139,6 +143,15 @@ pub(crate) fn steps(
             }
             if let Some(list) = item.strip_prefix("format=") {
                 let selected = select_format(list, current, requested)?;
+                let next_matrix = rgb::output_color(
+                    current,
+                    selected,
+                    ColorDesc {
+                        matrix: current_matrix,
+                        ..video.color
+                    },
+                )
+                .matrix;
                 let next_range = if index + 1 == filters.len() && size.is_none() {
                     explicit_range
                 } else {
@@ -149,6 +162,8 @@ pub(crate) fn steps(
                     steps.push(Step {
                         size: geometry,
                         layout: selected,
+                        input_matrix: current_matrix,
+                        output_matrix: next_matrix,
                         flags: defaults,
                         sar,
                         input_range: current_range,
@@ -158,6 +173,7 @@ pub(crate) fn steps(
                     });
                 }
                 current_range = next_range;
+                current_matrix = next_matrix;
                 current = selected;
                 continue;
             }
@@ -167,6 +183,7 @@ pub(crate) fn steps(
             let mut spec = Dimensions::default();
             let mut input_loc = None;
             let mut output_loc = None;
+            let (mut in_matrix, mut out_matrix) = (None, None);
             let (mut in_range, mut out_range) = (None, None);
             let mut flags = defaults;
             let mut params = [None; 2];
@@ -185,6 +202,8 @@ pub(crate) fn steps(
                     }
                     Some(("in_range", v)) => in_range = range(v)?,
                     Some(("out_range", v)) => out_range = range(v)?,
+                    Some(("in_color_matrix", v)) => in_matrix = matrix(v)?,
+                    Some(("out_color_matrix", v)) => out_matrix = matrix(v)?,
                     Some(("in_chroma_loc", v)) => input_loc = location(v)?,
                     Some(("out_chroma_loc", v)) => output_loc = location(v)?,
                     Some(("size" | "s", v)) => {
@@ -269,6 +288,28 @@ pub(crate) fn steps(
             current_range = out_range
                 .or(last_range)
                 .unwrap_or_else(|| range_for(current, layout, current_range));
+            let input_matrix = in_matrix.unwrap_or(current_matrix);
+            let output_matrix = out_matrix.unwrap_or_else(|| {
+                rgb::output_color(
+                    current,
+                    layout,
+                    ColorDesc {
+                        matrix: current_matrix,
+                        ..video.color
+                    },
+                )
+                .matrix
+            });
+            if input_matrix != output_matrix
+                && current.model == ColorModel::Ycbcr
+                && layout.model == ColorModel::Ycbcr
+            {
+                return Err(Error::unsupported(
+                    "scale",
+                    "YUV matrix conversion requires an RGB intermediate",
+                ));
+            }
+            current_matrix = output_matrix;
             current = layout;
             let source_location = input_loc.unwrap_or(loc);
             loc = output_loc.unwrap_or(if loc == ChromaLocation::Unspecified {
@@ -283,6 +324,8 @@ pub(crate) fn steps(
             };
             steps.push(Step {
                 size: dims,
+                input_matrix,
+                output_matrix,
                 layout,
                 flags,
                 sar,
@@ -295,13 +338,28 @@ pub(crate) fn steps(
         }
     }
     let output = requested.unwrap_or(current);
-    if size.is_some() || (output != current && PlanarResize::can_convert(current, output)) {
+    if size.is_some()
+        || (output != current
+            && (PlanarResize::can_convert(current, output) || rgb::supports(current, output)))
+    {
         let size = size.unwrap_or(geometry);
         let size = validate(i64::from(size.0), i64::from(size.1))?;
+        let input_matrix = current_matrix;
+        current_matrix = rgb::output_color(
+            current,
+            output,
+            ColorDesc {
+                matrix: input_matrix,
+                ..video.color
+            },
+        )
+        .matrix;
         let input_range = current_range;
         current_range = explicit_range.unwrap_or_else(|| range_for(current, output, current_range));
         steps.push(Step {
             size,
+            input_matrix,
+            output_matrix: current_matrix,
             input_range,
             output_range: current_range,
             layout: output,
@@ -319,6 +377,8 @@ pub(crate) fn steps(
         let (dims, aspect) = steps.last().map_or((geometry, sar), |s| (s.size, s.sar));
         steps.push(Step {
             size: dims,
+            input_matrix: current_matrix,
+            output_matrix: current_matrix,
             layout: output,
             flags: defaults,
             sar: aspect,
@@ -357,6 +417,19 @@ fn select_format(
         "format",
         "cannot negotiate these alternative pixel formats",
     ))
+}
+
+fn matrix(name: &str) -> Result<Option<MatrixCoefficients>> {
+    Ok(Some(match name {
+        "auto" | "unknown" => return Ok(None),
+        "bt601" | "bt470" | "bt470bg" => MatrixCoefficients::Bt470bg,
+        "smpte170m" => MatrixCoefficients::Smpte170m,
+        "bt709" => MatrixCoefficients::Bt709,
+        "smpte240m" => MatrixCoefficients::Smpte240m,
+        "fcc" => MatrixCoefficients::Fcc,
+        "bt2020" | "bt2020nc" => MatrixCoefficients::Bt2020Ncl,
+        _ => return Err(bad(format!("unsupported color matrix '{name}'"))),
+    }))
 }
 
 fn range(v: &str) -> Result<Option<ColorRange>> {
@@ -507,7 +580,9 @@ pub(crate) fn attach(
         let mut color = src.color;
         color.chroma_location = s.output_location;
         color.range = s.output_range;
-        let dst = VideoContract::new(s.size.0, s.size.1, layout).with_color(color);
+        color.matrix = s.output_matrix;
+        let dst = VideoContract::new(s.size.0, s.size.1, layout)
+            .with_color(rgb::output_color(src.layout, layout, color));
         if src == dst && s.input_location == s.output_location && s.input_range == s.output_range {
             continue;
         }
@@ -517,6 +592,25 @@ pub(crate) fn attach(
         };
         let mut ops = SwsOpList::build(&src, &dst, opts)?;
         let next = if !gpu
+            && rgb::supports(src.layout, dst.layout)
+            && src.crop == CropRect::ZERO
+            && src.display_matrix == IDENTITY_DISPLAY_MATRIX
+        {
+            ops.src = src.clone();
+            ops.dst = dst.clone();
+            builder.add_sws_with_backend(
+                ops,
+                &rgb::Backend {
+                    kernel: s.flags.kernel,
+                    accurate: s.flags.accurate,
+                    bitexact: s.flags.bitexact,
+                    sar: s.sar,
+                    input_range: s.input_range,
+                    input_matrix: s.input_matrix,
+                    input_location: s.input_location,
+                },
+            )?
+        } else if !gpu
             && PlanarResize::can_convert(src.layout, dst.layout)
             && src.crop == CropRect::ZERO
             && src.display_matrix == IDENTITY_DISPLAY_MATRIX

@@ -23,6 +23,7 @@ mod hevc_decode;
 mod mpeg12_decode;
 #[cfg(feature = "prores")]
 mod prores;
+pub mod raw_video;
 mod reader;
 #[cfg(any(
     feature = "vp9-encode",
@@ -276,6 +277,7 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "png")]
     png::register(&mut reg);
 
+    raw_video::register(&mut reg);
     // Native container formats first (highest probe priority).
     #[cfg(feature = "mpegts")]
     {

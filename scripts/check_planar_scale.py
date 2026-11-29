@@ -21,7 +21,7 @@ def fixture(a,fmt,root,loc,bars=False):
     src=root/(fmt+"-"+loc+("-bars" if bars else "")+".mkv")
     w,h=82,58
     depth=16 if "16le" in fmt else 12 if "12le" in fmt else 10 if "10le" in fmt else 8
-    channel_count=1 if "gray" in fmt else 4 if "yuva" in fmt else 3
+    channel_count=1 if "gray" in fmt else 4 if ("yuva" in fmt or "gbra" in fmt) else 3
     data=bytearray()
     for t in range(3):
         for plane in range(channel_count):

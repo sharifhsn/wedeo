@@ -85,6 +85,7 @@ pub const DISPLAY_HEIGHT: u32 = 0x54BA;
 pub const DISPLAY_UNIT: u32 = 0x54B2;
 
 // Colour
+pub const UNCOMPRESSED_FOURCC: u32 = 0x2EB524;
 pub const COLOUR: u32 = 0x55B0;
 pub const MATRIX_COEFFICIENTS: u32 = 0x55B1;
 pub const BITS_PER_CHANNEL: u32 = 0x55B2;

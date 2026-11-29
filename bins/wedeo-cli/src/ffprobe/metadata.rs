@@ -47,12 +47,42 @@ pub(super) fn metadata_json(
             if let Some(ref pix) = t.pixel_layout {
                 obj.push(("pix_fmt".into(), JsonValue::Str(pix.clone())));
             }
+            if t.codec == "rawvideo"
+                && let Some(layout) = t
+                    .pixel_layout
+                    .as_ref()
+                    .and_then(|p| crate::ops::parse_pixel_layout(p))
+            {
+                let tag = layout.raw_fourcc().unwrap_or_default();
+                let label = tag
+                    .iter()
+                    .map(|&b| {
+                        if b.is_ascii_graphic() {
+                            char::from(b).to_string()
+                        } else {
+                            format!("[{b}]")
+                        }
+                    })
+                    .collect::<String>();
+                obj.push(("codec_tag_string".into(), JsonValue::Str(label)));
+                obj.push((
+                    "codec_tag".into(),
+                    JsonValue::Str(format!("0x{:04x}", u32::from_le_bytes(tag))),
+                ));
+            }
             if let Some(ref fps) = t.avg_frame_rate {
                 obj.push((
                     "r_frame_rate".into(),
                     JsonValue::Str(clock.ps_rate.map_or_else(|| fps.clone(), |r| r.to_string())),
                 ));
-                obj.push(("avg_frame_rate".into(), JsonValue::Str(fps.clone())));
+                obj.push((
+                    "avg_frame_rate".into(),
+                    JsonValue::Str(if rep.format_name == "rawvideo" {
+                        "0/0".into()
+                    } else {
+                        fps.clone()
+                    }),
+                ));
             }
             if let Some(sr) = t.sample_rate {
                 obj.push(("sample_rate".into(), JsonValue::Str(sr.to_string())));
@@ -169,6 +199,18 @@ pub(super) fn metadata_json(
         }
         if let Some(d) = rep.duration_sec {
             fmt_obj.push(("duration".into(), JsonValue::Str(format!("{d:.6}"))));
+        }
+        if rep.format_name == "rawvideo"
+            && let Some(size) = file_size(&rep.input)
+            && let Some(duration) = rep.duration_sec
+        {
+            let us = (duration * 1_000_000.).round() as u64;
+            if us > 0 {
+                fmt_obj.push((
+                    "bit_rate".into(),
+                    JsonValue::Str((u128::from(size) * 8_000_000 / u128::from(us)).to_string()),
+                ));
+            }
         }
         if !rep.metadata.is_empty() {
             let tags = rep

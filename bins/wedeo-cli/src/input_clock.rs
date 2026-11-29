@@ -70,6 +70,11 @@ pub(crate) struct InputClock {
 
 #[derive(Clone, Debug)]
 pub(crate) enum RawInput {
+    Video {
+        size: (u32, u32),
+        layout: PixelLayout,
+        fps: Rational,
+    },
     Pcm {
         format: RawPcm,
         rate: Option<u32>,
@@ -109,6 +114,69 @@ impl RawInput {
             },
         })
     }
+    pub fn is_raw_video(name: Option<&str>, path: &str, size: Option<(u32, u32)>) -> bool {
+        name == Some("rawvideo")
+            || (name.is_none()
+                && size.is_some()
+                && std::path::Path::new(path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| matches!(s, "yuv" | "rgb" | "cif" | "qcif")))
+    }
+
+    pub fn video(
+        size: Option<(u32, u32)>,
+        layout: Option<PixelLayout>,
+        rate: Option<&str>,
+    ) -> Result<Self> {
+        let size = size.ok_or_else(|| {
+            Error::invalid_argument("rawvideo", "specify input dimensions using -video_size WxH")
+        })?;
+        let fps = match rate.unwrap_or("25") {
+            "ntsc" => Rational::new(30000, 1001),
+            "ntsc-film" => Rational::new(24000, 1001),
+            "pal" => Rational::new(25, 1),
+            "film" => Rational::new(24, 1),
+            v => {
+                let bad = || Error::invalid_argument("rawvideo", "invalid rational frame rate");
+                let (num, den) = if let Some((n, d)) = v.split_once('/') {
+                    (n.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?)
+                } else if let Some((n, f)) = v.split_once('.') {
+                    if n.starts_with('-')
+                        || f.is_empty()
+                        || f.len() > 6
+                        || !f.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        return Err(bad());
+                    }
+                    let den = 10i32.pow(f.len() as u32);
+                    let num = n
+                        .parse::<i32>()
+                        .ok()
+                        .and_then(|n| n.checked_mul(den))
+                        .and_then(|n| n.checked_add(f.parse().unwrap_or(0)))
+                        .ok_or_else(bad)?;
+                    (num, den)
+                } else {
+                    (v.parse().map_err(|_| bad())?, 1)
+                };
+                if num <= 0 || den <= 0 {
+                    return Err(bad());
+                }
+                {
+                    let mut fps = Rational::new(num, den);
+                    fps.reduce(i32::MAX as i64);
+                    fps
+                }
+            }
+        };
+        Ok(Self::Video {
+            size,
+            layout: layout.unwrap_or(PixelLayout::YUV420P),
+            fps,
+        })
+    }
+
     pub fn open(
         &self,
         reg: &Registry,
@@ -122,6 +190,9 @@ impl RawInput {
             None => Box::new(FileSource::open(path)?),
         };
         match self {
+            Self::Video { size, layout, fps } => {
+                wedeo::raw_video::open(source, *size, *layout, *fps)
+            }
             Self::Pcm {
                 format,
                 rate,

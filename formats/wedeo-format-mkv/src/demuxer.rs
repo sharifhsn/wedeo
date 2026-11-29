@@ -679,6 +679,7 @@ impl MkvDemuxer {
         let mut display_unit = 0u64;
         let mut crop = CropRect::ZERO;
         let mut color = ColorDesc::UNSPECIFIED;
+        let mut raw_tag = None;
         let mut bits_per_channel = 0u32;
         let mut chroma_sub_h = 0u32;
         let mut chroma_sub_v = 0u32;
@@ -727,6 +728,7 @@ impl MkvDemuxer {
                         &mut bits_per_channel,
                         &mut chroma_sub_h,
                         &mut chroma_sub_v,
+                        &mut raw_tag,
                         &mut pending_side_data,
                     )?;
                 }
@@ -858,7 +860,16 @@ impl MkvDemuxer {
                     Rational::new(0, 1)
                 };
 
-                let layout = if codec_id == CodecId::Hevc {
+                let layout = if codec_id == CodecId::Rawvideo {
+                    raw_tag
+                        .and_then(PixelLayout::from_raw_fourcc)
+                        .ok_or_else(|| {
+                            Error::unsupported(
+                                "mkv/rawvideo",
+                                "missing or unsupported uncompressed FourCC",
+                            )
+                        })?
+                } else if codec_id == CodecId::Hevc {
                     wedeo_syntax::hevc::hvcc_pixel_layout(&codec_private).unwrap_or(layout)
                 } else {
                     layout
@@ -1054,6 +1065,7 @@ impl MkvDemuxer {
         bits_per_channel: &mut u32,
         chroma_sub_h: &mut u32,
         chroma_sub_v: &mut u32,
+        raw_tag: &mut Option<[u8; 4]>,
         side_data: &mut Vec<SideData>,
     ) -> Result<()> {
         while self.io.tell() < end_pos {
@@ -1062,6 +1074,15 @@ impl MkvDemuxer {
             };
             let child_end = child.end_offset().unwrap_or(end_pos).min(end_pos);
             match child.id {
+                crate::ebml::UNCOMPRESSED_FOURCC => {
+                    if child.size != 4 {
+                        return Err(Error::invalid_data(
+                            "mkv/rawvideo",
+                            "uncompressed FourCC must be four bytes",
+                        ));
+                    }
+                    *raw_tag = read_bytes(&mut self.io, child.size)?.try_into().ok();
+                }
                 PIXEL_WIDTH => *pixel_width = read_uint(&mut self.io, child.size)? as u32,
                 PIXEL_HEIGHT => *pixel_height = read_uint(&mut self.io, child.size)? as u32,
                 DISPLAY_WIDTH => {

@@ -197,6 +197,18 @@ wedeo transcode -i input.mkv --size 640x360 --video ffv1 -o resized.mkv
 
 The CPU scaler filters planar YUV and gray samples at native precision. It supports point (`neighbor`), bilinear, bicubic, Lanczos, area, Gaussian, sinc, spline, bicublin and experimental kernels. To select the output sample format, use `-pix_fmt` or follow the scale filter with `format=yuv420p`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
 
+### Pipe raw RGB, YUV and alpha planes
+
+The raw video muxer writes tightly packed visible rows in frame order. The raw demuxer takes geometry, pixel layout and frame rate before the input. It accepts a file or stdin and rejects a partial final picture. A raw file carries no headers or timestamps of its own.
+
+```sh
+wedeo ffmpeg -i clip.mp4 -map 0:v:0 -frames:v 1 -pix_fmt rgb24 -f rawvideo frame.rgb
+wedeo ffmpeg -f rawvideo -pixel_format rgba -video_size 640x360 -framerate 24 -i pipe:0 -vf "scale=320:180,format=yuva420p" -c:v ffv1 clip.mkv
+wedeo ffprobe -f rawvideo -pixel_format rgb24 -video_size 640x360 -framerate 30000/1001 -show_packets -of json frames.rgb
+```
+
+The CPU scaler supports integer planar GBR and packed RGB24, BGR24, RGBA, BGRA, ARGB and ABGR at the RGB boundary. For example, use `scale=640:-2:out_color_matrix=bt709:out_range=tv` to convert RGB to limited-range BT.709 YUV. Use `in_color_matrix` to specify the YUV source matrix when converting to RGB.
+
 ### Read and write HEVC
 
 ```sh

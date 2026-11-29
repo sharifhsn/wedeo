@@ -5,6 +5,7 @@ use std::sync::Arc;
 use wedeo_core::*;
 
 mod axis;
+pub mod rgb;
 use axis::Axis;
 pub use axis::Kernel;
 
@@ -82,6 +83,8 @@ struct Plane {
     src_depth: u8,
     dst_depth: u8,
     dither_offset: usize,
+    dither_input: bool,
+    load_zero_taps: bool,
     range: Option<RangeMap>,
     unscaled_depth: Option<bool>,
     accurate: bool,
@@ -140,61 +143,11 @@ impl Plane {
             return Ok(());
         }
         self.tags.fill(usize::MAX);
-        let deep = self.src_depth > 8;
         let internal = if self.dst_depth == 16 { 19 } else { 15 };
-        let shift = 14 + self.src_depth - internal;
-        let limit = (1i32 << internal) - 1;
         for dy in 0..self.height {
+            self.prepare(src, dy)?;
             let sy = self.y.starts[dy];
             let weights = self.y.row(dy);
-            for (j, &weight) in weights.iter().enumerate() {
-                if weight == 0 {
-                    continue;
-                }
-                let iy = sy + j;
-                let slot = iy % self.y.taps;
-                if self.tags[slot] == iy {
-                    continue;
-                }
-                let Some(src) = src else {
-                    // A gray input supplies neutral chroma in horizontal filter
-                    // precision. FFmpeg skips horizontal chroma conversion in this
-                    // case and still applies the vertical filter and dither.
-                    let neutral = 1i64 << (internal - 1);
-                    self.ring[slot * self.width..(slot + 1) * self.width].fill(neutral as i32);
-                    self.tags[slot] = iy;
-                    continue;
-                };
-                let line = src
-                    .row(iy)
-                    .ok_or_else(|| Error::invalid_data("scale", "missing source row"))?;
-                let bytes = self.src_width * if deep { 2 } else { 1 };
-                if line.len() < bytes {
-                    return Err(Error::invalid_data("scale", "short source row"));
-                }
-                for (dx, &ix) in self.x.starts.iter().enumerate() {
-                    let mut sum = 0i64;
-                    for (k, &c) in self.x.row(dx).iter().enumerate() {
-                        if c == 0 {
-                            continue;
-                        }
-                        let x = ix + k;
-                        let pixel = if deep {
-                            u16::from_le_bytes([line[x * 2], line[x * 2 + 1]])
-                        } else {
-                            u16::from(line[x])
-                        };
-                        sum += i64::from(pixel) * i64::from(c);
-                    }
-                    let horizontal = (sum >> shift).clamp(
-                        if internal == 15 { -32768 } else { i64::MIN },
-                        i64::from(limit),
-                    );
-                    self.ring[slot * self.width + dx] =
-                        self.range.map_or(horizontal, |r| r.map(horizontal)) as i32;
-                }
-                self.tags[slot] = iy;
-            }
             let out = dst
                 .row_mut(dy)
                 .ok_or_else(|| Error::invalid_data("scale", "missing destination row"))?;
@@ -205,7 +158,7 @@ impl Plane {
                 && (dy << usize::from(self.vertical_sub)) + 2 < full_height as usize;
             for dx in 0..self.width {
                 let output_shift = 12 + internal - self.dst_depth;
-                let rounding = if deep && self.dst_depth == 8 {
+                let rounding = if self.dither_input && self.dst_depth == 8 {
                     i64::from(DITHER[dy & 7][(dx + self.dither_offset) & 7])
                 } else {
                     64
@@ -230,6 +183,74 @@ impl Plane {
             }
         }
         Ok(())
+    }
+    fn prepare(&mut self, src: Option<&BorderedPlane>, dy: usize) -> Result<()> {
+        let deep = self.src_depth > 8;
+        let internal = if self.dst_depth == 16 { 19 } else { 15 };
+        let shift = 14 + self.src_depth - internal;
+        let limit = (1i32 << internal) - 1;
+        let sy = self.y.starts[dy];
+        let weights = self.y.row(dy);
+        for (j, &weight) in weights.iter().enumerate() {
+            if weight == 0 && !self.load_zero_taps {
+                continue;
+            }
+            let iy = sy + j;
+            let slot = iy % self.y.taps;
+            if self.tags[slot] == iy {
+                continue;
+            }
+            let Some(src) = src else {
+                // A gray input supplies neutral chroma in horizontal filter
+                // precision. FFmpeg skips horizontal chroma conversion in this
+                // case and still applies the vertical filter and dither.
+                let neutral = 1i64 << (internal - 1);
+                self.ring[slot * self.width..(slot + 1) * self.width].fill(neutral as i32);
+                self.tags[slot] = iy;
+                continue;
+            };
+            let line = src
+                .row(iy)
+                .ok_or_else(|| Error::invalid_data("scale", "missing source row"))?;
+            let bytes = self.src_width * if deep { 2 } else { 1 };
+            if line.len() < bytes {
+                return Err(Error::invalid_data("scale", "short source row"));
+            }
+            for (dx, &ix) in self.x.starts.iter().enumerate() {
+                let mut sum = 0i64;
+                for (k, &c) in self.x.row(dx).iter().enumerate() {
+                    if c == 0 {
+                        continue;
+                    }
+                    let x = ix + k;
+                    let pixel = if deep {
+                        u16::from_le_bytes([line[x * 2], line[x * 2 + 1]])
+                    } else {
+                        u16::from(line[x])
+                    };
+                    sum += i64::from(pixel) * i64::from(c);
+                }
+                let horizontal = (sum >> shift).clamp(
+                    if internal == 15 { -32768 } else { i64::MIN },
+                    i64::from(limit),
+                );
+                self.ring[slot * self.width + dx] =
+                    self.range.map_or(horizontal, |r| r.map(horizontal)) as i32;
+            }
+            self.tags[slot] = iy;
+        }
+        Ok(())
+    }
+    fn vertical_sum(&self, x: usize, y: usize) -> i64 {
+        let start = self.y.starts[y];
+        self.y
+            .row(y)
+            .iter()
+            .enumerate()
+            .map(|(j, &c)| {
+                i64::from(self.ring[((start + j) % self.y.taps) * self.width + x]) * i64::from(c)
+            })
+            .sum()
     }
 }
 
@@ -400,6 +421,8 @@ impl PlanarResize {
                                 && (layout.model == ColorModel::Ycbcr
                                     || input.color.range == ColorRange::Limited)),
                     ),
+                load_zero_taps: false,
+                dither_input: layout.depth.bits() > 8,
                 dither_offset: if output.layout.model == ColorModel::Ycbcr && i == 2 {
                     3
                 } else {

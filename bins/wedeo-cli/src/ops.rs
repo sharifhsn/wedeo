@@ -2655,7 +2655,10 @@ fn build_transcode_graph(
                 if let Some(last) = steps.last() {
                     dst_color.chroma_location = last.output_location;
                     dst_color.range = last.output_range;
+                    dst_color.matrix = last.output_matrix;
                 }
+                dst_color =
+                    wedeo::video_ops::planar::rgb::output_color(vp.layout, dst_layout, dst_color);
                 let mut enc_contract =
                     VideoContract::new(dst_w, dst_h, dst_layout).with_color(dst_color);
                 if steps.is_empty()
@@ -4590,7 +4593,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
-        "ivf" | "hevc" => mt == MediaType::Video,
+        "rawvideo" | "ivf" | "hevc" => mt == MediaType::Video,
         "mp4" | "mov" | "mpegts" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
             matches!(
