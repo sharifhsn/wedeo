@@ -400,7 +400,7 @@ impl PlanarResize {
                                 && (layout.model == ColorModel::Ycbcr
                                     || input.color.range == ColorRange::Limited)),
                     ),
-                dither_offset: if layout.model == ColorModel::Ycbcr && i == 2 {
+                dither_offset: if output.layout.model == ColorModel::Ycbcr && i == 2 {
                     3
                 } else {
                     0
