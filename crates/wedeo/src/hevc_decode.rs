@@ -19,7 +19,7 @@ impl DecoderFactory for Factory {
         &DecoderDescriptor {
             codec_id: CodecId::Hevc,
             name: "hevc",
-            long_name: "HEVC 8/10-bit 4:2:0, fixed hvcC track or Annex B",
+            long_name: "HEVC fixed hvcC tracks and Annex B elementary video",
             media_type: MediaType::Video,
         }
     }
@@ -48,12 +48,6 @@ impl DecoderFactory for Factory {
             }
             if n.header.nal_unit_type == 33 {
                 let candidate = Geometry::from_sps(&n.rbsp)?;
-                if !matches!(
-                    candidate.layout,
-                    PixelLayout::YUV420P | PixelLayout::YUV420P10LE
-                ) {
-                    return Err(unsupported("hvcC decoder requires 8- or 10-bit 4:2:0"));
-                }
                 if geometry.is_some_and(|g| g != candidate) {
                     return Err(unsupported("changing sequence geometry"));
                 }
@@ -222,7 +216,7 @@ impl Pictures {
             f.output_picture()
         };
         let g = self.geometry;
-        let wide = g.layout == PixelLayout::YUV420P10LE;
+        let wide = g.layout.depth != SampleDepth::U8;
         let bytes_per_sample = if wide { 2 } else { 1 };
         let (y, u, v) = pic.into_planes();
         let mut planes = Vec::with_capacity(3);

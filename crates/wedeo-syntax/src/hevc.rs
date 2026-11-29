@@ -236,9 +236,10 @@ impl Geometry {
         if s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
             return Err(Error::unsupported("hevc/sps", "unequal component depths"));
         }
-        let (base, crop_scale) = match s.chroma_format_idc {
-            1 => (PixelLayout::YUV420P, 2u32),
-            3 if !s.separate_colour_plane_flag => (PixelLayout::YUV444P, 1),
+        let (base, crop_x, crop_y) = match s.chroma_format_idc {
+            1 => (PixelLayout::YUV420P, 2u32, 2u32),
+            2 => (PixelLayout::YUV422P, 2, 1),
+            3 if !s.separate_colour_plane_flag => (PixelLayout::YUV444P, 1, 1),
             _ => {
                 return Err(Error::unsupported(
                     "hevc/sps",
@@ -261,7 +262,7 @@ impl Geometry {
                 "coded picture exceeds 32 megapixels",
             ));
         }
-        let crop = |size: u32, a: u32, b: u32| {
+        let crop = |size: u32, a: u32, b: u32, crop_scale| {
             a.checked_add(b)
                 .and_then(|n| n.checked_mul(crop_scale))
                 .and_then(|n| size.checked_sub(n))
@@ -270,8 +271,18 @@ impl Geometry {
         };
         let c = s.conformance_window;
         Ok(Self {
-            width: crop(s.pic_width_in_luma_samples, c.left_offset, c.right_offset)?,
-            height: crop(s.pic_height_in_luma_samples, c.top_offset, c.bottom_offset)?,
+            width: crop(
+                s.pic_width_in_luma_samples,
+                c.left_offset,
+                c.right_offset,
+                crop_x,
+            )?,
+            height: crop(
+                s.pic_height_in_luma_samples,
+                c.top_offset,
+                c.bottom_offset,
+                crop_y,
+            )?,
             layout,
         })
     }
