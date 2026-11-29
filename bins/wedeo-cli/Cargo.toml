@@ -21,7 +21,7 @@ gpu-wgpu = ["wedeo/gpu-wgpu"]
 [dependencies]
 wedeo = { workspace = true, features = ["rav1d"] }
 sha2 = "0.10.9"
-image = { version = "=0.25.10", default-features = false, features = ["jpeg", "png"] }
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 
 [dev-dependencies]
 serde_json = "1"
