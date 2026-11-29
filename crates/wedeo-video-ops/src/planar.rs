@@ -161,8 +161,7 @@ impl Plane {
                     // precision. FFmpeg skips horizontal chroma conversion in this
                     // case and still applies the vertical filter and dither.
                     let neutral = 1i64 << (internal - 1);
-                    self.ring[slot * self.width..(slot + 1) * self.width]
-                        .fill(neutral as i32);
+                    self.ring[slot * self.width..(slot + 1) * self.width].fill(neutral as i32);
                     self.tags[slot] = iy;
                     continue;
                 };
