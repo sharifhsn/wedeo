@@ -24,8 +24,14 @@ fn image_error(err: image::ImageError) -> Error {
 /// Decode only the first displayed picture. PNG's strict single-picture RGBA
 /// contract remains available separately through frame-rgba8.
 fn still_picture(path: &str) -> Result<Option<DynamicImage>> {
-    let mut file = File::open(path).map_err(|e| Error::io(NAME, &e))?;
+    let file = File::open(path).map_err(|e| Error::io(NAME, &e))?;
     let length = file.metadata().map_err(|e| Error::io(NAME, &e))?.len();
+    decode_still(file, length)
+}
+
+const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
+
+fn decode_still(mut file: impl Read + Seek, length: u64) -> Result<Option<DynamicImage>> {
     let reader = ImageReader::new(BufReader::new(&mut file))
         .with_guessed_format()
         .map_err(|e| Error::io(NAME, &e))?;
@@ -36,13 +42,14 @@ fn still_picture(path: &str) -> Result<Option<DynamicImage>> {
                 | ImageFormat::Jpeg
                 | ImageFormat::Bmp
                 | ImageFormat::Gif
+                | ImageFormat::Pnm
                 | ImageFormat::Tiff
                 | ImageFormat::WebP
         )
     ) {
         return Ok(None);
     }
-    if length > 256 * 1024 * 1024 {
+    if length > MAX_ENCODED_BYTES {
         return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
     }
     let bmp = reader.format() == Some(ImageFormat::Bmp);
@@ -60,7 +67,7 @@ fn still_picture(path: &str) -> Result<Option<DynamicImage>> {
 
 // FFmpeg reads the reserved fourth byte of 32-bit BI_RGB as alpha whenever
 // any pixel uses it. The image crate returns RGB only for this BMP subtype.
-fn bmp_alpha(file: &mut File, image: DynamicImage) -> io::Result<DynamicImage> {
+fn bmp_alpha(file: &mut (impl Read + Seek), image: DynamicImage) -> io::Result<DynamicImage> {
     file.rewind()?;
     let mut reader = BufReader::new(file);
     let header = reader.fill_buf()?;
@@ -104,7 +111,7 @@ fn bmp_alpha(file: &mut File, image: DynamicImage) -> io::Result<DynamicImage> {
 }
 
 pub(crate) fn convert(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: wedeo frame-image --to <bmp|gif|jpeg|png|tiff|webp|rgba8> <file>\nWrites the first oriented picture to stdout at 8 bits per channel.";
+    const USAGE: &str = "Usage: wedeo frame-image --to <bmp|gif|jpeg|pam|png|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. PNG, TIFF and PAM preserve 16-bit integer samples.";
     if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
         return Ok(());
@@ -120,25 +127,86 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         "gif" => Some(ImageFormat::Gif),
         "jpeg" => Some(ImageFormat::Jpeg),
         "png" => Some(ImageFormat::Png),
+        "pam" => Some(ImageFormat::Pnm),
         "tiff" => Some(ImageFormat::Tiff),
         "webp" => Some(ImageFormat::WebP),
-        "rgba8" => None,
+        "rgba8" | "rgba64le" => None,
         _ => return Err(Error::invalid_argument("frame-image", USAGE)),
     };
-    let image = still_picture(path)?
-        .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?
-        .into_rgba8();
+    let image = if matches!(path.as_str(), "-" | "pipe:0") {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_ENCODED_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::io("frame-image", &e))?;
+        let len = bytes.len() as u64;
+        decode_still(io::Cursor::new(bytes), len)?
+    } else {
+        still_picture(path)?
+    }
+    .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
     let Some(target) = target else {
+        if format == "rgba64le" {
+            let mut rgba = image.into_rgba16();
+            if cfg!(target_endian = "big") {
+                for sample in rgba.as_flat_samples_mut().samples {
+                    *sample = sample.to_le();
+                }
+            }
+            let output = DynamicImage::ImageRgba16(rgba);
+            return write_pixels(
+                output.as_bytes(),
+                output.width(),
+                output.height(),
+                8,
+                "rgba64le",
+            );
+        }
+        let image = image.into_rgba8();
         return write_pixels(image.as_raw(), image.width(), image.height(), 4, "rgba8");
     };
-    let image = DynamicImage::ImageRgba8(image);
-    let output = if target == ImageFormat::Jpeg {
+    let deep = matches!(
+        image,
+        DynamicImage::ImageLuma16(_)
+            | DynamicImage::ImageLumaA16(_)
+            | DynamicImage::ImageRgb16(_)
+            | DynamicImage::ImageRgba16(_)
+    );
+    let output = if deep
+        && matches!(
+            target,
+            ImageFormat::Png | ImageFormat::Tiff | ImageFormat::Pnm
+        ) {
+        // The TIFF encoder supports gray and RGBA but has no gray-alpha encoding.
+        if target == ImageFormat::Tiff && matches!(image, DynamicImage::ImageLumaA16(_)) {
+            DynamicImage::ImageRgba16(image.into_rgba16())
+        } else {
+            image
+        }
+    } else if target == ImageFormat::Jpeg {
         DynamicImage::ImageRgb8(image.into_rgb8())
     } else {
-        image
+        DynamicImage::ImageRgba8(image.into_rgba8())
     };
     let mut bytes = io::Cursor::new(Vec::new());
-    output.write_to(&mut bytes, target).map_err(image_error)?;
+    if let (ImageFormat::Pnm, DynamicImage::ImageLumaA16(samples)) = (target, &output) {
+        // image 0.25.10 decodes LA16 PAM, but its encoder rejects that tuple.
+        let buffer = bytes.get_mut();
+        write!(
+            buffer,
+            "P7\nWIDTH {}\nHEIGHT {}\nDEPTH 2\nMAXVAL 65535\nTUPLTYPE GRAYSCALE_ALPHA\nENDHDR\n",
+            output.width(),
+            output.height()
+        )
+        .map_err(|e| Error::io("frame-image", &e))?;
+        buffer.reserve(samples.as_raw().len() * 2);
+        for sample in samples.as_raw() {
+            buffer.extend_from_slice(&sample.to_be_bytes());
+        }
+    } else {
+        output.write_to(&mut bytes, target).map_err(image_error)?;
+    }
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(bytes.get_ref())
@@ -243,7 +311,13 @@ pub(crate) fn rgba8(reg: &Registry, args: &[String]) -> Result<()> {
     write_pixels(plane.buffer.data(), frame.width, frame.height, 4, "rgba8")
 }
 
-fn write_pixels(bytes: &[u8], width: u32, height: u32, channels: u32, format: &str) -> Result<()> {
+fn write_pixels(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    bytes_per_pixel: u32,
+    format: &str,
+) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(bytes)
@@ -251,7 +325,7 @@ fn write_pixels(bytes: &[u8], width: u32, height: u32, channels: u32, format: &s
         .map_err(|e| Error::io("frame export", &e))?;
     eprintln!(
         "{{\"width\":{width},\"height\":{height},\"stride\":{},\"pixel_format\":\"{format}\"}}",
-        width * channels
+        width * bytes_per_pixel
     );
     Ok(())
 }

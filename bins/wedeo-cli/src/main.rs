@@ -124,7 +124,7 @@ Usage:
 Commands:
   studio        Open the browser studio (use --url to print the link)
   inspect       Inspect container AST, tracks, colorimetry, packets/GOP/NALs, and StreamHealth
-  frame-image   Convert the first still picture to BMP, GIF, JPEG, PNG, TIFF, WebP or RGBA8
+  frame-image   Convert the first still picture to an image, packed RGBA8 or RGBA64LE
   frame-png     Encode one RGB_ALPHA PAM or packed RGBA8 raster as PNG on stdout
   frame-rgba8   Export one static PNG as straight, tightly packed RGBA8
   frame-rgb24   Write packed RGB pixels from a supported image or first decoded video picture
