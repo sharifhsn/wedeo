@@ -21,7 +21,7 @@ members = [
     "bins/wedeo-cli",
     "tests/wedeo-oracle",
 ]
-exclude = ["bins/wedeo-wasm", "vendor/rusty_aac", "vendor/opus1", "vendor/rust_h265"]
+exclude = ["bins/wedeo-wasm", "vendor/rusty_aac", "vendor/opus1", "vendor/rust_h265", "vendor/oxideav-h265"]
 resolver = "3"
 
 [profile.wasm-release]

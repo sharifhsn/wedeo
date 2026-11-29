@@ -46,7 +46,7 @@ veloster-mpeg2v = { version="=0.1.10", optional=true, default-features=false }
 oxideav-prores = { version="=0.1.1", optional=true }
 oxideav-ffv1 = { version = "=0.0.11", optional = true }
 rust_h265 = { path = "../../vendor/rust_h265", version = "=0.4.1", optional = true }
-oxideav-h265 = { version = "=0.0.15", optional = true }
+oxideav-h265 = { path = "../../vendor/oxideav-h265", version = "=0.0.15", optional = true }
 oxideav-core = { version = "0.1", optional = true }
 oxideav-vp9 = { version = "=0.0.13", optional = true }
 oxideav-vp8 = { version = "=0.2.7", optional = true, default-features = false }
