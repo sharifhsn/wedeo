@@ -665,6 +665,7 @@ fn write_stbl(track: &TrackState, fragmented: bool) -> Vec<u8> {
 fn write_stsd(track: &TrackState) -> Vec<u8> {
     let entry = match track.codec_id {
         CodecId::Mpeg4
+        | CodecId::Mjpeg
         | CodecId::H264
         | CodecId::Hevc
         | CodecId::Av1
@@ -782,7 +783,8 @@ fn write_stss(track: &TrackState) -> Vec<u8> {
 fn write_visual_entry(track: &TrackState) -> Vec<u8> {
     let tag = track.codec_tag.to_be_bytes();
     let fourcc = match track.codec_id {
-        CodecId::Mpeg4 => b"mp4v",
+        CodecId::Mjpeg if track.quicktime => b"jpeg",
+        CodecId::Mpeg4 | CodecId::Mjpeg => b"mp4v",
         CodecId::H264 => b"avc1",
         CodecId::Hevc => b"hvc1",
         CodecId::Prores
@@ -833,7 +835,7 @@ fn write_visual_entry(track: &TrackState) -> Vec<u8> {
         }
         c.extend_from_slice(&mp4_box(b"clap", &aperture));
     }
-    if track.codec_id == CodecId::Mpeg4 {
+    if track.codec_id == CodecId::Mpeg4 || track.codec_id == CodecId::Mjpeg && !track.quicktime {
         c.extend_from_slice(&write_esds(track));
     }
     if !track.extradata.is_empty() {
@@ -1180,6 +1182,8 @@ fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
         } else {
             0x69
         }
+    } else if track.codec_id == CodecId::Mjpeg {
+        0x6c
     } else if track.codec_id == CodecId::Mpeg4 {
         0x20
     } else if track.codec_id == CodecId::Vorbis {
@@ -1187,11 +1191,13 @@ fn build_es_descriptor(track: &TrackState) -> Vec<u8> {
     } else {
         0x40
     });
-    dec_config_content.push(if track.codec_id == CodecId::Mpeg4 {
-        0x11
-    } else {
-        0x15
-    });
+    dec_config_content.push(
+        if matches!(track.codec_id, CodecId::Mpeg4 | CodecId::Mjpeg) {
+            0x11
+        } else {
+            0x15
+        },
+    );
     dec_config_content.extend_from_slice(&[0u8; 3]);
     let max_bitrate = if track.bit_rate > 0 {
         track.bit_rate as u32

@@ -663,7 +663,9 @@ impl Mp4Muxer {
                 .contains(wedeo_core::TrackDisposition::DEFAULT)
                 || (first && defaults[kind] == 0);
             let mut timescale = compute_timescale(desc);
-            if self.clipped_copy && desc.params.video().is_some() {
+            if (self.clipped_copy || desc.codec_id == CodecId::Mjpeg)
+                && desc.params.video().is_some()
+            {
                 while timescale < 10000 {
                     timescale *= 2;
                 }
@@ -1956,6 +1958,7 @@ fn is_supported_codec(codec_id: CodecId) -> bool {
     matches!(
         codec_id,
         CodecId::Mpeg4
+            | CodecId::Mjpeg
             | CodecId::H264
             | CodecId::Hevc
             | CodecId::Av1
@@ -2113,7 +2116,10 @@ fn compute_timescale(desc: &wedeo_core::TrackDescriptor) -> u32 {
     {
         return audio.sample_rate;
     }
-    if desc.time_base.is_valid() && desc.time_base.num == 1 && desc.time_base.den > 0 {
+    if desc.time_base.is_valid()
+        && (desc.time_base.num == 1 || desc.codec_id == CodecId::Mjpeg)
+        && desc.time_base.den > 0
+    {
         return desc.time_base.den as u32;
     }
     match &desc.params {

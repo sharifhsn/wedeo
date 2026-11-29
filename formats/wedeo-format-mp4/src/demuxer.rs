@@ -567,7 +567,7 @@ impl Mp4Demuxer {
             };
 
             let (codec_id, params) = if tps.is_video() {
-                let Some(codec_id) = map_video_codec(&stsd.fourcc) else {
+                let Some(codec_id) = map_video_codec(&stsd.fourcc, stsd.esds_object_type) else {
                     continue;
                 };
                 let mut vp = VideoStreamParams::new(
@@ -1980,13 +1980,14 @@ impl Demuxer for Mp4Demuxer {
 // Codec mapping helpers
 // ---------------------------------------------------------------------------
 
-fn map_video_codec(fourcc: &[u8; 4]) -> Option<CodecId> {
+fn map_video_codec(fourcc: &[u8; 4], object_type: Option<u8>) -> Option<CodecId> {
     match fourcc {
         b"avc1" | b"avc3" => Some(CodecId::H264),
         b"hvc1" | b"hev1" => Some(CodecId::Hevc),
         b"av01" => Some(CodecId::Av1),
         b"vp09" => Some(CodecId::Vp9),
         b"vp08" => Some(CodecId::Vp8),
+        b"mp4v" if object_type == Some(0x6c) => Some(CodecId::Mjpeg),
         b"mp4v" => Some(CodecId::Mpeg4),
         b"jpeg" => Some(CodecId::Mjpeg),
         b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" => Some(CodecId::Prores),
