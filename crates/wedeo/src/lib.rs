@@ -25,9 +25,12 @@ mod hevc_decode;
 mod mpeg12_decode;
 #[cfg(feature = "prores")]
 mod prores;
+#[cfg(feature = "prores")]
+pub use prores::prores_output_format;
 pub mod raw_video;
 mod reader;
 #[cfg(any(
+    feature = "prores",
     feature = "vp8-encode",
     feature = "vp9-encode",
     feature = "ffv1-encode",
@@ -324,6 +327,8 @@ pub fn native_registry() -> Registry {
 
     #[cfg(feature = "prores")]
     reg.register_decoder(std::sync::Arc::new(prores::Factory));
+    #[cfg(feature = "prores")]
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Prores));
 
     #[cfg(feature = "mpeg12")]
     for codec in [CodecId::Mpeg1video, CodecId::Mpeg2video] {

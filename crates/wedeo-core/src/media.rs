@@ -234,7 +234,7 @@ impl CodecId {
             "vp9" | "libvpx-vp9" => Self::Vp9,
             "av1" | "libaom-av1" | "librav1e" | "libsvtav1" => Self::Av1,
             "ffv1" => Self::Ffv1,
-            "prores" => Self::Prores,
+            "prores" | "prores_ks" => Self::Prores,
             "pcm_s8" => Self::PcmS8,
             "pcm_u8" => Self::PcmU8,
             "pcm_s16le" => Self::PcmS16le,

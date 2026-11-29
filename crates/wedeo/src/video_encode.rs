@@ -3,6 +3,8 @@ use oxideav_core as ox;
 use wedeo_core::*;
 
 pub(crate) enum Factory {
+    #[cfg(feature = "prores")]
+    Prores,
     #[cfg(feature = "hevc-encode")]
     Hevc,
     #[cfg(feature = "vp8-encode")]
@@ -13,7 +15,7 @@ pub(crate) enum Factory {
     Ffv1,
 }
 
-type MakeEncoder = fn(&ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>>;
+type MakeEncoder = Box<dyn Fn(&ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>> + Send>;
 
 fn invalid(detail: impl ToString) -> Error {
     Error::invalid_data("video encoder", detail.to_string())
@@ -32,6 +34,13 @@ mod vpx;
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         match self {
+            #[cfg(feature = "prores")]
+            Self::Prores => &EncoderDescriptor {
+                codec_id: CodecId::Prores,
+                name: "prores",
+                long_name: "ProRes 422 / 4444 editing master",
+                media_type: MediaType::Video,
+            },
             #[cfg(feature = "hevc-encode")]
             Self::Hevc => &EncoderDescriptor {
                 codec_id: CodecId::Hevc,
@@ -79,7 +88,7 @@ impl EncoderFactory for Factory {
     ) -> Result<Box<dyn Encoder>> {
         if !matches!(
             self.descriptor().codec_id,
-            CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
+            CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 | CodecId::Prores
         ) && !options.is_empty()
         {
             return Err(Error::unsupported(
@@ -104,20 +113,54 @@ impl EncoderFactory for Factory {
         params.width = Some(v.width);
         params.height = Some(v.height);
         let (make, key_interval): (MakeEncoder, Option<u32>) = match self {
+            #[cfg(feature = "prores")]
+            Self::Prores => {
+                let config = super::prores::encode_config(track, v, options)?;
+                // Supply the coded alpha plane separately from the deep color planes.
+                let layout = if config.alpha_channel_type.is_some() {
+                    PixelLayout {
+                        alpha: AlphaMode::None,
+                        ..v.layout
+                    }
+                } else {
+                    v.layout
+                };
+                params.pixel_format = Some(
+                    planar_pixel_format(layout)
+                        .ok_or_else(|| invalid("unsupported ProRes source layout"))?,
+                );
+                params.bit_rate = u64::try_from(v.bit_rate).ok().filter(|&n| n > 0);
+                if v.avg_frame_rate.is_valid() {
+                    params.frame_rate = Some(ox::Rational::new(
+                        v.avg_frame_rate.num.into(),
+                        v.avg_frame_rate.den.into(),
+                    ));
+                }
+                (
+                    Box::new(move |p| {
+                        let mut cfg = config.clone();
+                        if let Some(top) = p.options.get("source_field_top") {
+                            cfg.interlace_mode = if top == "1" { 1 } else { 2 };
+                        }
+                        oxideav_prores::encoder::make_encoder_with_config(p, cfg)
+                    }),
+                    None,
+                )
+            }
             #[cfg(feature = "hevc-encode")]
             Self::Hevc => {
                 hevc::configure(&mut params, v, options)?;
-                (oxideav_h265::encoder::make_movie_encoder, None)
+                (Box::new(oxideav_h265::encoder::make_movie_encoder), None)
             }
             #[cfg(feature = "vp8-encode")]
             Self::Vp8 => {
                 vpx::configure_vp8(&mut params, v, options)?;
-                (vpx::vp8_encoder, None)
+                (Box::new(vpx::vp8_encoder), None)
             }
             #[cfg(feature = "vp9-encode")]
             Self::Vp9 => {
                 let gop = vpx::configure_vp9(&mut params, v, options)?;
-                (oxideav_vp9::make_encoder, gop)
+                (Box::new(oxideav_vp9::make_encoder), gop)
             }
             #[cfg(feature = "ffv1-encode")]
             Self::Ffv1 => {
@@ -147,7 +190,7 @@ impl EncoderFactory for Factory {
                     )
                     .map_err(invalid)?;
                 }
-                (ffv1_encoder, None)
+                (Box::new(ffv1_encoder), None)
             }
         };
         let encoder = make(&params).map_err(invalid)?;
@@ -162,12 +205,33 @@ impl EncoderFactory for Factory {
             #[cfg(any(
                 feature = "vp8-encode",
                 feature = "vp9-encode",
+                feature = "prores",
                 feature = "ffv1-encode"
             ))]
             _ => (Packing::Native, headers.clone()),
         };
         Ok(Box::new(Writer {
             packing,
+            follow_field_order: self.descriptor().codec_id == CodecId::Prores
+                && options
+                    .iter()
+                    .any(|(k, v)| *k == "flags" && matches!(*v, "+ildct" | "ildct"))
+                && !options.iter().any(|(k, _)| *k == "field_order"),
+            prores_alpha_bits: if self.descriptor().codec_id == CodecId::Prores
+                && v.layout.alpha != AlphaMode::None
+            {
+                Some(if options.contains(&("alpha_bits", "8")) {
+                    8
+                } else {
+                    16
+                })
+            } else {
+                None
+            },
+            prores_vendor: options
+                .iter()
+                .find(|(k, _)| *k == "vendor")
+                .and_then(|(_, v)| v.as_bytes().try_into().ok()),
             key_interval: key_interval.map(|period| (period, 0)),
             params,
             backend: Some(encoder),
@@ -188,6 +252,7 @@ enum Packing {
     #[cfg(any(
         feature = "vp8-encode",
         feature = "vp9-encode",
+        feature = "prores",
         feature = "ffv1-encode"
     ))]
     Native,
@@ -196,6 +261,9 @@ enum Packing {
 }
 
 struct Writer {
+    follow_field_order: bool,
+    prores_alpha_bits: Option<u8>,
+    prores_vendor: Option<[u8; 4]>,
     // A backend without its own configurable GOP can re-key after this many submissions.
     key_interval: Option<(u32, u32)>,
     packing: Packing,
@@ -239,6 +307,7 @@ impl Encoder for Writer {
             #[cfg(any(
                 feature = "vp8-encode",
                 feature = "vp9-encode",
+                feature = "prores",
                 feature = "ffv1-encode"
             ))]
             Packing::Native => hint.target_qp.is_some_and(|q| q != 0),
@@ -255,8 +324,23 @@ impl Encoder for Writer {
         if src.len() != self.layout.plane_count() {
             return Err(invalid("incorrect plane count"));
         }
-        let planes = encoder_planes(frame, src)?;
-        let restart = hint.force_keyframe
+        let planes = encoder_planes(frame, src, self.prores_alpha_bits)?;
+        let field_changed = if self.follow_field_order {
+            let top = if frame.flags.contains(FrameFlags::TOP_FIELD_FIRST) {
+                "1"
+            } else {
+                "0"
+            };
+            let changed = self.params.options.get("source_field_top") != Some(top);
+            if changed {
+                self.params.options.insert("source_field_top", top);
+            }
+            changed
+        } else {
+            false
+        };
+        let restart = field_changed
+            || hint.force_keyframe
             || self.backend.is_none()
             || self
                 .key_interval
@@ -278,13 +362,21 @@ impl Encoder for Writer {
             }))
             .map_err(invalid)?;
         // This backend emits exactly one packet synchronously for every submitted frame.
-        let packet = encoder.receive_packet().map_err(invalid)?;
+        let mut packet = encoder.receive_packet().map_err(invalid)?;
+        if let Some(vendor) = self.prores_vendor {
+            packet
+                .data
+                .get_mut(12..16)
+                .ok_or_else(|| invalid("short ProRes frame header"))?
+                .copy_from_slice(&vendor);
+        }
         let data = match &self.packing {
             #[cfg(feature = "hevc-encode")]
             Packing::Hevc(config) => hevc::movie_sample(&packet.data, config)?,
             #[cfg(any(
                 feature = "vp8-encode",
                 feature = "vp9-encode",
+                feature = "prores",
                 feature = "ffv1-encode"
             ))]
             Packing::Native => Buffer::from_slice(&packet.data),
@@ -328,7 +420,11 @@ fn gbra_indices(layout: PixelLayout) -> Option<[usize; 4]> {
     })
 }
 
-fn encoder_planes(frame: &VideoFrame, src: &[BorderedPlane]) -> Result<Vec<ox::VideoPlane>> {
+fn encoder_planes(
+    frame: &VideoFrame,
+    src: &[BorderedPlane],
+    coded_alpha: Option<u8>,
+) -> Result<Vec<ox::VideoPlane>> {
     if let Some(indices) = gbra_indices(frame.layout) {
         let width = frame.width as usize;
         let h = frame.height as usize;
@@ -355,24 +451,42 @@ fn encoder_planes(frame: &VideoFrame, src: &[BorderedPlane]) -> Result<Vec<ox::V
             .layout
             .plane_dims(frame.width, frame.height, i)
             .ok_or_else(|| invalid("missing plane geometry"))?;
-        let mut data = Vec::with_capacity(width * height);
+        let alpha = if i == 3 { coded_alpha } else { None };
+        let stride = alpha.map_or(width, |bits| frame.width as usize * usize::from(bits / 8));
+        let mut data = Vec::with_capacity(stride * height);
+        let bits = frame.layout.depth.bits();
         for y in 0..height {
-            data.extend_from_slice(
-                plane
-                    .row(y)
-                    .and_then(|r| r.get(..width))
-                    .ok_or_else(|| invalid("short plane"))?,
-            );
+            let row = plane
+                .row(y)
+                .and_then(|r| r.get(..width))
+                .ok_or_else(|| invalid("short plane"))?;
+            match alpha {
+                Some(8) if bits > 8 => data.extend(
+                    row.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|v| (u16::from_le_bytes(*v) >> (bits - 8)) as u8),
+                ),
+                Some(16) if bits == 8 => data.extend(row.iter().flat_map(|&v| [v, v])),
+                Some(16) if bits < 16 => {
+                    // libavcodec/proresenc_kostya.c:get_alpha_data repeats the high bits.
+                    for word in row.as_chunks::<2>().0 {
+                        let value = u16::from_le_bytes(*word);
+                        data.extend_from_slice(
+                            &((value << (16 - bits)) | (value >> (2 * bits - 16))).to_le_bytes(),
+                        );
+                    }
+                }
+                _ => data.extend_from_slice(row),
+            }
         }
-        planes.push(ox::VideoPlane {
-            stride: width,
-            data,
-        });
+        planes.push(ox::VideoPlane { stride, data });
     }
     Ok(planes)
 }
 
 #[cfg(any(
+    feature = "prores",
     feature = "ffv1-encode",
     feature = "hevc-encode",
     feature = "vp9-encode"

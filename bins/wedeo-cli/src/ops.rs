@@ -2628,30 +2628,45 @@ fn build_transcode_graph(
                 }
 
                 let display_size = vp.crop.display_size(vp.width, vp.height);
-                let steps = crate::scale::steps(
-                    filter,
-                    req.size,
+                let output_option = |key| {
                     crate::stream_map::output_option(
                         &req.codec_options,
-                        "sws_flags",
+                        key,
                         out_id.0,
                         "v",
                         video_ordinal,
-                    ),
-                    vp,
-                    req.pixel_layout,
-                    crate::stream_map::output_option(
-                        &req.codec_options,
-                        "color_range",
-                        out_id.0,
-                        "v",
-                        video_ordinal,
-                    ),
-                )?;
+                    )
+                };
+                let plan_scale = |layout| {
+                    crate::scale::steps(
+                        filter,
+                        req.size,
+                        output_option("sws_flags"),
+                        vp,
+                        layout,
+                        output_option("color_range"),
+                    )
+                };
+                let mut steps = plan_scale(req.pixel_layout)?;
                 let filtered_layout = steps.last().map_or(vp.layout, |s| s.layout);
-                let dst_layout = req.pixel_layout.unwrap_or_else(|| {
-                    compatible_video_encoder_layout(out_codec_id, filtered_layout)
-                });
+                let (coded_tag, dst_layout) = if out_codec_id == CodecId::Prores {
+                    let (tag, layout) = wedeo::prores_output_format(
+                        req.pixel_layout.unwrap_or(filtered_layout),
+                        output_option("profile"),
+                        output_option("alpha_bits"),
+                    )?;
+                    if layout != filtered_layout {
+                        steps = plan_scale(Some(layout))?;
+                    }
+                    (tag, layout)
+                } else {
+                    (
+                        0,
+                        req.pixel_layout.unwrap_or_else(|| {
+                            compatible_video_encoder_layout(out_codec_id, filtered_layout)
+                        }),
+                    )
+                };
                 let (dst_w, dst_h) = steps.last().map_or(display_size, |step| step.size);
                 let mut dst_color = vp.color;
                 if let Some(last) = steps.last() {
@@ -2682,7 +2697,10 @@ fn build_transcode_graph(
                         ));
                     }
                     0
-                } else if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9) {
+                } else if matches!(
+                    out_codec_id,
+                    CodecId::Prores | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
+                ) {
                     req.video_bitrate.unwrap_or(0)
                 } else {
                     req.video_bitrate.unwrap_or(vp.bit_rate)
@@ -2704,9 +2722,22 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9)
-                {
-                    let options: Vec<_> = [
+                out_track.codec_tag = coded_tag;
+                let option_keys: &[&str] = match out_codec_id {
+                    CodecId::Prores => &[
+                        "q",
+                        "mbs_per_slice",
+                        "field_order",
+                        "top",
+                        "bits_per_mb",
+                        "quant_mat",
+                        "alpha_bits",
+                        "vendor",
+                        "flags",
+                        "crf",
+                        "preset",
+                    ],
+                    CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 => &[
                         "g",
                         "qp",
                         "bf",
@@ -2718,28 +2749,19 @@ fn build_transcode_graph(
                         "profile",
                         "maxrate",
                         "bufsize",
-                    ]
-                    .into_iter()
-                    .filter_map(|key| {
-                        crate::stream_map::output_option(
-                            &req.codec_options,
-                            key,
-                            out_id.0,
-                            "v",
-                            video_ordinal,
-                        )
-                        .map(|value| (key, value))
-                    })
-                    .collect();
-                    enc_factory.open_with_options(
-                        &out_track,
-                        enc_ctx,
-                        PassMode::Single,
-                        &options,
-                    )?
-                } else {
-                    enc_factory.open(&out_track, enc_ctx, PassMode::Single)?
+                    ],
+                    _ => &[],
                 };
+                let options: Vec<_> = option_keys
+                    .iter()
+                    .filter_map(|&key| output_option(key).map(|value| (key, value)))
+                    .collect();
+                let encoder = enc_factory.open_with_options(
+                    &out_track,
+                    enc_ctx,
+                    PassMode::Single,
+                    &options,
+                )?;
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Video(ref mut vp_mut) = out_track.params {
                     vp_mut.extradata = extradata.clone();

@@ -376,3 +376,187 @@ fn idct(coeff: &[i32; 64], qmat: &[u8; 64], q: i32, deep: bool) -> [u16; 64] {
     }
     samples
 }
+
+/// Select the coded profile tag and a compatible planar encoder input.
+/// Like prores_ks, automatic selection uses HQ for subsampled video and
+/// 4444 when the source needs full chroma resolution or alpha.
+pub fn prores_output_format(
+    layout: PixelLayout,
+    name: Option<&str>,
+    alpha: Option<&str>,
+) -> Result<(u32, PixelLayout)> {
+    use oxideav_prores::frame::Profile::*;
+    let profile = match name {
+        None | Some("auto" | "-1") => {
+            if layout.alpha != AlphaMode::None
+                || layout.model == ColorModel::Rgb
+                || layout.subsampling == Subsampling::Cs444
+            {
+                Prores4444
+            } else {
+                Hq
+            }
+        }
+        Some("proxy" | "0") => Proxy,
+        Some("lt" | "1") => Lt,
+        Some("standard" | "2") => Standard,
+        Some("hq" | "3") => Hq,
+        Some("4444" | "4") => Prores4444,
+        Some("4444xq" | "xq" | "5") => Prores4444Xq,
+        _ => return Err(invalid("unknown ProRes profile")),
+    };
+    let high = matches!(profile, Prores4444 | Prores4444Xq);
+    let depth = if high && layout.depth.bits() > 10 {
+        SampleDepth::U12
+    } else {
+        SampleDepth::U10
+    };
+    let use_alpha = match alpha {
+        None | Some("8" | "16") => high && layout.alpha != AlphaMode::None,
+        Some("0") => false,
+        _ => {
+            return Err(Error::unsupported(
+                "prores encoder",
+                "alpha_bits must be 0, 8 or 16",
+            ));
+        }
+    };
+    let surface = PixelLayout {
+        depth,
+        alpha: if use_alpha {
+            AlphaMode::Straight
+        } else {
+            AlphaMode::None
+        },
+        ..if high {
+            PixelLayout::YUV444P
+        } else {
+            PixelLayout::YUV422P
+        }
+    };
+    Ok((u32::from_be_bytes(*profile.fourcc()), surface))
+}
+
+pub(crate) fn encode_config(
+    t: &TrackDescriptor,
+    v: &VideoStreamParams,
+    opts: &[(&str, &str)],
+) -> Result<oxideav_prores::encoder::EncoderConfig> {
+    let requested = opts
+        .iter()
+        .rev()
+        .find(|(k, _)| *k == "profile")
+        .map(|(_, v)| *v);
+    let (default_tag, _) = prores_output_format(v.layout, requested, None)?;
+    if requested.is_some() && t.codec_tag != 0 && t.codec_tag != default_tag {
+        return Err(invalid("track tag conflicts with requested ProRes profile"));
+    }
+    let tag = if t.codec_tag == 0 {
+        default_tag
+    } else {
+        t.codec_tag
+    };
+    let profile = oxideav_prores::profile_for_fourcc(&tag.to_be_bytes())
+        .ok_or_else(|| invalid("invalid ProRes tag"))?;
+    let mut cfg = oxideav_prores::encoder::EncoderConfig {
+        profile: Some(profile),
+        alpha_channel_type: (v.layout.alpha != AlphaMode::None)
+            .then_some(oxideav_prores::alpha::AlphaChannelType::Sixteen),
+        quant_matrices: Some(quant::QuantMatrices::signature_for_profile(profile)),
+        explicit_qmat_carriage: true,
+        rate_control: v.bit_rate > 0,
+        meta: Some(frame::FrameMeta {
+            aspect_ratio_information: 0,
+            frame_rate_code: frame::frame_rate_code_from_rational(oxideav_core::Rational::new(
+                v.avg_frame_rate.num.into(),
+                v.avg_frame_rate.den.into(),
+            )),
+            color_primaries: v.color.primaries as u8,
+            transfer_characteristic: v.color.transfer as u8,
+            matrix_coefficients: v.color.matrix as u8,
+        }),
+        ..Default::default()
+    };
+    if cfg.rate_control && !v.avg_frame_rate.is_valid() {
+        return Err(invalid("target bitrate requires a known frame rate"));
+    }
+    if cfg.rate_control
+        && (v.bit_rate as u64)
+            .checked_mul(v.avg_frame_rate.den as u64)
+            .is_none()
+    {
+        return Err(invalid(
+            "target bitrate and frame rate exceed integer range",
+        ));
+    }
+    if opts
+        .iter()
+        .any(|(key, v)| *key == "flags" && matches!(*v, "+ildct" | "ildct"))
+    {
+        cfg.interlace_mode = 2;
+    }
+    for &(key, value) in opts {
+        match key {
+            "q" => {
+                cfg.quantization_index = Some(
+                    value
+                        .parse()
+                        .map_err(|_| invalid("invalid quantization index"))?,
+                )
+            }
+            "quant_mat" => {
+                use frame::Profile::*;
+                let m = match value {
+                    "auto" | "-1" => continue,
+                    "default" | "6" => {
+                        cfg.quant_matrices = None;
+                        cfg.explicit_qmat_carriage = false;
+                        continue;
+                    }
+                    "proxy" | "0" => Proxy,
+                    "lt" | "2" => Lt,
+                    "standard" | "3" => Standard,
+                    "hq" | "4" => Hq,
+                    _ => return Err(invalid("unsupported quantization matrix")),
+                };
+                let mut q = quant::QuantMatrices::signature_for_profile(m);
+                q.chroma = q.luma;
+                cfg.quant_matrices = Some(q);
+            }
+            "alpha_bits" => match value {
+                "8" if v.layout.alpha != AlphaMode::None => {
+                    cfg.alpha_channel_type = Some(oxideav_prores::alpha::AlphaChannelType::Eight)
+                }
+                "0" | "8" | "16" => (),
+                _ => return Err(invalid("invalid coded alpha depth")),
+            },
+            "mbs_per_slice" => {
+                cfg.mbs_per_slice = Some(value.parse().map_err(|_| invalid("invalid slice width"))?)
+            }
+            "vendor" if value.len() == 4 => (),
+            "profile" => (),
+            "flags" if matches!(value, "ildct" | "+ildct" | "-ildct") => (),
+            "top" => {
+                return Err(Error::unsupported(
+                    "prores encoder",
+                    "use the setfield filter to set input field parity",
+                ));
+            }
+            "field_order" => {
+                cfg.interlace_mode = match value {
+                    "progressive" => 0,
+                    "tt" => 1,
+                    "bb" => 2,
+                    _ => return Err(invalid("expected progressive, tt or bb field order")),
+                }
+            }
+            _ => {
+                return Err(Error::unsupported(
+                    "prores encoder",
+                    format!("unsupported option '{key}'"),
+                ));
+            }
+        }
+    }
+    Ok(cfg)
+}

@@ -69,6 +69,7 @@ impl Flags {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
+    field: Option<FieldMode>,
     pub size: (u32, u32),
     pub layout: PixelLayout,
     flags: Flags,
@@ -141,6 +142,30 @@ pub(crate) fn steps(
             if matches!(item, "null" | "scale") {
                 continue;
             }
+            if item == "setfield" || item.starts_with("setfield=") {
+                let text = item.strip_prefix("setfield=").unwrap_or("auto");
+                let field = match text.strip_prefix("mode=").unwrap_or(text) {
+                    "auto" | "-1" => continue,
+                    "bff" | "0" => FieldMode::Bottom,
+                    "tff" | "1" => FieldMode::Top,
+                    "prog" | "2" => FieldMode::Progressive,
+                    _ => return Err(bad("setfield expects auto, bff, tff or prog")),
+                };
+                steps.push(Step {
+                    field: Some(field),
+                    size: geometry,
+                    layout: current,
+                    flags: defaults,
+                    sar,
+                    input_location: loc,
+                    output_location: loc,
+                    input_range: current_range,
+                    output_range: current_range,
+                    input_matrix: current_matrix,
+                    output_matrix: current_matrix,
+                });
+                continue;
+            }
             if let Some(list) = item.strip_prefix("format=") {
                 let selected = select_format(list, current, requested)?;
                 let next_matrix = rgb::output_color(
@@ -160,6 +185,7 @@ pub(crate) fn steps(
                 .unwrap_or_else(|| range_for(current, selected, current_range));
                 if selected != current || steps.is_empty() || next_range != current_range {
                     steps.push(Step {
+                        field: None,
                         size: geometry,
                         layout: selected,
                         input_matrix: current_matrix,
@@ -323,6 +349,7 @@ pub(crate) fn steps(
                 output_sar(sar, geometry, dims)
             };
             steps.push(Step {
+                field: None,
                 size: dims,
                 input_matrix,
                 output_matrix,
@@ -357,6 +384,7 @@ pub(crate) fn steps(
         let input_range = current_range;
         current_range = explicit_range.unwrap_or_else(|| range_for(current, output, current_range));
         steps.push(Step {
+            field: None,
             size,
             input_matrix,
             output_matrix: current_matrix,
@@ -376,6 +404,7 @@ pub(crate) fn steps(
     if current_range != negotiated {
         let (dims, aspect) = steps.last().map_or((geometry, sar), |s| (s.size, s.sar));
         steps.push(Step {
+            field: None,
             size: dims,
             input_matrix: current_matrix,
             output_matrix: current_matrix,
@@ -568,6 +597,26 @@ impl Dimensions<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FieldMode {
+    Bottom,
+    Top,
+    Progressive,
+}
+impl wedeo::graph::VideoFilter for FieldMode {
+    fn process(&mut self, mut frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+        frame
+            .flags
+            .set(FrameFlags::INTERLACED, !matches!(self, Self::Progressive));
+        if !matches!(self, Self::Progressive) {
+            frame
+                .flags
+                .set(FrameFlags::TOP_FIELD_FIRST, matches!(self, Self::Top));
+        }
+        Ok(Some(frame))
+    }
+}
+
 pub(crate) fn attach(
     builder: &mut GraphBuilder,
     mut node: NodeId,
@@ -576,6 +625,12 @@ pub(crate) fn attach(
     gpu: bool,
 ) -> Result<NodeId> {
     for s in steps {
+        if let Some(mode) = s.field {
+            let next = builder.add_video_filter("setfield", src.clone(), mode)?;
+            builder.connect(node, 0, next, 0)?;
+            node = next;
+            continue;
+        }
         let layout = s.layout;
         let mut color = src.color;
         color.chroma_location = s.output_location;

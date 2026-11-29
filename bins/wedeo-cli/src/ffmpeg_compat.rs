@@ -403,10 +403,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             | "-threads"
             | "-progress"
             | "-fflags"
-            | "-flags"
             | "-muxpreload"
-            | "-q:v"
-            | "-qscale:v"
             | "-r" => {
                 let _ = next_arg(args, &mut i, arg)?;
             }

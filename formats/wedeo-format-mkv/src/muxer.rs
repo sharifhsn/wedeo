@@ -970,7 +970,7 @@ impl Muxer for MkvMuxer {
         let video_override = media_type == MediaType::Video
             && match self.tracks[track_idx].video_duration_bounds {
                 Some((lo, hi)) => !(lo..=hi).contains(&dur_ticks),
-                None => matches!(codec_id, CodecId::Vp8 | CodecId::Ffv1),
+                None => matches!(codec_id, CodecId::Vp8 | CodecId::Ffv1 | CodecId::Prores),
             };
         let explicit_duration = dur_ticks > 0
             && (video_override
@@ -1127,6 +1127,18 @@ fn normalize_packet_payload(
     length_size: Option<u8>,
     data: &[u8],
 ) -> Result<std::borrow::Cow<'_, [u8]>> {
+    if codec_id == CodecId::Prores {
+        let size = data
+            .first_chunk::<4>()
+            .map(|v| u32::from_be_bytes(*v) as usize);
+        if size != Some(data.len()) || data.get(4..8) != Some(b"icpf") {
+            return Err(Error::invalid_data(
+                "matroska/prores",
+                "expected a complete ProRes frame atom",
+            ));
+        }
+        return Ok(std::borrow::Cow::Borrowed(&data[8..]));
+    }
     if codec_id == CodecId::Eac3 {
         return wedeo_syntax::ac3::EnhancedHeader::parse(data)?.canonical_unit(data);
     }
