@@ -102,7 +102,18 @@ pub(crate) fn steps(
         }
     };
     let mut loc = video.color.chroma_location;
-    let mut current_range = video.color.range;
+    let active =
+        expr.is_some() || size.is_some() || requested.is_some() || requested_range.is_some();
+    let source_range = if active && video.color.range == ColorRange::Unspecified {
+        if video.layout.model == ColorModel::Ycbcr {
+            ColorRange::Limited
+        } else {
+            ColorRange::Full
+        }
+    } else {
+        video.color.range
+    };
+    let mut current_range = source_range;
     if let Some(expr) = expr {
         // Commas inside function arguments belong to the dimension expression.
         let expr = expr.replace("\\,", ",");
@@ -302,19 +313,8 @@ pub(crate) fn steps(
     }
     // The final format negotiation can add a range conversion after the
     // requested scale. Keep both rounding boundaries just as the CLI does.
-    let negotiated = match explicit_range {
-        Some(r) => r,
-        None if current_range != video.color.range
-            && video.color.range == ColorRange::Unspecified =>
-        {
-            if output.model == ColorModel::Gray {
-                ColorRange::Full
-            } else {
-                ColorRange::Limited
-            }
-        }
-        None => range_for(video.layout, output, video.color.range),
-    };
+    let negotiated =
+        explicit_range.unwrap_or_else(|| range_for(video.layout, output, source_range));
     if current_range != negotiated {
         let (dims, aspect) = steps.last().map_or((geometry, sar), |s| (s.size, s.sar));
         steps.push(Step {
