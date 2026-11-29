@@ -193,9 +193,10 @@ wedeo inspect --verify --picture-hash --json lossless.mkv
 wedeo ffprobe -show_streams -of json camera.mp4
 wedeo inspect --verify --picture-hash --json camera.mp4
 wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
+wedeo ffmpeg -copyts -i camera-main422-10.mp4 -an -c:v ffv1 archive.mkv
 ```
 
-The CLI decodes fixed-geometry, single-layer 8- and 10-bit 4:2:0 HEVC from length-prefixed tracks with an hvcC configuration. It checks replacement sequence headers, drains reordered pictures at EOS, and exposes the track’s signaled pixel depth. Raw Annex B streams use the Rust HEVC display-order decoder, with in-band SPS discovery and an explicit EOS drain. Raw files carry no container presentation clock. Lossless VP9 export currently accepts only 8-bit 4:2:0 frames.
+The CLI decodes fixed-geometry, single-layer HEVC at 8, 10 and 12 bits with 4:2:0, 4:2:2 or 4:4:4 sampling. In MP4 and Matroska it uses the hvcC configuration and keeps packet timing attached to the picture through display reordering. A reference picture hidden by an MP4 edit can still contribute to later visible pictures. Raw Annex B input reads parameter sets from the stream and drains the decoder at EOF. FFV1 export preserves the native sample precision. Lossless VP9 export accepts 8-bit 4:2:0.
 
 ### Check a lossless FFV1 archive
 
