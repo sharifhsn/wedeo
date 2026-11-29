@@ -194,6 +194,17 @@ impl<const MPEG2: bool> crate::raw::ElementaryFramer for Elementary<MPEG2> {
         let Some(end) = end.or_else(|| eof.then_some(buf.len())) else {
             return Ok(FrameStep::NeedMore);
         };
+        if !picture && slice {
+            // A system stream may start in the middle of a picture. Keep its
+            // transport bytes for packet reporting; the decoder needs a sequence
+            // header and a full picture before it can produce output.
+            return Ok(FrameStep::Emit {
+                range: 0..end,
+                consume: end,
+                is_key: false,
+                params: None,
+            });
+        }
         if !picture || !slice {
             return Err(Error::invalid_data(
                 "mpegvideo",

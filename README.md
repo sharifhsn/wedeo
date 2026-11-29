@@ -38,6 +38,12 @@ For a seekable MPEG transport stream, the FFmpeg interface seeks to the PES pack
 target/debug/wedeo ffmpeg -ss 0.4 -i recording.ts -t 0.15 -map 0:a:0 -c:a pcm_s16le cut.wav
 ```
 
+The source checkout also reads MPEG program streams and DVD-Video VOB files from a file or stdin. This exports the video as lossless FFV1 and decodes the first soundtrack to 32-bit PCM, retaining the low bits of 20- or 24-bit DVD LPCM:
+
+```sh
+wedeo ffmpeg -i recording.vob -map 0:v:0 -map 0:a:0 -c:v ffv1 -c:a pcm_s32le archive.mkv
+```
+
 For joined transport recordings, the FFmpeg interface corrects large timestamp jumps across the selected streams. Set `-dts_delta_threshold` in seconds to change the default 10-second threshold, or use `-copyts` to retain the recorded jumps.
 
 When an AAC edit joins incompatible window lengths, `wedeo ffmpeg` reconstructs the join with the FFmpeg short window. The native `transcode` command applies each frame’s own window as specified by ISO AAC.

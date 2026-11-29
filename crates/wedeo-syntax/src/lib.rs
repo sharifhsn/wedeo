@@ -16,6 +16,7 @@ pub mod adpcm;
 #[cfg(feature = "alac")]
 pub mod alac;
 pub mod apple_channels;
+pub mod dvd_pcm;
 #[cfg(feature = "flac")]
 pub mod flac;
 pub mod mpeg12;

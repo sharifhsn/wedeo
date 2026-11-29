@@ -10,13 +10,16 @@ const WRAP: i64 = 1 << 33;
 struct Anchor {
     offset: u64,
     position: u64,
-    stream_id: u8,
+    stream_id: Option<u8>,
     pts: Option<i64>,
     dts: Option<i64>,
 }
 pub(crate) struct PesStream {
     pub batches_seen: u8,
     video_duration: i64,
+    program: bool,
+    has_b: bool,
+    ac3_preroll: Option<bool>,
     pub stream: Stream,
     framer: Framer,
     seek_clock: Option<i64>,
@@ -117,6 +120,9 @@ impl PesStream {
             Self {
                 stream,
                 video_duration: 0,
+                program: false,
+                has_b: false,
+                ac3_preroll: None,
                 batches_seen: 0,
                 framer,
                 seek_clock: None,
@@ -149,6 +155,11 @@ impl PesStream {
         self.output_from = None;
     }
 
+    pub(super) fn program_audio_preroll(&mut self, decode: bool) {
+        if self.stream.codec_kind == 0x81 {
+            self.ac3_preroll = Some(decode);
+        }
+    }
     pub(super) fn output_from(&mut self, pos: u64) {
         self.output_from = Some(pos);
     }
@@ -226,17 +237,42 @@ impl PesStream {
             return Err(bad("invalid PES header"));
         };
         let (pts, dts) = timestamps(&fields)?;
-        if !fields.payload().is_empty() {
+        let payload = fields.payload();
+        if !payload.is_empty() {
             self.anchors.push_back(Anchor {
                 offset: self.offset + self.es.len() as u64,
                 position,
-                stream_id: data[3],
+                stream_id: Some(data[3]),
                 pts: pts.map(|v| unwrap_clock(v, self.pts.or(self.seek_clock))),
                 dts: dts.map(|v| unwrap_clock(v, self.dts.or(self.seek_clock))),
             });
-            self.es.extend_from_slice(fields.payload());
+            self.es.extend_from_slice(payload);
         }
         self.pes.clear();
+        self.drain(desc, out, false)
+    }
+
+    /// Program-stream PES payloads share the transport access-unit parser and clock.
+    pub fn program_payload(
+        &mut self,
+        payload: &[u8],
+        position: u64,
+        pts: Option<u64>,
+        dts: Option<u64>,
+        desc: &mut TrackDescriptor,
+        out: &mut VecDeque<Packet>,
+    ) -> Result<()> {
+        self.program = true;
+        if !payload.is_empty() {
+            self.anchors.push_back(Anchor {
+                offset: self.offset + self.es.len() as u64,
+                position,
+                stream_id: None,
+                pts: pts.map(|v| unwrap_clock(v, self.pts.or(self.seek_clock))),
+                dts: dts.map(|v| unwrap_clock(v, self.dts.or(self.seek_clock))),
+            });
+            self.es.extend_from_slice(payload);
+        }
         self.drain(desc, out, false)
     }
 
@@ -250,12 +286,58 @@ impl PesStream {
         while self.es.len() - consumed >= 3 {
             let b = &self.es[consumed..];
             let video = matches!(self.stream.codec_kind, 1 | 2 | 0x1b);
+            if self.program
+                && self.stream.codec_kind == 0x81
+                && !eof
+                && b.len() >= 8
+                && let Ok(h) = wedeo_syntax::ac3::Header::parse(b)
+                && b.len() < h.bytes + 7
+            {
+                // AC-3 parsing confirms the following sync header or flushes at EOS.
+                break;
+            }
+            let mut discard = false;
+            let unit =
+                if self.program && self.ac3_preroll.is_some() && !b.starts_with(&[0x0b, 0x77]) {
+                    // A PES seek can land inside a Dolby frame. The reference parser emits the
+                    // leading fragment as a timed packet. Decoding drops it, but its duration
+                    // advances the clock of the first complete frame.
+                    let sync = b.windows(2).enumerate().find_map(|(i, h)| {
+                        if h == [0x0b, 0x77] {
+                            wedeo_syntax::ac3::Header::parse(&b[i..])
+                                .ok()
+                                .map(|s| (i, s))
+                        } else {
+                            None
+                        }
+                    });
+                    let Some((size, h)) = sync else {
+                        if eof || b.len() > 65536 {
+                            return Err(bad("missing AC-3 sync after seek"));
+                        }
+                        break;
+                    };
+                    discard = self.ac3_preroll == Some(true);
+                    let mut packet = Packet::from_slice(&b[..size]);
+                    packet.track_id = desc.id;
+                    packet.time_base = CLOCK;
+                    packet.flags = PacketFlags::KEY;
+                    Some(Unit {
+                        size,
+                        packet,
+                        ticks: 1536,
+                        time_base: Rational::new(1, h.config.params().sample_rate as i32),
+                    })
+                } else {
+                    self.ac3_preroll = None;
+                    self.framer.next(b, desc, eof)?
+                };
             let Some(Unit {
                 size,
                 packet: mut pkt,
                 ticks: mut n,
                 time_base: mut tb,
-            }) = self.framer.next(b, desc, eof)?
+            }) = unit
             else {
                 break;
             };
@@ -267,11 +349,12 @@ impl PesStream {
             {
                 mark = self.anchors.pop_front();
             }
+            let has_pts = mark.as_ref().is_some_and(|a| a.pts.is_some());
             if let Some(anchor) = mark {
                 self.pts = anchor.pts.or(self.pts);
                 self.dts = anchor.dts.or(self.dts);
                 pkt.pos = Some(anchor.position);
-                self.stream_id = Some(anchor.stream_id);
+                self.stream_id = anchor.stream_id;
                 self.batches_seen = self.batches_seen.saturating_add(1);
             }
             if let Some(id) = self.stream_id {
@@ -279,6 +362,20 @@ impl PesStream {
             }
             pkt.pts = Timestamp::from_option(self.pts);
             pkt.dts = Timestamp::from_option(self.dts);
+            if self.program
+                && matches!(desc.codec_id, CodecId::Mpeg1video | CodecId::Mpeg2video)
+                && let Some(kind) =
+                    wedeo_syntax::mpeg12::units(pkt.data.data()).find_map(|(_, u)| {
+                        (u[0] == 0)
+                            .then(|| u.get(2).map(|b| (b >> 3) & 7))
+                            .flatten()
+                    })
+            {
+                self.has_b |= kind == 3;
+                if !has_pts && self.has_b {
+                    pkt.pts = if kind == 3 { pkt.dts } else { Timestamp::NONE };
+                }
+            }
             if desc.start_time.is_none() {
                 desc.start_time = pkt.pts;
             }
@@ -316,7 +413,7 @@ impl PesStream {
             {
                 self.output_from = None;
             }
-            if self.output_from.is_none() {
+            if self.output_from.is_none() && !discard {
                 out.push_back(pkt);
             }
             consumed += size;

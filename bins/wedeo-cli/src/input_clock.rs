@@ -614,3 +614,29 @@ impl Demuxer for Shifted {
         self.demux.health()
     }
 }
+
+/// MPEG program streams carry a 90 kHz transport clock. For an accurate input
+/// seek the CLI encodes kept pictures on their nominal picture clock, then
+/// applies the output duration on that clock (ffmpeg_filter/ffmpeg_enc).
+pub(crate) struct ProgramVideoTrim {
+    pub trim: wedeo::graph::TrimFilter,
+    pub picture_tick: Rational,
+}
+
+impl wedeo::graph::VideoFilter for ProgramVideoTrim {
+    fn process(&mut self, frame: VideoFrame, pool: &BufferPool) -> Result<Option<VideoFrame>> {
+        let Some(mut frame) = self.trim.process(frame, pool)? else {
+            return Ok(None);
+        };
+        let tick = frame
+            .pts
+            .rescale(frame.time_base, self.picture_tick, Rounding::NearInf);
+        if let (Some(end), Some(pts)) = (self.trim.range.duration(), tick.get())
+            && rescale_q(pts, self.picture_tick, self.trim.range.time_base) >= end
+        {
+            return Ok(None);
+        }
+        frame.pts = tick.rescale(self.picture_tick, frame.time_base, Rounding::NearInf);
+        Ok(Some(frame))
+    }
+}

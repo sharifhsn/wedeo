@@ -2657,11 +2657,27 @@ fn build_transcode_graph(
                 let cur_contract = dec_contract;
 
                 if let Some(clip) = trim_clip {
-                    let n_trim = builder.add_video_filter(
-                        "trim_video",
-                        cur_contract.clone(),
-                        TrimFilter::new(clip, true),
-                    )?;
+                    let trim = TrimFilter::new(clip, true);
+                    let rate = vp.avg_frame_rate;
+                    let n_trim = if src.format == "mpeg"
+                        && rate.num > 0
+                        && rate.den > 0
+                        && req
+                            .ffmpeg_input_clock
+                            .as_ref()
+                            .is_some_and(|clock| clock.seek_us.is_some() && !clock.copy_ts)
+                    {
+                        builder.add_video_filter(
+                            "trim_video",
+                            cur_contract.clone(),
+                            crate::input_clock::ProgramVideoTrim {
+                                trim,
+                                picture_tick: Rational::new(rate.den, rate.num),
+                            },
+                        )?
+                    } else {
+                        builder.add_video_filter("trim_video", cur_contract.clone(), trim)?
+                    };
                     builder.connect(cur_node, 0, n_trim, 0)?;
                     cur_node = n_trim;
                 }

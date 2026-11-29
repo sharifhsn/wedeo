@@ -97,6 +97,8 @@ pub enum CodecId {
     SubDvd,
     SubDvb,
     PcmVidc,
+    PcmDvd,
+    DvdNav,
 }
 
 impl CodecId {
@@ -185,6 +187,8 @@ impl CodecId {
             Self::PcmF64le => "pcm_f64le",
             Self::PcmF64be => "pcm_f64be",
             Self::PcmVidc => "pcm_vidc",
+            Self::PcmDvd => "pcm_dvd",
+            Self::DvdNav => "dvd_nav_packet",
             Self::PcmMulaw => "pcm_mulaw",
             Self::PcmAlaw => "pcm_alaw",
             Self::AdpcmImaQt => "adpcm_ima_qt",
@@ -247,6 +251,8 @@ impl CodecId {
             "pcm_f64le" => Self::PcmF64le,
             "pcm_f64be" => Self::PcmF64be,
             "pcm_vidc" => Self::PcmVidc,
+            "pcm_dvd" => Self::PcmDvd,
+            "dvd_nav_packet" => Self::DvdNav,
             "pcm_mulaw" => Self::PcmMulaw,
             "pcm_alaw" => Self::PcmAlaw,
             "adpcm_ima_qt" => Self::AdpcmImaQt,
@@ -279,6 +285,8 @@ impl CodecId {
     pub const fn media_type(self) -> Option<MediaType> {
         match self {
             Self::None => None,
+            Self::DvdNav => Some(MediaType::Data),
+            Self::PcmDvd => Some(MediaType::Audio),
             Self::Rawvideo
             | Self::Mpeg1video
             | Self::Mpeg2video

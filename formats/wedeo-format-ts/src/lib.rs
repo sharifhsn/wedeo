@@ -6,6 +6,7 @@ mod dolby;
 mod framing;
 mod mpa;
 mod pes;
+pub mod program;
 mod psi;
 mod seek;
 pub mod write;

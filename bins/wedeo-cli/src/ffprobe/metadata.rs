@@ -31,6 +31,9 @@ pub(super) fn metadata_json(
                 ("codec_type".into(), JsonValue::Str(t.media_type.clone())),
                 ("time_base".into(), JsonValue::Str(clock.output.to_string())),
             ];
+            if rep.format_name == "mpeg" {
+                obj.push(("id".into(), JsonValue::Str(format!("0x{:x}", t.id))));
+            }
             if let Some(tag) = clock.ts_type {
                 obj.push(("id".into(), JsonValue::Str(format!("0x{:x}", t.id))));
                 obj.push(("codec_tag".into(), JsonValue::Str(format!("0x{tag:04x}"))));
@@ -45,7 +48,10 @@ pub(super) fn metadata_json(
                 obj.push(("pix_fmt".into(), JsonValue::Str(pix.clone())));
             }
             if let Some(ref fps) = t.avg_frame_rate {
-                obj.push(("r_frame_rate".into(), JsonValue::Str(fps.clone())));
+                obj.push((
+                    "r_frame_rate".into(),
+                    JsonValue::Str(clock.ps_rate.map_or_else(|| fps.clone(), |r| r.to_string())),
+                ));
                 obj.push(("avg_frame_rate".into(), JsonValue::Str(fps.clone())));
             }
             if let Some(sr) = t.sample_rate {

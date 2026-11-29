@@ -38,6 +38,7 @@ impl DecoderFactory for Factory {
             queue: VecDeque::new(),
             clocks: VecDeque::new(),
             serial: 0,
+            next_display: None,
             drained: false,
             initialized: false,
             extradata: v.extradata.clone(),
@@ -68,6 +69,7 @@ struct Pictures {
     queue: VecDeque<mpeg::Picture>,
     clocks: VecDeque<Clock>,
     serial: i64,
+    next_display: Option<(Timestamp, Rational)>,
     drained: bool,
     initialized: bool,
     extradata: Vec<u8>,
@@ -166,6 +168,19 @@ impl Pictures {
                 self.clocks.remove(idx);
             }
         }
+        // A reordered anchor can legitimately lack PTS in a program stream.
+        // Once in display order the previous frame duration provides its presentation clock.
+        if f.pts.is_none()
+            && let Some((pts, tb)) = self.next_display
+            && tb == f.time_base
+        {
+            f.pts = pts;
+        }
+        self.next_display = if f.duration > 0 {
+            f.pts.checked_add(f.duration).map(|t| (t, f.time_base))
+        } else {
+            None
+        };
         Ok(f)
     }
 }
@@ -278,6 +293,7 @@ impl Decoder for Pictures {
         self.queue.clear();
         self.clocks.clear();
         self.serial = 0;
+        self.next_display = None;
         self.drained = false;
         self.signal = Default::default();
     }

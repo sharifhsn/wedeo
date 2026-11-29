@@ -275,6 +275,7 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "mpegts")]
     {
         reg.register_demuxer(std::sync::Arc::new(wedeo_format_ts::Factory));
+        reg.register_demuxer(std::sync::Arc::new(wedeo_format_ts::program::Factory));
         reg.register_muxer(std::sync::Arc::new(wedeo_format_ts::write::Factory));
     }
     #[cfg(feature = "wav")]

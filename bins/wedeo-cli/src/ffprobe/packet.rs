@@ -5,6 +5,7 @@ use wedeo::formats::wav::raw_pcm::RawPcm;
 
 pub(super) struct ProbeClock {
     pub(super) output: Rational,
+    pub(super) ps_rate: Option<Rational>,
     pub(super) duration: Option<i64>,
     shift: i64,
     media_start: i64,
@@ -63,6 +64,11 @@ impl ProbeClock {
         };
         Self {
             output,
+            ps_rate: if format == "mpeg" {
+                wedeo::formats::ts::program::probe_rate(t)
+            } else {
+                None
+            },
             duration,
             shift: delay.saturating_sub(media_start),
             // The MOV reader supplies Layer II/III skip side data itself.

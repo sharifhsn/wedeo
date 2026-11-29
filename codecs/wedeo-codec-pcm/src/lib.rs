@@ -9,6 +9,8 @@
 
 #![forbid(unsafe_code)]
 
+mod dvd;
+
 use std::collections::VecDeque;
 use std::sync::Arc;
 
@@ -981,6 +983,7 @@ define_pcm_codec!(
 
 /// Register all native PCM decoders and encoders into `reg`.
 pub fn register_pcm(reg: &mut Registry) {
+    reg.register_decoder(Arc::new(dvd::Factory));
     // Decoders
     reg.register_decoder(Arc::new(PcmVidcDecoderFactory));
     reg.register_decoder(Arc::new(PcmS8DecoderFactory));
@@ -1075,7 +1078,12 @@ mod tests {
         let mut reg = Registry::new();
         register_pcm(&mut reg);
 
-        assert_eq!(reg.decoders().count(), LINEAR_AND_G711.len() + 1);
+        assert_eq!(reg.decoders().count(), LINEAR_AND_G711.len() + 2);
+        let dvd = reg
+            .find_decoder(CodecId::PcmDvd)
+            .expect("missing DVD LPCM decoder");
+        assert_eq!(dvd.descriptor().codec_id, CodecId::PcmDvd);
+        assert!(reg.find_encoder(CodecId::PcmDvd).is_none());
         assert_eq!(reg.encoders().count(), LINEAR_AND_G711.len() + 1);
 
         for id in LINEAR_AND_G711.into_iter().chain([CodecId::PcmVidc]) {
