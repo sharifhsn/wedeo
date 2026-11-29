@@ -181,6 +181,16 @@ wedeo inspect --verify --picture-hash --json lossless.mkv
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 
+### Decode HEVC in MP4 or Matroska
+
+```sh
+wedeo ffprobe -show_streams -of json camera.mp4
+wedeo inspect --verify --picture-hash --json camera.mp4
+wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
+```
+
+The CLI decodes fixed-geometry, single-layer 8- and 10-bit 4:2:0 HEVC from length-prefixed tracks with an hvcC configuration. It checks replacement sequence headers, drains reordered pictures at EOS, and exposes the track’s signaled pixel depth. Raw Annex B and changing layouts remain outside this decoder’s supported inputs. Lossless VP9 export currently accepts only 8-bit 4:2:0 frames.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare every emitted picture (visible native planes, decoder PTS and EOS) to FFmpeg."""
 import argparse
+from fractions import Fraction
 import hashlib
 import json
 import subprocess
@@ -11,8 +12,10 @@ def compare(ffi, probe, wedeo, media):
     def reference(tool, *args):
         return subprocess.run([str(tool), '-v', 'error', *args], check=True, capture_output=True).stdout
 
-    metadata=json.loads(reference(probe,'-select_streams','v:0','-show_entries',
-        'frame=pts,width,height,pix_fmt','-show_frames','-of','json',str(media)))['frames']
+    report=json.loads(reference(probe,'-select_streams','v:0','-show_entries',
+        'stream=time_base:frame=pts,width,height,pix_fmt','-show_frames','-of','json',str(media)))
+    metadata=report['frames']
+    reference_clock=Fraction(report['streams'][0]['time_base'])
     assert metadata
     fmt=metadata[0]['pix_fmt']
     pixels=reference(ffi,'-threads','1','-i',str(media),'-map','0:v:0','-fps_mode','passthrough',
@@ -29,13 +32,15 @@ def compare(ffi, probe, wedeo, media):
     proc=subprocess.run([str(wedeo),'codec-trial',fmt,str(media)],capture_output=True,timeout=60)
     lines=proc.stdout.decode().splitlines()
     eos=bool(lines) and lines[-1]==f'EOS {len(expected)}'
-    actual=[tuple(line.split()) for line in lines if not line.startswith('EOS')]
+    clock=Fraction(lines[0].split()[1]) if lines and lines[0].startswith('TIME_BASE ') else None
+    actual=[tuple(line.split()) for line in lines if not line.startswith(('TIME_BASE ','EOS'))]
+    clocks_match=clock==reference_clock
     return dict(file=media.name,media_sha256=hashlib.sha256(media.read_bytes()).hexdigest(),format=fmt,
         expected=expected,actual=actual,
         pixels_exact=[x[0] for x in actual]==[x[0] for x in expected],
-        pts_exact=[x[1] for x in actual]==[x[1] for x in expected],
+        clock=str(clock),reference_clock=str(reference_clock),pts_exact=clocks_match and [x[1] for x in actual]==[x[1] for x in expected],
         eos=eos,exit_code=proc.returncode,detail=proc.stderr.decode(errors='replace')[-1000:],
-        passed=actual==expected and eos and proc.returncode==0)
+        passed=clocks_match and actual==expected and eos and proc.returncode==0)
 
 
 if __name__=='__main__':

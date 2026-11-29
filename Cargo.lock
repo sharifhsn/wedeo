@@ -2838,6 +2838,7 @@ name = "wedeo"
 version = "0.3.1"
 dependencies = [
  "oxideav-core",
+ "oxideav-h265",
  "oxideav-vp8",
  "oxideav-vp9",
  "png",

@@ -571,7 +571,12 @@ impl Mp4Demuxer {
                 let mut vp = VideoStreamParams::new(
                     tps.width.max(u32::from(stsd.width)),
                     tps.height.max(u32::from(stsd.height)),
-                    PixelLayout::YUV420P,
+                    if codec_id == CodecId::Hevc {
+                        wedeo_syntax::hevc::hvcc_pixel_layout(&stsd.extradata)
+                            .unwrap_or(PixelLayout::YUV420P)
+                    } else {
+                        PixelLayout::YUV420P
+                    },
                 );
                 vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
                 vp.sar = stsd.sar.unwrap_or_else(|| Rational::new(1, 1));

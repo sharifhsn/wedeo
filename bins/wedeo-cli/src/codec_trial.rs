@@ -68,6 +68,7 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
     if !track.edit_list.is_empty() && track.single_media_edit().is_none() {
         return Err(invalid("trial does not support complex edit lists"));
     }
+    println!("TIME_BASE {}/{}", track.time_base.num, track.time_base.den);
     let mut count = 0u64;
     loop {
         let eof = match DemuxItem::next_packet(&mut *demux)? {

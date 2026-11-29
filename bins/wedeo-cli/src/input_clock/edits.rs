@@ -137,7 +137,7 @@ impl SourceAudio {
         if offset == 0 {
             return Ok(inner);
         }
-        Ok(Box::new(ShiftedAudio {
+        Ok(Box::new(ShiftedOutput {
             inner,
             offset,
             time_base: media.time_base,
@@ -145,21 +145,44 @@ impl SourceAudio {
     }
 }
 
-struct ShiftedAudio {
+/// A decoded video export writes a fresh track without the input MOV edit list.
+/// Transfer its simple media-time offset to the output pictures.
+pub(crate) fn movie_video_output(
+    inner: Box<dyn Decoder>,
+    track: &TrackDescriptor,
+) -> Box<dyn Decoder> {
+    if let Some((delay, edit)) = track.single_media_edit() {
+        let offset = delay.saturating_sub(edit.media_time.raw());
+        if offset != 0 {
+            return Box::new(ShiftedOutput {
+                inner,
+                offset,
+                time_base: edit.time_base,
+            });
+        }
+    }
+    inner
+}
+
+struct ShiftedOutput {
     inner: Box<dyn Decoder>,
     offset: i64,
     time_base: Rational,
 }
-impl Decoder for ShiftedAudio {
+impl Decoder for ShiftedOutput {
     fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
         self.inner.send_packet(packet)
     }
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         let mut result = self.inner.receive()?;
-        if let RecvStatus::Ready(MediaUnit::Audio(block)) = &mut result {
-            block.pts = block
-                .pts
-                .checked_add(rescale_q(self.offset, self.time_base, block.time_base))
+        if let RecvStatus::Ready(unit) = &mut result {
+            let (pts, base) = match unit {
+                MediaUnit::Audio(b) => (&mut b.pts, b.time_base),
+                MediaUnit::Video(f) => (&mut f.pts, f.time_base),
+                _ => return Ok(result),
+            };
+            *pts = pts
+                .checked_add(rescale_q(self.offset, self.time_base, base))
                 .unwrap_or(Timestamp::NONE);
         }
         Ok(result)

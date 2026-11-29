@@ -413,6 +413,30 @@ pub struct HevcDecoderConfig {
     pub arrays: Vec<HvccNalArray>,
 }
 
+/// Pixel layout advertised by the hvcC configuration record. The decoder
+/// validates the actual parameter sets before emitting a picture.
+pub fn hvcc_pixel_layout(data: &[u8]) -> Option<PixelLayout> {
+    let config = parse_hvcc(data).ok()?;
+    if config.bit_depth_chroma_minus8 != config.bit_depth_luma_minus8 {
+        return None;
+    }
+    let base = match config.chroma_format_idc {
+        0 => PixelLayout::GRAY8,
+        1 => PixelLayout::YUV420P,
+        2 => PixelLayout::YUV422P,
+        3 => PixelLayout::YUV444P,
+        _ => return None,
+    };
+    let depth = match config.bit_depth_luma_minus8 {
+        0 => wedeo_core::SampleDepth::U8,
+        2 => wedeo_core::SampleDepth::U10,
+        4 => wedeo_core::SampleDepth::U12,
+        6 => wedeo_core::SampleDepth::U14,
+        _ => return None,
+    };
+    Some(PixelLayout { depth, ..base })
+}
+
 /// Parse an ISO/IEC 14496-15 `hvcC` decoder configuration record (minimum 23 bytes).
 pub fn parse_hvcc(data: &[u8]) -> Result<HevcDecoderConfig> {
     if data.len() < 23 {

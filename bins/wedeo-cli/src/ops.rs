@@ -1246,6 +1246,7 @@ pub fn run_inspect(reg: &Registry, req: &InspectReq) -> Result<InspectReport> {
             // receipts that require a repeated, reordered or disjoint timeline.
             let mut replay = InspectReq::new(&req.input);
             replay.decoded_proof = true;
+            replay.picture_hash = req.picture_hash;
             let presented = inspect_open(reg, &replay, &mut *demuxer, false)?;
             if !presented.health.is_clean {
                 return Err(Error::invalid_data(
@@ -2556,6 +2557,7 @@ fn build_transcode_graph(
                 let mut dec_ctx = CodecContext::new(Arc::clone(&pool));
                 dec_ctx.error_policy = policy;
                 let decoder = dec_factory.open(in_track, dec_ctx)?;
+                let decoder = crate::input_clock::movie_video_output(decoder, in_track);
 
                 let out_codec_id = match req.video_codec.as_deref() {
                     Some(name) => CodecId::from_name(name).ok_or_else(|| {

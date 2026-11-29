@@ -805,6 +805,11 @@ impl MkvDemuxer {
                     Rational::new(0, 1)
                 };
 
+                let layout = if codec_id == CodecId::Hevc {
+                    wedeo_syntax::hevc::hvcc_pixel_layout(&codec_private).unwrap_or(layout)
+                } else {
+                    layout
+                };
                 let mut v = VideoStreamParams::new(pixel_width, pixel_height, layout);
                 v.color = color;
                 v.crop = crop;

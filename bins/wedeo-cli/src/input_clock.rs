@@ -1,5 +1,6 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
 mod edits;
+pub(crate) use edits::movie_video_output;
 mod transport;
 pub(crate) use edits::SourceAudio;
 use wedeo::core::*;
