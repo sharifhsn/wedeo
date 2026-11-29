@@ -177,7 +177,7 @@ wedeo ffmpeg -i recording.webm -an -c:v vp9 lossless.mkv
 wedeo inspect --verify --picture-hash --json lossless.mkv
 ```
 
-`frame-image` reads the first oriented picture from BMP, GIF, JPEG, PNG, TIFF or WebP and converts it to 8-bit output. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count.
+`frame-image` reads the first oriented picture from BMP, GIF, JPEG, PNG, TIFF or WebP and converts it to 8-bit output. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 

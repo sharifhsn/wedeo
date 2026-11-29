@@ -12,6 +12,8 @@ pub mod data;
 pub mod decoder;
 pub mod dsp;
 pub mod header;
+#[cfg(feature = "high-depth")]
+mod high_depth;
 pub mod idct;
 pub mod intra_pred;
 pub mod loopfilter;

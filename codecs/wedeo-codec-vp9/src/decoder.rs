@@ -47,6 +47,8 @@ pub struct Vp9Decoder {
     sar: Rational,
     fallback_color: ColorDesc,
     output_queue: VecDeque<MediaUnit>,
+    #[cfg(feature = "high-depth")]
+    wide: Option<Box<crate::high_depth::Sequence>>,
     draining: bool,
     health: StreamHealth,
     /// 4 probability context slots indexed by `frame_ctx_id`.
@@ -96,6 +98,8 @@ impl Vp9Decoder {
             sar,
             fallback_color,
             output_queue: VecDeque::new(),
+            #[cfg(feature = "high-depth")]
+            wide: None,
             draining: false,
             health: StreamHealth::new(),
             prob_ctx: Default::default(),
@@ -697,7 +701,23 @@ impl Decoder for Vp9Decoder {
                 let data = pkt.data.data();
                 let ranges = wedeo_syntax::vp9::parse_superframe(data)?;
                 for range in ranges {
-                    self.decode_frame(&data[range], pkt)?;
+                    let frame = &data[range];
+                    #[cfg(feature = "high-depth")]
+                    // Bit 4 is the high profile bit of the MSB-first VP9 frame header.
+                    if self.wide.is_some() || frame.first().is_some_and(|b| b & 0xd0 == 0x90) {
+                        let state = self.wide.get_or_insert_with(Default::default);
+                        if let Some(picture) = state.decode(
+                            frame,
+                            pkt,
+                            self.sar,
+                            self.fallback_color,
+                            &self.ctx.pool,
+                        )? {
+                            self.output_queue.push_back(MediaUnit::Video(picture));
+                        }
+                        continue;
+                    }
+                    self.decode_frame(frame, pkt)?;
                 }
                 Ok(SendStatus::Accepted)
             }
@@ -716,6 +736,10 @@ impl Decoder for Vp9Decoder {
 
     fn flush(&mut self) {
         self.output_queue.clear();
+        #[cfg(feature = "high-depth")]
+        {
+            self.wide = None;
+        }
         self.draining = false;
         self.ref_store.clear();
         self.last_show_frame = false;

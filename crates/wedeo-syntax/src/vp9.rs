@@ -119,6 +119,18 @@ impl Vp9FrameHeader {
     }
 }
 
+/// Refine a container's default 8-bit signal from the first VP9 picture header.
+pub fn refine_video_params(video: &mut VideoStreamParams, frame: &[u8]) {
+    if let Ok(h) = parse_frame_header(frame)
+        && let Some(layout) = h.pixel_layout
+    {
+        video.layout = layout;
+        if video.color == ColorDesc::UNSPECIFIED {
+            video.color = h.color;
+        }
+    }
+}
+
 fn vp9_pixel_layout(
     bit_depth: u8,
     is_rgb: bool,

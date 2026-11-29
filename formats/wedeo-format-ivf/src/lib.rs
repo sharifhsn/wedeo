@@ -365,6 +365,21 @@ impl IvfDemuxer {
         };
 
         let mut video_params = VideoStreamParams::new(width, height, PixelLayout::YUV420P);
+        if codec_id == CodecId::Vp9 {
+            // IVF only carries a FourCC. Read the first coded header without consuming the packet.
+            let prefix = io
+                .peek_prefix(IVF_FRAME_HEADER_LEN)
+                .map_err(|e| Error::io("ivf/probe", &e))?;
+            if let Some(size) = prefix.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
+                let n = (u32::from_le_bytes(size) as usize).min(64);
+                let prefix = io
+                    .peek_prefix(IVF_FRAME_HEADER_LEN + n)
+                    .map_err(|e| Error::io("ivf/probe", &e))?;
+                if let Some(frame) = prefix.get(IVF_FRAME_HEADER_LEN..) {
+                    wedeo_syntax::vp9::refine_video_params(&mut video_params, frame);
+                }
+            }
+        }
         video_params.avg_frame_rate = avg_frame_rate;
 
         let mut track = TrackDescriptor::new(

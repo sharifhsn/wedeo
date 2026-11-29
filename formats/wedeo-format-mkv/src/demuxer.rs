@@ -184,7 +184,14 @@ impl MkvDemuxer {
                 break;
             };
             self.index_probed_keyframe(&packet);
-            self.header.tracks[packet.track_id.0 as usize].packet_presence = Some(true);
+            let desc = &mut self.header.tracks[packet.track_id.0 as usize];
+            if desc.packet_presence != Some(true)
+                && desc.codec_id == CodecId::Vp9
+                && let StreamParams::Video(v) = &mut desc.params
+            {
+                wedeo_syntax::vp9::refine_video_params(v, packet.data.data());
+            }
+            desc.packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
                 if let StreamParams::Audio(a) = &mut track.params {

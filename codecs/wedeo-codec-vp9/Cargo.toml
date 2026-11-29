@@ -13,7 +13,9 @@ workspace = true
 [features]
 default = []
 dev-trace = []
+high-depth = ["dep:oxideav-vp9"]
 
 [dependencies]
+oxideav-vp9 = { version = "=0.0.13", optional = true }
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, default-features = false, features = ["vp9"] }

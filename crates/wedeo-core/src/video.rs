@@ -170,6 +170,11 @@ impl PixelLayout {
         ..Self::YUV420P
     };
 
+    pub const YUV422P12LE: Self = Self {
+        depth: SampleDepth::U12,
+        ..Self::YUV422P
+    };
+
     pub const YUV422P10LE: Self = Self {
         depth: SampleDepth::U10,
         ..Self::YUV422P
@@ -178,6 +183,11 @@ impl PixelLayout {
     pub const YUV444P: Self = Self {
         subsampling: Subsampling::Cs444,
         ..Self::YUV420P
+    };
+
+    pub const YUV444P12LE: Self = Self {
+        depth: SampleDepth::U12,
+        ..Self::YUV444P
     };
 
     pub const YUV444P10LE: Self = Self {
@@ -259,6 +269,11 @@ impl PixelLayout {
         endian: Endian::Little,
         alpha: AlphaMode::None,
         order: CompOrder::Gbr,
+    };
+
+    pub const GBRP12LE: Self = Self {
+        depth: SampleDepth::U12,
+        ..Self::GBRP
     };
 
     pub const GBRP10LE: Self = Self {
@@ -366,8 +381,10 @@ impl PixelLayout {
             Self::YUV420P12LE => "yuv420p12le",
             Self::YUV420P16LE => "yuv420p16le",
             Self::YUV422P => "yuv422p",
+            Self::YUV422P12LE => "yuv422p12le",
             Self::YUV422P10LE => "yuv422p10le",
             Self::YUV444P => "yuv444p",
+            Self::YUV444P12LE => "yuv444p12le",
             Self::YUV444P10LE => "yuv444p10le",
             Self::NV12 => "nv12",
             Self::NV21 => "nv21",
@@ -381,6 +398,7 @@ impl PixelLayout {
             Self::RGBA16F => "rgbaf16le",
             Self::RGBA32F => "rgbaf32le",
             Self::GBRP => "gbrp",
+            Self::GBRP12LE => "gbrp12le",
             Self::GBRP10LE => "gbrp10le",
             Self::GRAY8 => "gray",
             Self::GRAY16LE => "gray16le",

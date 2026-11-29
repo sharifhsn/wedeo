@@ -270,6 +270,31 @@ impl BufByteSource {
         Ok(self.len - self.pos)
     }
 
+    /// Peek up to `count` bytes (bounded by this reader's capacity). Leave them
+    /// available to the next read, including on forward-only sources.
+    pub fn peek_prefix(&mut self, count: usize) -> io::Result<&[u8]> {
+        if count > self.buf.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "lookahead exceeds buffer capacity",
+            ));
+        }
+        if self.len - self.pos < count {
+            self.buf.copy_within(self.pos..self.len, 0);
+            self.len -= self.pos;
+            self.pos = 0;
+            while self.len < count {
+                match self.inner.read(&mut self.buf[self.len..count]) {
+                    Ok(0) => break,
+                    Ok(n) => self.len += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(&self.buf[self.pos..self.len.min(self.pos + count)])
+    }
+
     fn refill(&mut self) -> io::Result<usize> {
         self.pos = 0;
         self.len = self.inner.read(&mut self.buf)?;

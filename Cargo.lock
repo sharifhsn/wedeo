@@ -2903,6 +2903,7 @@ dependencies = [
 name = "wedeo-codec-vp9"
 version = "0.3.1"
 dependencies = [
+ "oxideav-vp9",
  "wedeo-core",
  "wedeo-syntax",
 ]
@@ -2919,6 +2920,7 @@ name = "wedeo-format-ivf"
 version = "0.3.1"
 dependencies = [
  "wedeo-core",
+ "wedeo-syntax",
 ]
 
 [[package]]

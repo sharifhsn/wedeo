@@ -195,7 +195,7 @@ fn vp9_bundled_ivf_bit_exact_against_ffmpeg_oracle() {
 }
 
 #[test]
-fn vp9_profile2_10bit_returns_explicit_unsupported_error() {
+fn vp9_truncated_profile2_frame_fails_explicitly() {
     let mut reg = Registry::new();
     register_vp9(&mut reg);
     let factory = reg.find_decoder(CodecId::Vp9).unwrap();
@@ -264,8 +264,11 @@ fn vp9_profile2_10bit_returns_explicit_unsupported_error() {
     let pkt = Packet::from_slice(&bw.0);
     let err = dec
         .send_packet(Some(&pkt))
-        .expect_err("expected explicit unsupported error for 10-bit Profile 2");
+        .expect_err("a truncated Profile 2 picture must not decode");
+    #[cfg(not(feature = "high-depth"))]
     assert_eq!(err.kind, ErrorKind::Unsupported);
+    #[cfg(feature = "high-depth")]
+    assert_eq!(err.kind, ErrorKind::InvalidData);
 }
 
 #[test]
