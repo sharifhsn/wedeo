@@ -197,9 +197,10 @@ The CLI decodes fixed-geometry, single-layer 8- and 10-bit 4:2:0 HEVC from lengt
 wedeo ffprobe -show_streams -of json archive.mkv
 wedeo inspect --verify --picture-hash --json archive.mkv
 wedeo ffmpeg -i archive.mkv -c copy preserved.mkv
+wedeo ffmpeg -i camera.mp4 -an -c:v ffv1 lossless.mkv
 ```
 
-The normal CLI recognizes both native FFV1 Matroska tracks and FFmpeg's Video-for-Windows FFV1 tracks. It decodes the original sample precision, carries codec state across inter pictures, and verifies FFV1 slice CRCs when present. Qualified cases include versions 1 and 3, multi-slice pictures and alpha. Stream copy preserves the coded video for an independent decoder.
+The normal CLI recognizes both native FFV1 Matroska tracks and FFmpeg's Video-for-Windows FFV1 tracks. It decodes the original sample precision, carries codec state across inter pictures, and verifies FFV1 slice CRCs when present. Qualified cases include versions 1 and 3, multi-slice pictures and alpha. Stream copy preserves the coded video for an independent decoder. Encoding with `-c:v ffv1` writes a new version-3 stream with slice CRCs, inter pictures and a keyframe every twelve pictures. Output retains the selected native planar precision, including alpha on supported formats.
 
 ### Read a texture from a file
 

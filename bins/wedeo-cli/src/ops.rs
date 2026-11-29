@@ -2608,10 +2608,10 @@ fn build_transcode_graph(
                 out_vp.color = dst_color;
                 out_vp.sar = vp.sar;
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
-                out_vp.bit_rate = if out_codec_id == CodecId::Vp9 {
+                out_vp.bit_rate = if matches!(out_codec_id, CodecId::Vp9 | CodecId::Ffv1) {
                     if req.video_bitrate.is_some() {
                         return Err(Error::unsupported(
-                            "vp9 encoder",
+                            "lossless video encoder",
                             "lossless encoder does not accept a target bitrate",
                         ));
                     }

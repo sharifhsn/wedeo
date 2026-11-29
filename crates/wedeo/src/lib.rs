@@ -19,11 +19,11 @@ mod ffv1_decode;
 mod hevc_annexb;
 #[cfg(feature = "hevc-decode")]
 mod hevc_decode;
+#[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+mod lossless_encode;
 mod reader;
 #[cfg(feature = "vp8")]
 mod vp8;
-#[cfg(feature = "vp9-encode")]
-mod vp9_encode;
 pub use reader::{
     open_demuxer, open_demuxer_with_options, open_demuxer_with_probe, open_demuxer_with_purpose,
     open_packet_demuxer,
@@ -266,13 +266,15 @@ pub fn native_registry() -> Registry {
     vp8::register(&mut reg);
 
     #[cfg(feature = "vp9-encode")]
-    reg.register_encoder(std::sync::Arc::new(vp9_encode::Factory));
+    reg.register_encoder(std::sync::Arc::new(lossless_encode::Factory::Vp9));
 
     #[cfg(feature = "hevc-decode")]
     reg.register_decoder(std::sync::Arc::new(hevc_decode::Factory));
 
     #[cfg(feature = "ffv1-decode")]
     reg.register_decoder(std::sync::Arc::new(ffv1_decode::Factory));
+    #[cfg(feature = "ffv1-encode")]
+    reg.register_encoder(std::sync::Arc::new(lossless_encode::Factory::Ffv1));
 
     // Native codecs.
     #[cfg(feature = "pcm")]

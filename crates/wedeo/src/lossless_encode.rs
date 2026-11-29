@@ -1,0 +1,248 @@
+//! Single-pass lossless video encoders using the synchronous OxideAV frame interface.
+use oxideav_core as ox;
+use wedeo_core::*;
+
+pub(crate) enum Factory {
+    #[cfg(feature = "vp9-encode")]
+    Vp9,
+    #[cfg(feature = "ffv1-encode")]
+    Ffv1,
+}
+
+type MakeEncoder = fn(&ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>>;
+
+fn invalid(detail: impl ToString) -> Error {
+    Error::invalid_data("lossless video encoder", detail.to_string())
+}
+
+#[cfg(feature = "ffv1-encode")]
+fn ffv1_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>> {
+    let mut codecs = ox::CodecRegistry::new();
+    oxideav_ffv1::register_codecs(&mut codecs);
+    codecs.first_encoder(params)
+}
+
+impl EncoderFactory for Factory {
+    fn descriptor(&self) -> &EncoderDescriptor {
+        match self {
+            #[cfg(feature = "vp9-encode")]
+            Self::Vp9 => &EncoderDescriptor {
+                codec_id: CodecId::Vp9,
+                name: "vp9",
+                long_name: "Lossless VP9 (8-bit YUV420P, OxideAV)",
+                media_type: MediaType::Video,
+            },
+            #[cfg(feature = "ffv1-encode")]
+            Self::Ffv1 => &EncoderDescriptor {
+                codec_id: CodecId::Ffv1,
+                name: "ffv1",
+                long_name: "FFV1 version 3 (OxideAV)",
+                media_type: MediaType::Video,
+            },
+        }
+    }
+    fn open(
+        &self,
+        track: &TrackDescriptor,
+        _: CodecContext,
+        pass: PassMode,
+    ) -> Result<Box<dyn Encoder>> {
+        let v = track
+            .params
+            .video()
+            .ok_or_else(|| invalid("expected video parameters"))?;
+        if !matches!(pass, PassMode::Single) {
+            return Err(Error::unsupported(
+                "lossless video encoder",
+                "requires single pass",
+            ));
+        }
+        if v.width == 0
+            || v.height == 0
+            || u64::from(v.width) * u64::from(v.height) > 32 * 1024 * 1024
+        {
+            return Err(invalid("unsupported dimensions"));
+        }
+        let mut params = ox::CodecParameters::video(ox::CodecId::new(self.descriptor().name));
+        params.width = Some(v.width);
+        params.height = Some(v.height);
+        let make: MakeEncoder = match self {
+            #[cfg(feature = "vp9-encode")]
+            Self::Vp9 => {
+                if v.layout != PixelLayout::YUV420P {
+                    return Err(Error::unsupported("vp9 encoder", "requires 8-bit YUV420P"));
+                }
+                params.pixel_format = Some(ox::PixelFormat::Yuv420P);
+                params.options.insert("lossless", "true");
+                oxideav_vp9::make_encoder
+            }
+            #[cfg(feature = "ffv1-encode")]
+            Self::Ffv1 => {
+                params.pixel_format = Some(ffv1_pixel_format(v.layout).ok_or_else(|| {
+                    Error::unsupported("ffv1 encoder", "unsupported planar pixel format")
+                })?);
+                params.options.insert("version", "3");
+                params.options.insert("ec", "true");
+                params.options.insert("gop", "12");
+                ffv1_encoder
+            }
+        };
+        let encoder = make(&params).map_err(invalid)?;
+        let extradata = encoder.output_params().extradata.clone();
+        Ok(Box::new(Writer {
+            params,
+            backend: Some(encoder),
+            make,
+            extradata,
+            layout: v.layout,
+            id: track.id,
+            ready: None,
+            drained: false,
+        }))
+    }
+}
+
+struct Writer {
+    params: ox::CodecParameters,
+    backend: Option<Box<dyn ox::Encoder>>,
+    make: MakeEncoder,
+    extradata: Vec<u8>,
+    layout: PixelLayout,
+    id: TrackId,
+    ready: Option<Packet>,
+    drained: bool,
+}
+
+impl Encoder for Writer {
+    fn extradata(&self) -> &[u8] {
+        &self.extradata
+    }
+    fn send_unit(&mut self, unit: Option<&MediaUnit>, hint: EncodeHint) -> Result<SendStatus> {
+        if self.ready.is_some() {
+            return Ok(SendStatus::Full);
+        }
+        let Some(unit) = unit else {
+            self.drained = true;
+            return Ok(SendStatus::Accepted);
+        };
+        if self.drained {
+            return Err(invalid("picture after end of stream"));
+        }
+        let MediaUnit::Video(frame) = unit else {
+            return Err(invalid("expected video picture"));
+        };
+        if self.params.width != Some(frame.width)
+            || self.params.height != Some(frame.height)
+            || frame.layout != self.layout
+        {
+            return Err(invalid("picture layout or size changed"));
+        }
+        if hint.target_qp.is_some_and(|q| q != 0) {
+            return Err(Error::unsupported(
+                "lossless video encoder",
+                "lossless encoder requires QP 0",
+            ));
+        }
+        let src = frame
+            .planes()
+            .ok_or_else(|| invalid("expected CPU picture"))?;
+        if src.len() != self.layout.plane_count() {
+            return Err(invalid("incorrect plane count"));
+        }
+        let mut planes = Vec::with_capacity(src.len());
+        for (i, plane) in src.iter().enumerate() {
+            let (width, height) = frame
+                .layout
+                .plane_dims(frame.width, frame.height, i)
+                .ok_or_else(|| invalid("missing plane geometry"))?;
+            let mut data = Vec::with_capacity(width * height);
+            for y in 0..height {
+                data.extend_from_slice(
+                    plane
+                        .row(y)
+                        .and_then(|r| r.get(..width))
+                        .ok_or_else(|| invalid("short plane"))?,
+                );
+            }
+            planes.push(ox::VideoPlane {
+                stride: width,
+                data,
+            });
+        }
+        if hint.force_keyframe || self.backend.is_none() {
+            self.backend = Some((self.make)(&self.params).map_err(invalid)?);
+        }
+        let encoder = self
+            .backend
+            .as_mut()
+            .ok_or_else(|| invalid("missing encoder"))?;
+        encoder
+            .send_frame(&ox::Frame::Video(ox::VideoFrame {
+                pts: (!frame.pts.is_none()).then(|| frame.pts.raw()),
+                planes,
+            }))
+            .map_err(invalid)?;
+        // This backend emits exactly one packet synchronously for every submitted frame.
+        let packet = encoder.receive_packet().map_err(invalid)?;
+        let mut out = Packet::new(Buffer::from_slice(&packet.data), self.id, frame.time_base);
+        out.pts = frame.pts;
+        out.dts = frame.pts;
+        out.duration = frame.duration;
+        if packet.flags.keyframe {
+            out.flags.insert(PacketFlags::KEY)
+        }
+        self.ready = Some(out);
+        Ok(SendStatus::Accepted)
+    }
+    fn receive_packet(&mut self) -> Result<RecvStatus<Packet>> {
+        Ok(if let Some(p) = self.ready.take() {
+            RecvStatus::Ready(p)
+        } else if self.drained {
+            RecvStatus::Eof
+        } else {
+            RecvStatus::NeedMore
+        })
+    }
+    fn flush(&mut self) {
+        self.backend = None;
+        self.ready = None;
+        self.drained = false;
+    }
+}
+
+#[cfg(feature = "ffv1-encode")]
+fn ffv1_pixel_format(layout: PixelLayout) -> Option<ox::PixelFormat> {
+    Some(match layout {
+        PixelLayout::GRAY8 => ox::PixelFormat::Gray8,
+        PixelLayout::GRAY16LE => ox::PixelFormat::Gray16Le,
+        PixelLayout::GBRP => ox::PixelFormat::Gbrp8,
+        PixelLayout::YUV420P => ox::PixelFormat::Yuv420P,
+        PixelLayout::YUV420P10LE => ox::PixelFormat::Yuv420P10Le,
+        PixelLayout::YUV420P12LE => ox::PixelFormat::Yuv420P12Le,
+        PixelLayout::YUV420P16LE => ox::PixelFormat::Yuv420P16Le,
+        PixelLayout::YUVA420P => ox::PixelFormat::Yuva420P,
+        PixelLayout::YUVA420P10LE => ox::PixelFormat::Yuva420P10Le,
+        PixelLayout::YUVA420P12LE => ox::PixelFormat::Yuva420P12Le,
+        PixelLayout::YUVA420P16LE => ox::PixelFormat::Yuva420P16Le,
+        PixelLayout::YUV422P => ox::PixelFormat::Yuv422P,
+        PixelLayout::YUV422P10LE => ox::PixelFormat::Yuv422P10Le,
+        PixelLayout::YUV422P12LE => ox::PixelFormat::Yuv422P12Le,
+        PixelLayout::YUV422P16LE => ox::PixelFormat::Yuv422P16Le,
+        PixelLayout::YUVA422P => ox::PixelFormat::Yuva422P,
+        PixelLayout::YUVA422P10LE => ox::PixelFormat::Yuva422P10Le,
+        PixelLayout::YUVA422P12LE => ox::PixelFormat::Yuva422P12Le,
+        PixelLayout::YUVA422P16LE => ox::PixelFormat::Yuva422P16Le,
+        PixelLayout::YUV444P => ox::PixelFormat::Yuv444P,
+        PixelLayout::YUV444P10LE => ox::PixelFormat::Yuv444P10Le,
+        PixelLayout::YUV444P12LE => ox::PixelFormat::Yuv444P12Le,
+        PixelLayout::YUV444P16LE => ox::PixelFormat::Yuv444P16Le,
+        PixelLayout::YUVA444P => ox::PixelFormat::Yuva444P,
+        PixelLayout::YUVA444P10LE => ox::PixelFormat::Yuva444P10Le,
+        PixelLayout::YUVA444P12LE => ox::PixelFormat::Yuva444P12Le,
+        PixelLayout::YUVA444P16LE => ox::PixelFormat::Yuva444P16Le,
+        PixelLayout::GBRP10LE => ox::PixelFormat::Gbrp10Le,
+        PixelLayout::GBRP12LE => ox::PixelFormat::Gbrp12Le,
+        PixelLayout::GBRP16LE => ox::PixelFormat::Gbrp16Le,
+        _ => return None,
+    })
+}
