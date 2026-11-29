@@ -195,7 +195,7 @@ wedeo ffmpeg -i input.mkv -vf "scale=640:360:force_original_aspect_ratio=decreas
 wedeo transcode -i input.mkv --size 640x360 --video ffv1 -o resized.mkv
 ```
 
-The CPU scaler filters planar integer samples at native precision. Point, bilinear, bicubic and Lanczos are available; the FFmpeg spelling for point sampling is `neighbor`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
+The CPU scaler filters planar YUV and gray samples at native precision. It supports point (`neighbor`), bilinear, bicubic, Lanczos, area, Gaussian, sinc, spline, bicublin and experimental kernels. To select the output sample format, use `-pix_fmt` or follow the scale filter with `format=yuv420p`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
 
 ### Read and write HEVC
 

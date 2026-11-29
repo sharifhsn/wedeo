@@ -2636,14 +2636,26 @@ fn build_transcode_graph(
                         "v",
                         video_ordinal,
                     ),
-                    display_size,
-                    vp.sar,
+                    vp,
+                    req.pixel_layout,
+                    crate::stream_map::output_option(
+                        &req.codec_options,
+                        "color_range",
+                        out_id.0,
+                        "v",
+                        video_ordinal,
+                    ),
                 )?;
+                let filtered_layout = steps.last().map_or(vp.layout, |s| s.layout);
+                let dst_layout = req.pixel_layout.unwrap_or_else(|| {
+                    compatible_video_encoder_layout(out_codec_id, filtered_layout)
+                });
                 let (dst_w, dst_h) = steps.last().map_or(display_size, |step| step.size);
-                let dst_layout = req
-                    .pixel_layout
-                    .unwrap_or_else(|| compatible_video_encoder_layout(out_codec_id, vp.layout));
-                let dst_color = vp.color;
+                let mut dst_color = vp.color;
+                if let Some(last) = steps.last() {
+                    dst_color.chroma_location = last.output_location;
+                    dst_color.range = last.output_range;
+                }
                 let mut enc_contract =
                     VideoContract::new(dst_w, dst_h, dst_layout).with_color(dst_color);
                 if steps.is_empty()
@@ -2769,7 +2781,6 @@ fn build_transcode_graph(
                     cur_node,
                     cur_contract,
                     &steps,
-                    dst_layout,
                     req.prefer_gpu,
                 )?;
                 let contract = PortContract::Video(enc_contract);

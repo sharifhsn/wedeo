@@ -4,7 +4,7 @@ use wedeo::core::*;
 use wedeo::graph::{GraphBuilder, NodeId};
 use wedeo::video_ops::{
     IDENTITY_DISPLAY_MATRIX, SwsOpList, SwsOptions, SwsScaler, VideoContract,
-    planar::{PlanarBackend, PlanarResize},
+    planar::{Kernel, PlanarBackend, PlanarResize},
 };
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -13,14 +13,14 @@ fn bad(msg: impl Into<String>) -> Error {
 
 #[derive(Clone, Copy)]
 struct Flags {
-    kernel: SwsScaler,
+    kernel: Kernel,
     accurate: bool,
     bitexact: bool,
 }
 impl Default for Flags {
     fn default() -> Self {
         Self {
-            kernel: SwsScaler::Bicubic,
+            kernel: SwsScaler::Bicubic.into(),
             accurate: false,
             bitexact: false,
         }
@@ -32,10 +32,16 @@ impl Flags {
         let mut algorithm = None;
         for f in s.split('+').filter(|f| !f.is_empty()) {
             let k = match f {
-                "neighbor" | "point" => SwsScaler::Point,
-                "bilinear" => SwsScaler::Bilinear,
-                "bicubic" => SwsScaler::Bicubic,
-                "lanczos" => SwsScaler::Lanczos,
+                "neighbor" | "point" => Kernel::Point,
+                "bilinear" => Kernel::Bilinear,
+                "bicubic" => SwsScaler::Bicubic.into(),
+                "lanczos" => SwsScaler::Lanczos.into(),
+                "area" => Kernel::Area,
+                "bicublin" => Kernel::Bicublin,
+                "gauss" => Kernel::Gaussian { power: 3.0 },
+                "sinc" => Kernel::Sinc,
+                "spline" => Kernel::Spline,
+                "experimental" => Kernel::Experimental { power: 1.0 },
                 "accurate_rnd" => {
                     flags.accurate = true;
                     continue;
@@ -63,50 +69,120 @@ impl Flags {
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
     pub size: (u32, u32),
+    pub layout: PixelLayout,
     flags: Flags,
     pub sar: Rational,
+    input_location: ChromaLocation,
+    pub output_location: ChromaLocation,
+    input_range: ColorRange,
+    pub output_range: ColorRange,
 }
 
 pub(crate) fn steps(
     expr: Option<&str>,
     size: Option<(u32, u32)>,
     global: Option<&str>,
-    input: (u32, u32),
-    sar: Rational,
+    video: &VideoStreamParams,
+    requested: Option<PixelLayout>,
+    requested_range: Option<&str>,
 ) -> Result<Vec<Step>> {
     let defaults = global.map(Flags::parse).transpose()?.unwrap_or_default();
     let mut steps = Vec::new();
-    let mut geometry = input;
-    let mut sar = sar;
+    let mut geometry = video.crop.display_size(video.width, video.height);
+    let mut sar = video.sar;
+    let mut current = video.layout;
+    let explicit_range = requested_range.map(range).transpose()?.flatten();
+    let range_for = |from: PixelLayout, to: PixelLayout, prior: ColorRange| {
+        if from.model == to.model {
+            prior
+        } else if to.model == ColorModel::Gray || to.model == ColorModel::Rgb {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        }
+    };
+    let mut loc = video.color.chroma_location;
+    let mut current_range = video.color.range;
     if let Some(expr) = expr {
         // Commas inside function arguments belong to the dimension expression.
         let expr = expr.replace("\\,", ",");
         let mut depth = 0i32;
-        for item in expr.split(|ch| match ch {
-            '(' => {
-                depth += 1;
-                false
-            }
-            ')' => {
-                depth -= 1;
-                false
-            }
-            ',' => depth == 0,
-            _ => false,
-        }) {
+        let filters = expr
+            .split(|ch| match ch {
+                '(' => {
+                    depth += 1;
+                    false
+                }
+                ')' => {
+                    depth -= 1;
+                    false
+                }
+                ',' => depth == 0,
+                _ => false,
+            })
+            .collect::<Vec<_>>();
+        for (index, item) in filters.iter().enumerate() {
             let item = item.trim();
-            if item == "null" {
+            if matches!(item, "null" | "scale") {
+                continue;
+            }
+            if let Some(list) = item.strip_prefix("format=") {
+                let selected = select_format(list, current, requested)?;
+                let next_range = if index + 1 == filters.len() && size.is_none() {
+                    explicit_range
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| range_for(current, selected, current_range));
+                if selected != current || steps.is_empty() || next_range != current_range {
+                    steps.push(Step {
+                        size: geometry,
+                        layout: selected,
+                        flags: defaults,
+                        sar,
+                        input_range: current_range,
+                        output_range: next_range,
+                        input_location: loc,
+                        output_location: loc,
+                    });
+                }
+                current_range = next_range;
+                current = selected;
                 continue;
             }
             let text = item.strip_prefix("scale=").ok_or_else(|| {
                 Error::unsupported("video filter", format!("unsupported filter '{item}'"))
             })?;
             let mut spec = Dimensions::default();
+            let mut input_loc = None;
+            let mut output_loc = None;
+            let (mut in_range, mut out_range) = (None, None);
             let mut flags = defaults;
+            let mut params = [None; 2];
             for (i, field) in text.split(':').enumerate() {
                 match field.split_once('=') {
                     Some(("w" | "width", v)) => spec.w = v,
                     Some(("h" | "height", v)) => spec.h = v,
+                    Some((k @ ("param0" | "param1"), v)) => {
+                        let param = v
+                            .parse::<f64>()
+                            .map_err(|_| bad("invalid scale kernel parameter"))?;
+                        if !param.is_finite() {
+                            return Err(bad("nonfinite kernel parameter"));
+                        }
+                        params[usize::from(k == "param1")] = Some(param);
+                    }
+                    Some(("in_range", v)) => in_range = range(v)?,
+                    Some(("out_range", v)) => out_range = range(v)?,
+                    Some(("in_chroma_loc", v)) => input_loc = location(v)?,
+                    Some(("out_chroma_loc", v)) => output_loc = location(v)?,
+                    Some(("size" | "s", v)) => {
+                        let (w, h) = v
+                            .split_once('x')
+                            .ok_or_else(|| bad("expected scale size WxH"))?;
+                        spec.w = w;
+                        spec.h = h;
+                    }
                     Some(("flags", v)) => flags = Flags::parse(v)?,
                     Some(("force_original_aspect_ratio", v)) => {
                         spec.force = match v {
@@ -130,12 +206,65 @@ pub(crate) fn steps(
                             _ => return Err(bad("invalid reset_sar")),
                         }
                     }
+                    None if i == 0
+                        && field.split_once('x').is_some_and(|(w, h)| {
+                            w.parse::<u32>().is_ok() && h.parse::<u32>().is_ok()
+                        }) =>
+                    {
+                        let (w, h) = field.split_once('x').unwrap();
+                        spec.w = w;
+                        spec.h = h;
+                    }
                     None if i == 0 => spec.w = field,
                     None if i == 1 => spec.h = field,
                     _ => return Err(bad(format!("unsupported scale field '{field}'"))),
                 }
             }
-            let dims = spec.resolve(geometry, sar)?;
+            if params.iter().any(Option::is_some) {
+                flags.kernel = match flags.kernel {
+                    Kernel::Bicubic { b, c } => Kernel::Bicubic {
+                        b: params[0].unwrap_or(b),
+                        c: params[1].unwrap_or(c),
+                    },
+                    Kernel::Lanczos { lobes } if params[1].is_none() => Kernel::Lanczos {
+                        lobes: params[0].unwrap_or(lobes),
+                    },
+                    Kernel::Gaussian { power } if params[1].is_none() => Kernel::Gaussian {
+                        power: params[0].unwrap_or(power),
+                    },
+                    Kernel::Experimental { power } if params[1].is_none() => Kernel::Experimental {
+                        power: params[0].unwrap_or(power),
+                    },
+                    _ => return Err(bad("parameters unsupported for this scale kernel")),
+                };
+            }
+            let layout = if let Some(list) = filters
+                .get(index + 1)
+                .and_then(|s| s.trim().strip_prefix("format="))
+            {
+                select_format(list, current, requested)?
+            } else if index + 1 == filters.len() && size.is_none() {
+                requested.unwrap_or(current)
+            } else {
+                current
+            };
+            let dims = spec.resolve(geometry, sar, current, layout)?;
+            let input_range = in_range.unwrap_or(current_range);
+            let last_range = if index + 1 == filters.len() && size.is_none() {
+                explicit_range
+            } else {
+                None
+            };
+            current_range = out_range
+                .or(last_range)
+                .unwrap_or_else(|| range_for(current, layout, current_range));
+            current = layout;
+            let source_location = input_loc.unwrap_or(loc);
+            loc = output_loc.unwrap_or(if loc == ChromaLocation::Unspecified {
+                source_location
+            } else {
+                loc
+            });
             sar = if spec.square {
                 Rational::new(1, 1)
             } else {
@@ -143,21 +272,112 @@ pub(crate) fn steps(
             };
             steps.push(Step {
                 size: dims,
+                layout,
                 flags,
                 sar,
+                input_range,
+                output_range: current_range,
+                input_location: source_location,
+                output_location: loc,
             });
             geometry = dims;
         }
     }
-    if let Some(size) = size {
+    let output = requested.unwrap_or(current);
+    if size.is_some() || (output != current && PlanarResize::can_convert(current, output)) {
+        let size = size.unwrap_or(geometry);
         let size = validate(i64::from(size.0), i64::from(size.1))?;
+        let input_range = current_range;
+        current_range = explicit_range.unwrap_or_else(|| range_for(current, output, current_range));
         steps.push(Step {
             size,
+            input_range,
+            output_range: current_range,
+            layout: output,
             flags: defaults,
+            input_location: loc,
+            output_location: loc,
             sar: output_sar(sar, geometry, size),
         });
     }
+    // The final format negotiation can add a range conversion after the
+    // requested scale. Keep both rounding boundaries just as the CLI does.
+    let negotiated = match explicit_range {
+        Some(r) => r,
+        None if current_range != video.color.range
+            && video.color.range == ColorRange::Unspecified =>
+        {
+            if output.model == ColorModel::Gray {
+                ColorRange::Full
+            } else {
+                ColorRange::Limited
+            }
+        }
+        None => range_for(video.layout, output, video.color.range),
+    };
+    if current_range != negotiated {
+        let (dims, aspect) = steps.last().map_or((geometry, sar), |s| (s.size, s.sar));
+        steps.push(Step {
+            size: dims,
+            layout: output,
+            flags: defaults,
+            sar: aspect,
+            input_location: loc,
+            output_location: loc,
+            input_range: current_range,
+            output_range: negotiated,
+        });
+    }
     Ok(steps)
+}
+
+fn select_format(
+    list: &str,
+    current: PixelLayout,
+    requested: Option<PixelLayout>,
+) -> Result<PixelLayout> {
+    let list = list.strip_prefix("pix_fmts=").unwrap_or(list);
+    let formats = list
+        .split('|')
+        .map(|v| {
+            crate::ops::parse_pixel_layout(v)
+                .ok_or_else(|| bad(format!("unsupported pixel format '{v}'")))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(wanted) = requested.filter(|f| formats.contains(f)) {
+        return Ok(wanted);
+    }
+    if formats.contains(&current) {
+        return Ok(current);
+    }
+    if let [format] = formats.as_slice() {
+        return Ok(*format);
+    }
+    Err(Error::unsupported(
+        "format",
+        "cannot negotiate these alternative pixel formats",
+    ))
+}
+
+fn range(v: &str) -> Result<Option<ColorRange>> {
+    Ok(match v {
+        "full" | "pc" | "jpeg" | "2" => Some(ColorRange::Full),
+        "limited" | "tv" | "mpeg" | "1" => Some(ColorRange::Limited),
+        "auto" | "unknown" | "0" => None,
+        _ => return Err(bad("invalid color range")),
+    })
+}
+fn location(v: &str) -> Result<Option<ChromaLocation>> {
+    Ok(Some(match v {
+        "unspecified" | "auto" | "0" => return Ok(None),
+        "left" | "1" => ChromaLocation::Left,
+        "center" | "2" => ChromaLocation::Center,
+        "topleft" | "3" => ChromaLocation::TopLeft,
+        "top" | "4" => ChromaLocation::Top,
+        "bottomleft" | "5" => ChromaLocation::BottomLeft,
+        "bottom" | "6" => ChromaLocation::Bottom,
+        _ => return Err(bad("invalid chroma location")),
+    }))
 }
 
 fn output_sar(sar: Rational, (w, h): (u32, u32), (ow, oh): (u32, u32)) -> Rational {
@@ -191,12 +411,27 @@ impl Default for Dimensions<'_> {
     }
 }
 impl Dimensions<'_> {
-    fn resolve(&self, (iw, ih): (u32, u32), sar: Rational) -> Result<(u32, u32)> {
+    fn resolve(
+        &self,
+        (iw, ih): (u32, u32),
+        sar: Rational,
+        src: PixelLayout,
+        dst: PixelLayout,
+    ) -> Result<(u32, u32)> {
         let ratio = if sar.num > 0 && sar.den > 0 {
             f64::from(sar.num) / f64::from(sar.den)
         } else {
             1.0
         };
+        let subsampling = |layout: PixelLayout| match layout.subsampling {
+            Subsampling::Cs420 => (2., 2.),
+            Subsampling::Cs422 => (2., 1.),
+            Subsampling::Cs411 => (4., 1.),
+            Subsampling::Cs410 => (4., 4.),
+            _ => (1., 1.),
+        };
+        let (hsub, vsub) = subsampling(src);
+        let (ohsub, ovsub) = subsampling(dst);
         let aspect = f64::from(iw) / f64::from(ih);
         let value = |text: &str, ow: f64, oh: f64, default: u32| -> Result<f64> {
             let v = expression::eval(text, &|k| {
@@ -205,6 +440,10 @@ impl Dimensions<'_> {
                     "ih" | "in_h" => f64::from(ih),
                     "ow" | "out_w" => ow,
                     "oh" | "out_h" => oh,
+                    "hsub" => hsub,
+                    "vsub" => vsub,
+                    "ohsub" => ohsub,
+                    "ovsub" => ovsub,
                     "a" => aspect,
                     "sar" => ratio,
                     "dar" => aspect * ratio,
@@ -261,21 +500,19 @@ pub(crate) fn attach(
     mut node: NodeId,
     mut src: VideoContract,
     steps: &[Step],
-    output_layout: PixelLayout,
     gpu: bool,
 ) -> Result<NodeId> {
-    for (i, s) in steps.iter().enumerate() {
-        let layout = if i + 1 == steps.len() {
-            output_layout
-        } else {
-            src.layout
-        };
-        let dst = VideoContract::new(s.size.0, s.size.1, layout).with_color(src.color);
-        if src == dst {
+    for s in steps {
+        let layout = s.layout;
+        let mut color = src.color;
+        color.chroma_location = s.output_location;
+        color.range = s.output_range;
+        let dst = VideoContract::new(s.size.0, s.size.1, layout).with_color(color);
+        if src == dst && s.input_location == s.output_location && s.input_range == s.output_range {
             continue;
         }
         let opts = SwsOptions {
-            scaler: s.flags.kernel,
+            scaler: s.flags.kernel.generic().unwrap_or(SwsScaler::Bicubic),
             ..Default::default()
         };
         let mut ops = SwsOpList::build(&src, &dst, opts)?;
@@ -289,12 +526,21 @@ pub(crate) fn attach(
             ops.src = src.clone();
             ops.dst = dst.clone();
             let backend = PlanarBackend {
+                kernel: s.flags.kernel,
+                input_location: s.input_location,
+                input_range: s.input_range,
                 sar: s.sar,
                 accurate: s.flags.accurate,
                 bitexact: s.flags.bitexact,
             };
             builder.add_sws_with_backend(ops, &backend)?
         } else {
+            if s.flags.kernel.generic().is_none() {
+                return Err(Error::unsupported(
+                    "scale",
+                    "this kernel requires planar CPU input and output",
+                ));
+            }
             builder.add_sws(ops)?
         };
         builder.connect(node, 0, next, 0)?;

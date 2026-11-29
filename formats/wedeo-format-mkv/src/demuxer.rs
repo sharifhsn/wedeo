@@ -674,8 +674,8 @@ impl MkvDemuxer {
         // Video attributes
         let mut pixel_width = 0u32;
         let mut pixel_height = 0u32;
-        let mut display_width = 0u32;
-        let mut display_height = 0u32;
+        let mut display_width = None;
+        let mut display_height = None;
         let mut display_unit = 0u64;
         let mut crop = CropRect::ZERO;
         let mut color = ColorDesc::UNSPECIFIED;
@@ -819,17 +819,23 @@ impl MkvDemuxer {
                     &mut color,
                 );
 
-                // A display ratio has the same width/height quotient in pixels, millimeters,
+                // A display ratio has the same width/height quotient in pixels, centimeters,
                 // inches, or DisplayUnit=3 (display aspect ratio).
+                let (sw, sh) = crop.display_size(pixel_width, pixel_height);
+                let w = if sw > 0 { sw } else { pixel_width };
+                let h = if sh > 0 { sh } else { pixel_height };
+                let display_width = display_width
+                    .or((display_unit == 0).then_some(w))
+                    .unwrap_or(0);
+                let display_height = display_height
+                    .or((display_unit == 0).then_some(h))
+                    .unwrap_or(0);
                 let sar = if display_unit < 4
                     && display_width > 0
                     && display_height > 0
-                    && pixel_width > 0
-                    && pixel_height > 0
+                    && w > 0
+                    && h > 0
                 {
-                    let (sw, sh) = crop.display_size(pixel_width, pixel_height);
-                    let w = if sw > 0 { sw } else { pixel_width };
-                    let h = if sh > 0 { sh } else { pixel_height };
                     let (n, d, _) = reduce(
                         i64::from(display_width) * i64::from(h),
                         i64::from(display_height) * i64::from(w),
@@ -1037,8 +1043,8 @@ impl MkvDemuxer {
         end_pos: u64,
         pixel_width: &mut u32,
         pixel_height: &mut u32,
-        display_width: &mut u32,
-        display_height: &mut u32,
+        display_width: &mut Option<u32>,
+        display_height: &mut Option<u32>,
         display_unit: &mut u64,
         crop: &mut CropRect,
         color: &mut ColorDesc,
@@ -1055,8 +1061,20 @@ impl MkvDemuxer {
             match child.id {
                 PIXEL_WIDTH => *pixel_width = read_uint(&mut self.io, child.size)? as u32,
                 PIXEL_HEIGHT => *pixel_height = read_uint(&mut self.io, child.size)? as u32,
-                DISPLAY_WIDTH => *display_width = read_uint(&mut self.io, child.size)? as u32,
-                DISPLAY_HEIGHT => *display_height = read_uint(&mut self.io, child.size)? as u32,
+                DISPLAY_WIDTH => {
+                    *display_width = Some(
+                        u32::try_from(read_uint(&mut self.io, child.size)?).map_err(|_| {
+                            Error::invalid_data("mkv", "display width out of range")
+                        })?,
+                    )
+                }
+                DISPLAY_HEIGHT => {
+                    *display_height = Some(
+                        u32::try_from(read_uint(&mut self.io, child.size)?).map_err(|_| {
+                            Error::invalid_data("mkv", "display height out of range")
+                        })?,
+                    )
+                }
                 DISPLAY_UNIT => *display_unit = read_uint(&mut self.io, child.size)?,
                 PIXEL_CROP_TOP => crop.top = read_uint(&mut self.io, child.size)? as u32,
                 PIXEL_CROP_BOTTOM => crop.bottom = read_uint(&mut self.io, child.size)? as u32,
