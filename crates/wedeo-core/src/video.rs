@@ -386,6 +386,14 @@ impl PixelLayout {
         order: CompOrder::Gray,
     };
 
+    pub const GRAY10LE: Self = Self {
+        depth: SampleDepth::U10,
+        ..Self::GRAY8
+    };
+    pub const GRAY12LE: Self = Self {
+        depth: SampleDepth::U12,
+        ..Self::GRAY8
+    };
     pub const GRAY16LE: Self = Self {
         depth: SampleDepth::U16,
         ..Self::GRAY8
@@ -436,6 +444,8 @@ impl PixelLayout {
             Self::YUYV422 => *b"YUY2",
             Self::UYVY422 => *b"UYVY",
             Self::GRAY8 => *b"Y800",
+            Self::GRAY10LE => [b'Y', b'1', 0, 10],
+            Self::GRAY12LE => [b'Y', b'1', 0, 12],
             Self::GRAY16LE => [b'Y', b'1', 0, 16],
             l if l.packing == PlanePacking::Planar
                 && matches!(l.order, CompOrder::Yuv | CompOrder::Gbr)
@@ -483,6 +493,8 @@ impl PixelLayout {
             PixelLayout::YUV422P,
             PixelLayout::YUV444P,
             PixelLayout::GRAY8,
+            PixelLayout::GRAY10LE,
+            PixelLayout::GRAY12LE,
             PixelLayout::GRAY16LE,
             PixelLayout::RGB24,
             PixelLayout::BGR24,
@@ -627,6 +639,8 @@ impl PixelLayout {
             Self::GBRP16LE => "gbrp16le",
             Self::GBRP10LE => "gbrp10le",
             Self::GRAY8 => "gray",
+            Self::GRAY10LE => "gray10le",
+            Self::GRAY12LE => "gray12le",
             Self::GRAY16LE => "gray16le",
             Self::YUYV422 => "yuyv422",
             Self::UYVY422 => "uyvy422",

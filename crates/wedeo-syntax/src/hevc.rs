@@ -238,11 +238,12 @@ impl Geometry {
         Self::from_parsed(&s)
     }
     fn from_parsed(s: &oxideav_h265::SeqParameterSet) -> Result<Self> {
-        if s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
+        if s.chroma_format_idc != 0 && s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
             return Err(Error::unsupported("hevc/sps", "unequal component depths"));
         }
         let (base, crop_x, crop_y) = match s.chroma_format_idc {
-            1 => (PixelLayout::YUV420P, 2u32, 2u32),
+            0 => (PixelLayout::GRAY8, 1u32, 1u32),
+            1 => (PixelLayout::YUV420P, 2, 2),
             2 => (PixelLayout::YUV422P, 2, 1),
             3 if !s.separate_colour_plane_flag => (PixelLayout::YUV444P, 1, 1),
             _ => {
@@ -573,7 +574,9 @@ fn fill_sps_color(sps: &oxideav_h265::SeqParameterSet, color: &mut wedeo_core::C
 /// validates the actual parameter sets before emitting a picture.
 pub fn hvcc_pixel_layout(data: &[u8]) -> Option<PixelLayout> {
     let config = parse_hvcc(data).ok()?;
-    if config.bit_depth_chroma_minus8 != config.bit_depth_luma_minus8 {
+    if config.chroma_format_idc != 0
+        && config.bit_depth_chroma_minus8 != config.bit_depth_luma_minus8
+    {
         return None;
     }
     let base = match config.chroma_format_idc {

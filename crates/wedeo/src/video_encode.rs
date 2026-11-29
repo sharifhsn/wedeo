@@ -380,6 +380,8 @@ fn encoder_planes(frame: &VideoFrame, src: &[BorderedPlane]) -> Result<Vec<ox::V
 fn planar_pixel_format(layout: PixelLayout) -> Option<ox::PixelFormat> {
     Some(match layout {
         PixelLayout::GRAY8 => ox::PixelFormat::Gray8,
+        PixelLayout::GRAY10LE => ox::PixelFormat::Gray10Le,
+        PixelLayout::GRAY12LE => ox::PixelFormat::Gray12Le,
         PixelLayout::GRAY16LE => ox::PixelFormat::Gray16Le,
         PixelLayout::GBRP => ox::PixelFormat::Gbrp8,
         PixelLayout::GBRAP10LE => ox::PixelFormat::Gbrap10Le,

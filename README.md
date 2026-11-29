@@ -227,7 +227,7 @@ wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
 wedeo ffmpeg -copyts -i camera-main422-10.mp4 -an -c:v ffv1 archive.mkv
 ```
 
-The CLI decodes fixed-geometry, single-layer HEVC at 8, 10 and 12 bits with 4:2:0, 4:2:2 or 4:4:4 sampling. In MP4 and Matroska it uses the hvcC configuration and keeps packet timing attached to the picture through display reordering. A reference picture hidden by an MP4 edit can still contribute to later visible pictures. Raw Annex B input reads parameter sets from the stream and drains the decoder at EOF. FFV1 export preserves the native sample precision. Lossless VP9 export accepts 8-bit 4:2:0.
+The CLI decodes fixed-geometry, single-layer HEVC at 8, 10 and 12 bits in monochrome or with 4:2:0, 4:2:2 or 4:4:4 sampling. For a 10-bit monochrome source, `-pix_fmt gray10le -f rawvideo` emits its native grayscale samples. In MP4 and Matroska it uses the hvcC configuration and keeps packet timing attached to the picture through display reordering. A reference picture hidden by an MP4 edit can still contribute to later visible pictures. Raw Annex B input reads parameter sets from the stream and drains the decoder at EOF. FFV1 export preserves the native sample precision. Lossless VP9 export accepts 8-bit 4:2:0.
 
 For HEVC output, 8-bit 4:2:0 uses low-delay P pictures between IDRs, with a default GOP of 48. Higher depths and 4:2:2 or 4:4:4 use intra pictures. The encoder accepts a fixed QP or a target video bitrate. Subsampled dimensions must align with the chroma grid. These examples use the local source CLI:
 

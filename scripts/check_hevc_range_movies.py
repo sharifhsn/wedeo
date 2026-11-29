@@ -79,14 +79,29 @@ def main():
                                  format=fmt,width=w,height=h,frames=len(pts),pts=pts,sha256=digest,
                                  samples_with_low_bits=low_bits,file_and_pipe=True,archive_exact=True))
                 print(movie.name, len(pts), flush=True)
-        gray = args.fixtures / "unsupported-gray.mp4"
+        gray = args.fixtures / "monochrome.mp4"
         run(args.generator, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "gray", "-s", "64x64",
             "-i", "pipe:0", "-c:v", "libx265", "-x265-params", "pools=none:frame-threads=1:log-level=error",
             gray, data=bytes(range(256))*16)
-        r=subprocess.run([args.wedeo,"inspect","--verify","--picture-hash","--json",gray],capture_output=True)
+        proof=json.loads(run(args.wedeo,"inspect","--verify","--picture-hash","--json",gray))
+        ref=decode(args.ffmpeg,gray,"gray")
+        assert proof["verified"] and proof["decoded_tracks"][0]["picture_sha256"]==hashlib.sha256(ref).hexdigest()
+        # Add an unsupported nonzero layer ID to the hvcC SPS. Keep the
+        # previous out-of-scope configuration rejection as an explicit control.
+        data=bytearray(gray.read_bytes());at=data.index(b"hvcC")+4
+        count=data[at+22];pos=at+23;modified=False
+        for _ in range(count):
+            kind=data[pos]&63;n=int.from_bytes(data[pos+1:pos+3],"big");pos+=3
+            for _ in range(n):
+                size=int.from_bytes(data[pos:pos+2],"big");pos+=2
+                if kind==33:data[pos+1]|=8;modified=True
+                pos+=size
+        assert modified
+        layered=Path(tmp)/"layered.mp4";layered.write_bytes(data)
+        r=subprocess.run([args.wedeo,"inspect","--verify","--picture-hash","--json",layered],capture_output=True)
         assert r.returncode and not json.loads(r.stdout or b'{}').get("verified",False)
     args.receipt.write_text(json.dumps(dict(binary_sha256=hashlib.sha256(args.wedeo.read_bytes()).hexdigest(),
-                                           cases=rows,unsupported_gray_rejected=True),indent=2)+"\n")
+                                           cases=rows,monochrome_exact=True,layered_configuration_rejected=True),indent=2)+"\n")
 
 
 if __name__ == "__main__":

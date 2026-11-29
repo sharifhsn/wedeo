@@ -29,7 +29,10 @@ impl DecoderFactory for Factory {
             .video()
             .ok_or_else(|| invalid("missing video parameters"))?;
         if v.extradata.is_empty() && track.time_base.num == 0 {
-            if v.layout.subsampling == PixelLayout::YUV422P.subsampling {
+            if matches!(
+                v.layout.subsampling,
+                Subsampling::Cs400 | Subsampling::Cs422
+            ) {
                 let geometry = Geometry {
                     width: v.width,
                     height: v.height,
@@ -264,7 +267,11 @@ impl Pictures {
         let bytes_per_sample = if wide { 2 } else { 1 };
         let (y, u, v) = pic.into_planes();
         let mut planes = Vec::with_capacity(3);
-        for (i, samples) in [y, u, v].into_iter().enumerate() {
+        for (i, samples) in [y, u, v]
+            .into_iter()
+            .take(g.layout.plane_count())
+            .enumerate()
+        {
             let (w, h) = g
                 .layout
                 .plane_dims(g.width, g.height, i)

@@ -275,6 +275,8 @@ pub fn parse_pixel_layout(name: &str) -> Option<PixelLayout> {
         "gbrp" => Some(PixelLayout::GBRP),
         "gbrp10le" => Some(PixelLayout::GBRP10LE),
         "gray" | "gray8" => Some(PixelLayout::GRAY8),
+        "gray10le" => Some(PixelLayout::GRAY10LE),
+        "gray12le" => Some(PixelLayout::GRAY12LE),
         "gray16le" => Some(PixelLayout::GRAY16LE),
         "yuyv422" => Some(PixelLayout::YUYV422),
         "uyvy422" => Some(PixelLayout::UYVY422),
