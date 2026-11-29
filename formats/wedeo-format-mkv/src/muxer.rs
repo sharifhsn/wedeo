@@ -50,6 +50,8 @@ struct MuxTrackState {
     media_type: MediaType,
     sample_rate: u32,
     fixed_audio_samples: u32,
+    video_duration_bounds: Option<(i64, i64)>,
+    last_pts_ticks: i64,
     next_audio_sample: i64,
     codec_delay_ticks: i64,
     edit_offset: Option<(i64, Rational)>,
@@ -678,6 +680,16 @@ impl Muxer for MkvMuxer {
                 sample_rate,
                 next_audio_sample: 0,
                 fixed_audio_samples: fixed_samples,
+                video_duration_bounds: track.params.video().and_then(|v| {
+                    let rate = v.avg_frame_rate;
+                    if !rate.is_valid() || rate.num <= 0 {
+                        return None;
+                    }
+                    let ms = 1000 * i64::from(rate.den);
+                    let per = i64::from(rate.num);
+                    Some((ms / per, (ms + per - 1) / per))
+                }),
+                last_pts_ticks: 0,
                 codec_delay_ticks: if padding > 0 {
                     rescale_q(
                         i64::from(padding),
@@ -852,6 +864,7 @@ impl Muxer for MkvMuxer {
         let pts_ticks = self.tracks[track_idx]
             .presentation_ticks(raw_ts.unwrap_or(0), pkt_tb)
             .saturating_sub(self.origin.unwrap_or(0));
+        let prev_pts = std::mem::replace(&mut self.tracks[track_idx].last_pts_ticks, pts_ticks);
         let dur_ticks = if codec_id == CodecId::Alac && fixed_samples > 0 {
             let n = wedeo_syntax::alac::packet_frames(pkt.data.data(), fixed_samples)?;
             rescale_q(
@@ -952,10 +965,16 @@ impl Muxer for MkvMuxer {
             None
         };
 
-        // Subtitles with explicit duration or audio packets carrying DiscardPadding
-        // use BlockGroup + Block; ordinary Video/Audio use compact SimpleBlock.
+        // A differing presentation interval requires BlockDuration. Both rounded
+        // neighbors of a nominal fractional frame interval fit the track default.
+        let video_override = media_type == MediaType::Video
+            && match self.tracks[track_idx].video_duration_bounds {
+                Some((lo, hi)) => !(lo..=hi).contains(&dur_ticks),
+                None => matches!(codec_id, CodecId::Vp8 | CodecId::Ffv1),
+            };
         let explicit_duration = dur_ticks > 0
-            && (media_type == MediaType::Subtitle
+            && (video_override
+                || media_type == MediaType::Subtitle
                 || (fixed_samples > 0 && sample_rate > 0 && {
                     let interval = 1000 * u64::from(fixed_samples);
                     !(interval / u64::from(sample_rate)..=interval.div_ceil(u64::from(sample_rate)))
@@ -983,7 +1002,11 @@ impl Muxer for MkvMuxer {
                 write_uint_element(&mut group_body, BLOCK_DURATION, dur_ticks as u64);
             }
             if !is_key {
-                write_sint_element(&mut group_body, REFERENCE_BLOCK, 0);
+                write_sint_element(
+                    &mut group_body,
+                    REFERENCE_BLOCK,
+                    prev_pts.saturating_sub(pts_ticks),
+                );
             }
             if let Some(pad_ns) = discard_padding_ns {
                 write_sint_element(&mut group_body, DISCARD_PADDING, pad_ns);

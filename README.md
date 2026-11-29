@@ -174,10 +174,11 @@ wedeo transcode -i master.wav --audio flac -o archive.flac
 The source-built FFmpeg interface follows FFmpeg’s 24-bit default for a 32-bit
 input. To request all 32 bits, use `-c:a flac -sample_fmt s32 -strict experimental -bits_per_raw_sample 32`.
 
-### Convert a still image or encode lossless VP9
+### Convert still images and encode VP8 or VP9
 
 ```sh
 wedeo ffmpeg -i animation.gif -c:v ffv1 animation.mkv
+wedeo ffmpeg -i movie.mp4 -an -c:v libvpx -crf 12 -g 48 movie.webm
 wedeo frame-image --to tiff texture.webp > texture.tiff
 wedeo frame-image --to rgba8 texture.tiff > texture.rgba
 wedeo frame-image --to png pipe:0 < texture-16bit.pam > texture-16bit.png
@@ -187,6 +188,8 @@ wedeo inspect --verify --picture-hash --json lossless.mkv
 ```
 
 `frame-image` reads the first oriented picture from a file or stdin. It recognizes BMP, GIF, JPEG, PNG, TIFF, WebP and Netpbm images. PNG, TIFF and PAM exports retain 16-bit integer samples, including partial alpha. A grayscale-plus-alpha TIFF export uses RGBA to preserve both channels. For raw output choose `rgba8` or `rgba64le`. Both write tightly packed top-down pixels to stdout and a JSON shape and stride to stderr. JPEG drops alpha and GIF quantizes colors. The existing `frame-rgba8` command preserves stored PNG row order and its strict single-picture contract. For animated GIF input, `wedeo ffmpeg` decodes one pass through all pictures with their individual delays. Use FFV1 in Matroska for a lossless movie with transparency, or `-pix_fmt bgra -f rawvideo pipe:1` for tightly packed full-frame canvases. Input seeks replay the preceding pictures to reconstruct the requested canvas.
+
+The VP8 encoder writes single-pass, constant-quality 8-bit YUV420P video. `-crf` accepts 0 through 63 and `-g` sets the maximum keyframe interval. Target bitrate and lookahead are outside this mode.
 
 The VP9 encoder accepts single-pass 8-bit YUV420P and produces lossless key and inter pictures. Target bitrate control is unsupported. Native VP8 decoding keeps hidden reference pictures out of the displayed frame count. The CLI also decodes 10- and 12-bit VP9 in IVF and WebM. The decoder preserves the native 4:2:0, 4:2:2 or 4:4:4 samples through end of stream on files and stdin.
 

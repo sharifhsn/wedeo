@@ -2680,7 +2680,7 @@ fn build_transcode_graph(
                         ));
                     }
                     0
-                } else if out_codec_id == CodecId::Hevc {
+                } else if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8) {
                     req.video_bitrate.unwrap_or(0)
                 } else {
                     req.video_bitrate.unwrap_or(vp.bit_rate)
@@ -2702,7 +2702,7 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = if out_codec_id == CodecId::Hevc {
+                let encoder = if matches!(out_codec_id, CodecId::Hevc | CodecId::Vp8) {
                     let options: Vec<_> = [
                         "g",
                         "qp",
@@ -4606,6 +4606,9 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
+    if codec == CodecId::Vp8 {
+        return PixelLayout::YUV420P;
+    }
     if codec == CodecId::Av1 {
         if src.depth != wedeo::core::SampleDepth::U8 {
             return PixelLayout::YUV420P;

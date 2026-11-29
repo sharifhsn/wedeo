@@ -28,6 +28,7 @@ mod prores;
 pub mod raw_video;
 mod reader;
 #[cfg(any(
+    feature = "vp8-encode",
     feature = "vp9-encode",
     feature = "ffv1-encode",
     feature = "hevc-encode"
@@ -305,6 +306,8 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "vp8")]
     vp8::register(&mut reg);
 
+    #[cfg(feature = "vp8-encode")]
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Vp8));
     #[cfg(feature = "vp9-encode")]
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Vp9));
 

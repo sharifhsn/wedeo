@@ -5,6 +5,8 @@ use wedeo_core::*;
 pub(crate) enum Factory {
     #[cfg(feature = "hevc-encode")]
     Hevc,
+    #[cfg(feature = "vp8-encode")]
+    Vp8,
     #[cfg(feature = "vp9-encode")]
     Vp9,
     #[cfg(feature = "ffv1-encode")]
@@ -24,6 +26,28 @@ fn ffv1_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>
     codecs.first_encoder(params)
 }
 
+#[cfg(feature = "vp8-encode")]
+fn vp8_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>> {
+    // A one-picture window has one visible packet per submission and no
+    // invisible anchor to drain. The backend keeps its reconstructed references.
+    let config = oxideav_vp8::Vp8EncoderConfig {
+        qindex: params
+            .options
+            .get("qindex")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(24),
+        golden_interval: params
+            .options
+            .get("gop")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(48),
+        lookahead_window: 1,
+        alt_ref_interval: 0,
+        ..Default::default()
+    };
+    oxideav_vp8::make_encoder_with_config(params, config)
+}
+
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         match self {
@@ -32,6 +56,13 @@ impl EncoderFactory for Factory {
                 codec_id: CodecId::Hevc,
                 name: "hevc",
                 long_name: "HEVC low-delay inter and range-extension intra (OxideAV)",
+                media_type: MediaType::Video,
+            },
+            #[cfg(feature = "vp8-encode")]
+            Self::Vp8 => &EncoderDescriptor {
+                codec_id: CodecId::Vp8,
+                name: "vp8",
+                long_name: "VP8 low-delay inter (8-bit YUV420P, OxideAV)",
                 media_type: MediaType::Video,
             },
             #[cfg(feature = "vp9-encode")]
@@ -65,7 +96,9 @@ impl EncoderFactory for Factory {
         pass: PassMode,
         options: &[(&str, &str)],
     ) -> Result<Box<dyn Encoder>> {
-        if self.descriptor().codec_id != CodecId::Hevc && !options.is_empty() {
+        if !matches!(self.descriptor().codec_id, CodecId::Hevc | CodecId::Vp8)
+            && !options.is_empty()
+        {
             return Err(Error::unsupported(
                 "video encoder",
                 "unsupported encoder settings",
@@ -92,6 +125,46 @@ impl EncoderFactory for Factory {
             Self::Hevc => {
                 hevc::configure(&mut params, v, options)?;
                 oxideav_h265::encoder::make_movie_encoder
+            }
+            #[cfg(feature = "vp8-encode")]
+            Self::Vp8 => {
+                if v.layout != PixelLayout::YUV420P || v.bit_rate != 0 {
+                    return Err(Error::unsupported(
+                        "vp8 encoder",
+                        "requires 8-bit YUV420P and constant quality",
+                    ));
+                }
+                params.pixel_format = Some(ox::PixelFormat::Yuv420P);
+                for &(key, value) in options {
+                    match key {
+                        "g" => {
+                            let g = value
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|g| *g > 0)
+                                .ok_or_else(|| invalid("invalid VP8 GOP length"))?;
+                            params.options.insert("gop", g.to_string());
+                        }
+                        "crf" => {
+                            let q = value
+                                .parse::<u8>()
+                                .ok()
+                                .filter(|q| *q <= 63)
+                                .ok_or_else(|| invalid("VP8 CRF must be in 0..63"))?;
+                            params
+                                .options
+                                .insert("qindex", (u16::from(q) * 127 / 63).to_string());
+                        }
+                        "bf" if value == "0" => (),
+                        _ => {
+                            return Err(Error::unsupported(
+                                "vp8 encoder",
+                                format!("unsupported option '{key}'"),
+                            ));
+                        }
+                    }
+                }
+                vp8_encoder
             }
             #[cfg(feature = "vp9-encode")]
             Self::Vp9 => {
@@ -142,7 +215,11 @@ impl EncoderFactory for Factory {
                 let bytes = wedeo_syntax::hevc::build_hvcc(&config)?;
                 (Packing::Hevc(config), bytes)
             }
-            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            #[cfg(any(
+                feature = "vp8-encode",
+                feature = "vp9-encode",
+                feature = "ffv1-encode"
+            ))]
             _ => (Packing::Native, headers.clone()),
         };
         Ok(Box::new(Writer {
@@ -163,7 +240,11 @@ impl EncoderFactory for Factory {
 mod hevc;
 
 enum Packing {
-    #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+    #[cfg(any(
+        feature = "vp8-encode",
+        feature = "vp9-encode",
+        feature = "ffv1-encode"
+    ))]
     Native,
     #[cfg(feature = "hevc-encode")]
     Hevc(wedeo_syntax::hevc::HevcDecoderConfig),
@@ -208,7 +289,11 @@ impl Encoder for Writer {
         let unsupported_qp = match &self.packing {
             #[cfg(feature = "hevc-encode")]
             Packing::Hevc(_) => hint.target_qp.is_some(),
-            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            #[cfg(any(
+                feature = "vp8-encode",
+                feature = "vp9-encode",
+                feature = "ffv1-encode"
+            ))]
             Packing::Native => hint.target_qp.is_some_and(|q| q != 0),
         };
         if unsupported_qp {
@@ -242,7 +327,11 @@ impl Encoder for Writer {
         let data = match &self.packing {
             #[cfg(feature = "hevc-encode")]
             Packing::Hevc(config) => hevc::movie_sample(&packet.data, config)?,
-            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            #[cfg(any(
+                feature = "vp8-encode",
+                feature = "vp9-encode",
+                feature = "ffv1-encode"
+            ))]
             Packing::Native => Buffer::from_slice(&packet.data),
         };
         let mut out = Packet::new(data, self.id, frame.time_base);

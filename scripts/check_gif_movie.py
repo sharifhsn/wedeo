@@ -49,6 +49,7 @@ def synthetic(w,h,global_table,transparent):
 def main():
     ap=argparse.ArgumentParser()
     for k in ('wedeo','oracle','archive-oracle','motion','receipt'):ap.add_argument('--'+k,required=True,type=Path)
+    ap.add_argument('--durations',action='store_true',help='also require explicit Matroska hold durations')
     a=ap.parse_args()
     probe=a.oracle.with_name('ffprobe')
     pkt=['-show_packets','-show_entries','packet=pts,dts,duration,size,pos,flags,data_hash','-show_data_hash','sha256','-of','json']
@@ -90,9 +91,12 @@ def main():
             run([a.wedeo,'ffmpeg','-y','-copyts','-i',src,'-c:v','ffv1',archive])
             copy=run([a.archive_oracle,'-v','error','-i',archive,'-fps_mode','passthrough',*pixels])
             assert copy==ref,(name,'archive')
-            streams=json.loads(run([a.archive_oracle.with_name('ffprobe'),'-v','error','-show_frames','-show_entries','frame=pts:stream=time_base','-of','json',archive]))
+            streams=json.loads(run([a.archive_oracle.with_name('ffprobe'),'-v','error','-show_frames','-show_entries','frame=pts,duration:stream=time_base','-of','json',archive]))
             actual=[Fraction(f['pts'])*Fraction(streams['streams'][0]['time_base']) for f in streams['frames']]
             expected=[Fraction(f['pts'],100) for f in p]
+            durations=[str(f['duration']*Fraction(streams['streams'][0]['time_base'])) if 'duration' in f else None for f in streams['frames']]
+            if a.durations:
+                assert durations==[str(Fraction(f['duration'],100)) for f in p],(name,'FFV1 picture durations',durations)
             assert actual==expected,(name,'archive clocks',actual,expected)
             fields='stream=codec_name,width,height,pix_fmt,time_base,avg_frame_rate,duration_ts,nb_frames'
             meta=['-show_entries',fields,'-of','json']
@@ -106,7 +110,7 @@ def main():
                 assert cut==run([a.oracle,'-v','error',*opts]),(name,clock)
                 seeks.append(dict(seconds=clock,bytes=len(cut),sha256=sha(cut)))
             rows.append(dict(name=name,input_sha256=sha(b),oracle_sha256=sha(ref),file_and_pipe=checks,archive_sha256=sha(copy),
-                             stream=native_info[0],seeks=seeks,pictures=len(p),clock=[str(f) for f in actual],durations=[f['duration'] for f in p],packet_hashes=[f['data_hash'] for f in p]))
+                             stream=native_info[0],seeks=seeks,archive_durations=durations,pictures=len(p),clock=[str(f) for f in actual],durations=[f['duration'] for f in p],packet_hashes=[f['data_hash'] for f in p]))
         b,end=synthetic(111,95,True,True)
         out=Path(temp)/'first.bgra'
         proc=subprocess.Popen([a.wedeo,'ffmpeg','-i','pipe:0','-frames:v','1','-pix_fmt','bgra','-f','rawvideo',out],
