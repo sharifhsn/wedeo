@@ -568,10 +568,10 @@ fn decoded_proof_accounts_for_unrendered_subtitle_track() {
     ));
     // A known codec without a decoder and a decodable track with no packets
     // must remain distinct from the unsupported subtitle and from decoded audio.
-    assert!(reg.find_decoder(CodecId::Ffv1).is_none());
+    assert!(reg.find_decoder(CodecId::Mpeg4).is_none());
     hdr.tracks.push(TrackDescriptor::new(
         TrackId(2),
-        CodecId::Ffv1,
+        CodecId::Mpeg4,
         tb,
         StreamParams::Video(wedeo::core::VideoStreamParams::new(
             16,

@@ -11,6 +11,7 @@ description = "Bitstream syntax parsing, CBS, BSFs, and generic raw elementary s
 workspace = true
 
 [features]
+ffv1 = ["dep:oxideav-ffv1"]
 default = ["h264", "vp9", "av1", "aac", "hevc"]
 h264 = []
 vp9 = []
@@ -25,6 +26,7 @@ hevc = []
 hevc-sps = ["hevc", "dep:oxideav-h265"]
 
 [dependencies]
+oxideav-ffv1 = { version = "=0.0.11", optional = true }
 oxideav-h265 = { version = "=0.0.15", optional = true }
 oxideav-aac = { version = "=0.1.7", optional = true }
 oxideav-core = { version = "0.1", optional = true }

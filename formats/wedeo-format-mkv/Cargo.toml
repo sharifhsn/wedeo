@@ -10,6 +10,9 @@ description = "Native Matroska and WebM EBML demuxer and muxer"
 [lints]
 workspace = true
 
+[features]
+ffv1 = ["wedeo-syntax/ffv1"]
+
 [dependencies]
 opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
 wedeo-core.workspace = true

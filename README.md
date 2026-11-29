@@ -191,6 +191,16 @@ wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
 
 The CLI decodes fixed-geometry, single-layer 8- and 10-bit 4:2:0 HEVC from length-prefixed tracks with an hvcC configuration. It checks replacement sequence headers, drains reordered pictures at EOS, and exposes the track’s signaled pixel depth. Raw Annex B streams use the Rust HEVC display-order decoder, with in-band SPS discovery and an explicit EOS drain. Raw files carry no container presentation clock. Lossless VP9 export currently accepts only 8-bit 4:2:0 frames.
 
+### Check a lossless FFV1 archive
+
+```sh
+wedeo ffprobe -show_streams -of json archive.mkv
+wedeo inspect --verify --picture-hash --json archive.mkv
+wedeo ffmpeg -i archive.mkv -c copy preserved.mkv
+```
+
+The normal CLI recognizes both native FFV1 Matroska tracks and FFmpeg's Video-for-Windows FFV1 tracks. It decodes the original sample precision, carries codec state across inter pictures, and verifies FFV1 slice CRCs when present. Qualified cases include versions 1 and 3, multi-slice pictures and alpha. Stream copy preserves the coded video for an independent decoder.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

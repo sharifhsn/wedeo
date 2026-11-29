@@ -13,6 +13,8 @@ pub mod audio;
 mod png;
 #[cfg(feature = "png")]
 pub use png::write_rgba8_png;
+#[cfg(feature = "ffv1-decode")]
+mod ffv1_decode;
 #[cfg(feature = "hevc-decode")]
 mod hevc_annexb;
 #[cfg(feature = "hevc-decode")]
@@ -268,6 +270,9 @@ pub fn native_registry() -> Registry {
 
     #[cfg(feature = "hevc-decode")]
     reg.register_decoder(std::sync::Arc::new(hevc_decode::Factory));
+
+    #[cfg(feature = "ffv1-decode")]
+    reg.register_decoder(std::sync::Arc::new(ffv1_decode::Factory));
 
     // Native codecs.
     #[cfg(feature = "pcm")]

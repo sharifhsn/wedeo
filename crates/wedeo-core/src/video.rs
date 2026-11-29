@@ -175,6 +175,11 @@ impl PixelLayout {
         ..Self::YUV422P
     };
 
+    pub const YUV422P16LE: Self = Self {
+        depth: SampleDepth::U16,
+        ..Self::YUV422P
+    };
+
     pub const YUV422P10LE: Self = Self {
         depth: SampleDepth::U10,
         ..Self::YUV422P
@@ -190,9 +195,94 @@ impl PixelLayout {
         ..Self::YUV444P
     };
 
+    pub const YUV444P16LE: Self = Self {
+        depth: SampleDepth::U16,
+        ..Self::YUV444P
+    };
+
     pub const YUV444P10LE: Self = Self {
         depth: SampleDepth::U10,
         ..Self::YUV444P
+    };
+
+    pub const YUVA420P: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV420P
+    };
+
+    pub const YUVA420P10LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV420P10LE
+    };
+
+    pub const YUVA420P12LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV420P12LE
+    };
+
+    pub const YUVA420P16LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV420P16LE
+    };
+
+    pub const YUVA422P: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV422P
+    };
+
+    pub const YUVA422P10LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV422P10LE
+    };
+
+    pub const YUVA422P12LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV422P12LE
+    };
+
+    pub const YUVA422P16LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV422P16LE
+    };
+
+    pub const YUVA444P: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV444P
+    };
+
+    pub const YUVA444P10LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV444P10LE
+    };
+
+    pub const YUVA444P12LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV444P12LE
+    };
+
+    pub const YUVA444P16LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::YUV444P16LE
+    };
+
+    pub const GBRAP: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::GBRP
+    };
+
+    pub const GBRAP10LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::GBRP10LE
+    };
+
+    pub const GBRAP12LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::GBRP12LE
+    };
+
+    pub const GBRAP16LE: Self = Self {
+        alpha: AlphaMode::Straight,
+        ..Self::GBRP16LE
     };
 
     pub const NV12: Self = Self {
@@ -273,6 +363,11 @@ impl PixelLayout {
 
     pub const GBRP12LE: Self = Self {
         depth: SampleDepth::U12,
+        ..Self::GBRP
+    };
+
+    pub const GBRP16LE: Self = Self {
+        depth: SampleDepth::U16,
         ..Self::GBRP
     };
 
@@ -382,10 +477,28 @@ impl PixelLayout {
             Self::YUV420P16LE => "yuv420p16le",
             Self::YUV422P => "yuv422p",
             Self::YUV422P12LE => "yuv422p12le",
+            Self::YUV422P16LE => "yuv422p16le",
             Self::YUV422P10LE => "yuv422p10le",
             Self::YUV444P => "yuv444p",
             Self::YUV444P12LE => "yuv444p12le",
+            Self::YUV444P16LE => "yuv444p16le",
             Self::YUV444P10LE => "yuv444p10le",
+            Self::YUVA420P => "yuva420p",
+            Self::YUVA420P10LE => "yuva420p10le",
+            Self::YUVA420P12LE => "yuva420p12le",
+            Self::YUVA420P16LE => "yuva420p16le",
+            Self::YUVA422P => "yuva422p",
+            Self::YUVA422P10LE => "yuva422p10le",
+            Self::YUVA422P12LE => "yuva422p12le",
+            Self::YUVA422P16LE => "yuva422p16le",
+            Self::YUVA444P => "yuva444p",
+            Self::YUVA444P10LE => "yuva444p10le",
+            Self::YUVA444P12LE => "yuva444p12le",
+            Self::YUVA444P16LE => "yuva444p16le",
+            Self::GBRAP => "gbrap",
+            Self::GBRAP10LE => "gbrap10le",
+            Self::GBRAP12LE => "gbrap12le",
+            Self::GBRAP16LE => "gbrap16le",
             Self::NV12 => "nv12",
             Self::NV21 => "nv21",
             Self::P010 => "p010le",
@@ -399,6 +512,7 @@ impl PixelLayout {
             Self::RGBA32F => "rgbaf32le",
             Self::GBRP => "gbrp",
             Self::GBRP12LE => "gbrp12le",
+            Self::GBRP16LE => "gbrp16le",
             Self::GBRP10LE => "gbrp10le",
             Self::GRAY8 => "gray",
             Self::GRAY16LE => "gray16le",

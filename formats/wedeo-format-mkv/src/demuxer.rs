@@ -191,6 +191,15 @@ impl MkvDemuxer {
             {
                 wedeo_syntax::vp9::refine_video_params(v, packet.data.data());
             }
+            #[cfg(feature = "ffv1")]
+            if desc.packet_presence != Some(true)
+                && desc.codec_id == CodecId::Ffv1
+                && let StreamParams::Video(v) = &mut desc.params
+                && v.extradata.is_empty()
+                && let Ok(l) = wedeo_syntax::ffv1::layout(packet.data.data(), true)
+            {
+                v.layout = l;
+            }
             desc.packet_presence = Some(true);
             if let Some(i) = waiting.iter().position(|id| *id == packet.track_id) {
                 let track = &mut self.header.tracks[packet.track_id.0 as usize];
@@ -735,6 +744,20 @@ impl MkvDemuxer {
         } else {
             None
         };
+        // VFW stores a 40-byte BITMAPINFOHEADER before FFV1 configuration.
+        // Matroska may append a single pad byte when biSize is odd.
+        if track_type == TRACK_TYPE_VIDEO
+            && codec_str == "V_MS/VFW/FOURCC"
+            && codec_private.len() >= 40
+            && &codec_private[16..20] == b"FFV1"
+        {
+            let size = u32::from_le_bytes(codec_private[..4].try_into().unwrap()) as usize;
+            if size % 2 == 1 && size == codec_private.len() - 1 {
+                codec_private.truncate(size);
+            }
+            codec_private.drain(..40);
+            codec_str = String::from("V_FFV1");
+        }
         let codec_id = acm.as_ref().map_or_else(
             || codec_id_from_matroska(&codec_str, bit_depth),
             |(id, _)| *id,
@@ -822,6 +845,12 @@ impl MkvDemuxer {
                 v.crop = crop;
                 v.sar = sar;
                 v.avg_frame_rate = avg_frame_rate;
+                #[cfg(feature = "ffv1")]
+                if codec_id == CodecId::Ffv1
+                    && let Ok(l) = wedeo_syntax::ffv1::layout(&codec_private, false)
+                {
+                    v.layout = l;
+                }
                 v.extradata = codec_private;
                 StreamParams::Video(v)
             }

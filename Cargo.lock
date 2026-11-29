@@ -1673,6 +1673,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-ffv1"
+version = "0.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c74b5a67147199ba46cef6b4571dcb4bc68b7d8068554a49661cd279bcb6472"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-flac"
 version = "0.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2844,6 +2853,7 @@ name = "wedeo"
 version = "0.3.1"
 dependencies = [
  "oxideav-core",
+ "oxideav-ffv1",
  "oxideav-h265",
  "oxideav-vp8",
  "oxideav-vp9",
@@ -3052,6 +3062,7 @@ dependencies = [
  "oxideav-aac",
  "oxideav-ac3",
  "oxideav-core",
+ "oxideav-ffv1",
  "oxideav-h265",
  "oxideav-wavpack",
  "rusty_aac",
