@@ -1782,7 +1782,14 @@ fn code_nxn_chroma(
         let (idx, mode_c) = if elect {
             elect_chroma_mode(ctx, st, x0, y0, 8, pb_modes[0], lambda_me)
         } else {
-            (4, pb_modes[0])
+            (
+                4,
+                crate::binarization::derive_intra_pred_mode_c(
+                    4,
+                    pb_modes[0],
+                    fmt.chroma_format_idc == 2,
+                ),
+            )
         };
         let (cb, cr, d_c) = code_intra_chroma_tbs(ctx, st, x0, y0, 3, mode_c, qp_c, lambda);
         dist += d_c;

@@ -1,8 +1,10 @@
-//! Single-pass lossless video encoders using the synchronous OxideAV frame interface.
+//! Single-pass video encoders using the synchronous OxideAV frame interface.
 use oxideav_core as ox;
 use wedeo_core::*;
 
 pub(crate) enum Factory {
+    #[cfg(feature = "hevc-encode")]
+    Hevc,
     #[cfg(feature = "vp9-encode")]
     Vp9,
     #[cfg(feature = "ffv1-encode")]
@@ -12,7 +14,7 @@ pub(crate) enum Factory {
 type MakeEncoder = fn(&ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>>;
 
 fn invalid(detail: impl ToString) -> Error {
-    Error::invalid_data("lossless video encoder", detail.to_string())
+    Error::invalid_data("video encoder", detail.to_string())
 }
 
 #[cfg(feature = "ffv1-encode")]
@@ -25,6 +27,13 @@ fn ffv1_encoder(params: &ox::CodecParameters) -> ox::Result<Box<dyn ox::Encoder>
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         match self {
+            #[cfg(feature = "hevc-encode")]
+            Self::Hevc => &EncoderDescriptor {
+                codec_id: CodecId::Hevc,
+                name: "hevc",
+                long_name: "HEVC low-delay inter and range-extension intra (OxideAV)",
+                media_type: MediaType::Video,
+            },
             #[cfg(feature = "vp9-encode")]
             Self::Vp9 => &EncoderDescriptor {
                 codec_id: CodecId::Vp9,
@@ -44,18 +53,30 @@ impl EncoderFactory for Factory {
     fn open(
         &self,
         track: &TrackDescriptor,
-        _: CodecContext,
+        ctx: CodecContext,
         pass: PassMode,
     ) -> Result<Box<dyn Encoder>> {
+        self.open_with_options(track, ctx, pass, &[])
+    }
+    fn open_with_options(
+        &self,
+        track: &TrackDescriptor,
+        _: CodecContext,
+        pass: PassMode,
+        options: &[(&str, &str)],
+    ) -> Result<Box<dyn Encoder>> {
+        if self.descriptor().codec_id != CodecId::Hevc && !options.is_empty() {
+            return Err(Error::unsupported(
+                "video encoder",
+                "unsupported encoder settings",
+            ));
+        }
         let v = track
             .params
             .video()
             .ok_or_else(|| invalid("expected video parameters"))?;
         if !matches!(pass, PassMode::Single) {
-            return Err(Error::unsupported(
-                "lossless video encoder",
-                "requires single pass",
-            ));
+            return Err(Error::unsupported("video encoder", "requires single pass"));
         }
         if v.width == 0
             || v.height == 0
@@ -67,6 +88,11 @@ impl EncoderFactory for Factory {
         params.width = Some(v.width);
         params.height = Some(v.height);
         let make: MakeEncoder = match self {
+            #[cfg(feature = "hevc-encode")]
+            Self::Hevc => {
+                hevc::configure(&mut params, v, options)?;
+                oxideav_h265::encoder::make_movie_encoder
+            }
             #[cfg(feature = "vp9-encode")]
             Self::Vp9 => {
                 if v.layout != PixelLayout::YUV420P {
@@ -78,7 +104,7 @@ impl EncoderFactory for Factory {
             }
             #[cfg(feature = "ffv1-encode")]
             Self::Ffv1 => {
-                params.pixel_format = Some(ffv1_pixel_format(v.layout).ok_or_else(|| {
+                params.pixel_format = Some(planar_pixel_format(v.layout).ok_or_else(|| {
                     Error::unsupported("ffv1 encoder", "unsupported planar pixel format")
                 })?);
                 params.options.insert("version", "3");
@@ -88,8 +114,19 @@ impl EncoderFactory for Factory {
             }
         };
         let encoder = make(&params).map_err(invalid)?;
-        let extradata = encoder.output_params().extradata.clone();
+        let headers = &encoder.output_params().extradata;
+        let (packing, extradata) = match self {
+            #[cfg(feature = "hevc-encode")]
+            Self::Hevc => {
+                let config = hevc::configuration(headers)?;
+                let bytes = wedeo_syntax::hevc::build_hvcc(&config)?;
+                (Packing::Hevc(config), bytes)
+            }
+            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            _ => (Packing::Native, headers.clone()),
+        };
         Ok(Box::new(Writer {
+            packing,
             params,
             backend: Some(encoder),
             make,
@@ -102,7 +139,18 @@ impl EncoderFactory for Factory {
     }
 }
 
+#[cfg(feature = "hevc-encode")]
+mod hevc;
+
+enum Packing {
+    #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+    Native,
+    #[cfg(feature = "hevc-encode")]
+    Hevc(wedeo_syntax::hevc::HevcDecoderConfig),
+}
+
 struct Writer {
+    packing: Packing,
     params: ox::CodecParameters,
     backend: Option<Box<dyn ox::Encoder>>,
     make: MakeEncoder,
@@ -137,10 +185,16 @@ impl Encoder for Writer {
         {
             return Err(invalid("picture layout or size changed"));
         }
-        if hint.target_qp.is_some_and(|q| q != 0) {
+        let unsupported_qp = match &self.packing {
+            #[cfg(feature = "hevc-encode")]
+            Packing::Hevc(_) => hint.target_qp.is_some(),
+            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            Packing::Native => hint.target_qp.is_some_and(|q| q != 0),
+        };
+        if unsupported_qp {
             return Err(Error::unsupported(
-                "lossless video encoder",
-                "lossless encoder requires QP 0",
+                "video encoder",
+                "unsupported per-picture QP override",
             ));
         }
         let src = frame
@@ -184,7 +238,13 @@ impl Encoder for Writer {
             .map_err(invalid)?;
         // This backend emits exactly one packet synchronously for every submitted frame.
         let packet = encoder.receive_packet().map_err(invalid)?;
-        let mut out = Packet::new(Buffer::from_slice(&packet.data), self.id, frame.time_base);
+        let data = match &self.packing {
+            #[cfg(feature = "hevc-encode")]
+            Packing::Hevc(config) => hevc::movie_sample(&packet.data, config)?,
+            #[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
+            Packing::Native => Buffer::from_slice(&packet.data),
+        };
+        let mut out = Packet::new(data, self.id, frame.time_base);
         out.pts = frame.pts;
         out.dts = frame.pts;
         out.duration = frame.duration;
@@ -210,8 +270,8 @@ impl Encoder for Writer {
     }
 }
 
-#[cfg(feature = "ffv1-encode")]
-fn ffv1_pixel_format(layout: PixelLayout) -> Option<ox::PixelFormat> {
+#[cfg(any(feature = "ffv1-encode", feature = "hevc-encode"))]
+fn planar_pixel_format(layout: PixelLayout) -> Option<ox::PixelFormat> {
     Some(match layout {
         PixelLayout::GRAY8 => ox::PixelFormat::Gray8,
         PixelLayout::GRAY16LE => ox::PixelFormat::Gray16Le,

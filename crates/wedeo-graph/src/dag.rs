@@ -915,6 +915,7 @@ pub struct BsfNode {
     inputs: [PortContract; 1],
     outputs: [PortContract; 1],
     annexb_param_prefix: Vec<u8>,
+    hevc_output: Option<wedeo_syntax::hevc::output::AnnexBOutput>,
 }
 
 impl BsfNode {
@@ -933,6 +934,7 @@ impl BsfNode {
         }
 
         let mut annexb_param_prefix = Vec::new();
+        let mut hevc_output = None;
         if matches!(src.framing, PacketFraming::Avcc(_))
             && matches!(dst.framing, PacketFraming::AnnexB)
             && !src.extradata.is_empty()
@@ -944,9 +946,9 @@ impl BsfNode {
                     }
                 }
                 CodecId::Hevc => {
-                    if let Ok(cfg) = wedeo_syntax::hevc::parse_hvcc(&src.extradata) {
-                        annexb_param_prefix = wedeo_syntax::hevc::hvcc_extradata_to_annexb(&cfg);
-                    }
+                    hevc_output = Some(wedeo_syntax::hevc::output::AnnexBOutput::new(
+                        &src.extradata,
+                    )?);
                 }
                 _ => {}
             }
@@ -967,6 +969,7 @@ impl BsfNode {
             inputs,
             outputs,
             annexb_param_prefix,
+            hevc_output,
         })
     }
 
@@ -1043,7 +1046,28 @@ impl GraphNode for BsfNode {
             ));
         };
         let is_key = pkt.flags.contains(PacketFlags::KEY);
-        let new_bytes = self.convert_bytes(pkt.data.data(), is_key)?;
+        if self.src.codec_id == CodecId::Hevc
+            && matches!(self.src.framing, PacketFraming::Avcc(_))
+            && self.dst.framing == PacketFraming::AnnexB
+        {
+            let mut changed = false;
+            for side in &pkt.side_data {
+                if let wedeo_core::SideData::NewExtradata(b) = side
+                    && b.data().first() == Some(&1)
+                {
+                    self.hevc_output =
+                        Some(wedeo_syntax::hevc::output::AnnexBOutput::new(b.data())?);
+                    changed = true;
+                }
+            }
+            if changed {
+                pkt.side_data.retain(|s| !matches!(s,wedeo_core::SideData::NewExtradata(b) if b.data().first()==Some(&1)));
+            }
+        }
+        let new_bytes = match &self.hevc_output {
+            Some(filter) => filter.packet(pkt.data.data())?,
+            None => self.convert_bytes(pkt.data.data(), is_key)?,
+        };
         pkt.data = Buffer::from_slice(&new_bytes);
         Ok(vec![(0, GraphItem::Packet(pkt))])
     }

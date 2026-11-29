@@ -1554,6 +1554,17 @@ pub(crate) fn assemble_idr_au(
     lf: &LoopFilterCfg,
     slice_rbsp: &[u8],
 ) -> Vec<u8> {
+    let mut units = idr_parameter_sets(width, height, cfg, lf);
+    units.push(nal_unit(20, 0, 0, slice_rbsp));
+    annexb(&units)
+}
+
+pub(super) fn idr_parameter_sets(
+    width: usize,
+    height: usize,
+    cfg: &SpsCfg,
+    lf: &LoopFilterCfg,
+) -> Vec<Vec<u8>> {
     let level_idc = level_idc_for_dims(width, height);
     // The reorder-free streams keep the historical VPS bounds (1, 0)
     // so every golden pin stays byte-stable; a reordering
@@ -1574,7 +1585,7 @@ pub(crate) fn assemble_idr_au(
             layout,
         )
     };
-    let units = vec![
+    vec![
         nal_unit(32, 0, 0, &vps), // VPS_NUT
         nal_unit(
             33,
@@ -1599,9 +1610,7 @@ pub(crate) fn assemble_idr_au(
                 cfg.chroma_qp_offset,
             ),
         ), // PPS_NUT
-        nal_unit(20, 0, 0, slice_rbsp), // IDR_N_LP
-    ];
-    annexb(&units)
+    ]
 }
 
 #[cfg(test)]

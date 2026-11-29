@@ -19,13 +19,17 @@ mod ffv1_decode;
 mod hevc_annexb;
 #[cfg(feature = "hevc-decode")]
 mod hevc_decode;
-#[cfg(any(feature = "vp9-encode", feature = "ffv1-encode"))]
-mod lossless_encode;
 #[cfg(feature = "mpeg12")]
 mod mpeg12_decode;
 #[cfg(feature = "prores")]
 mod prores;
 mod reader;
+#[cfg(any(
+    feature = "vp9-encode",
+    feature = "ffv1-encode",
+    feature = "hevc-encode"
+))]
+mod video_encode;
 #[cfg(feature = "vp8")]
 mod vp8;
 pub use reader::{
@@ -221,6 +225,7 @@ mod raw_demuxers {
             extensions: &["av1", "obu"],
             mime_types: &["video/av1"],
         };
+        reg.register_muxer(Arc::new(wedeo_syntax::hevc::output::Factory));
         reg.register_muxer(Arc::new(wedeo_syntax::aac::LatmMuxerFactory));
         reg.register_demuxer(Arc::new(
             RawDemuxerFactory::<wedeo_syntax::aac::LoasFramer> {
@@ -295,7 +300,10 @@ pub fn native_registry() -> Registry {
     vp8::register(&mut reg);
 
     #[cfg(feature = "vp9-encode")]
-    reg.register_encoder(std::sync::Arc::new(lossless_encode::Factory::Vp9));
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Vp9));
+
+    #[cfg(feature = "hevc-encode")]
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Hevc));
 
     #[cfg(feature = "hevc-decode")]
     reg.register_decoder(std::sync::Arc::new(hevc_decode::Factory));
@@ -303,7 +311,7 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "ffv1-decode")]
     reg.register_decoder(std::sync::Arc::new(ffv1_decode::Factory));
     #[cfg(feature = "ffv1-encode")]
-    reg.register_encoder(std::sync::Arc::new(lossless_encode::Factory::Ffv1));
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Ffv1));
 
     #[cfg(feature = "prores")]
     reg.register_decoder(std::sync::Arc::new(prores::Factory));

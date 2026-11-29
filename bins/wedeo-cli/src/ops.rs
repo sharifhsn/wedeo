@@ -259,8 +259,10 @@ pub fn parse_pixel_layout(name: &str) -> Option<PixelLayout> {
         "yuv420p16le" => Some(PixelLayout::YUV420P16LE),
         "yuv422p" => Some(PixelLayout::YUV422P),
         "yuv422p10le" => Some(PixelLayout::YUV422P10LE),
+        "yuv422p12le" => Some(PixelLayout::YUV422P12LE),
         "yuv444p" => Some(PixelLayout::YUV444P),
         "yuv444p10le" => Some(PixelLayout::YUV444P10LE),
+        "yuv444p12le" => Some(PixelLayout::YUV444P12LE),
         "nv12" => Some(PixelLayout::NV12),
         "nv21" => Some(PixelLayout::NV21),
         "p010le" | "p010" => Some(PixelLayout::P010),
@@ -2618,6 +2620,8 @@ fn build_transcode_graph(
                         ));
                     }
                     0
+                } else if out_codec_id == CodecId::Hevc {
+                    req.video_bitrate.unwrap_or(0)
                 } else {
                     req.video_bitrate.unwrap_or(vp.bit_rate)
                 };
@@ -2638,7 +2642,40 @@ fn build_transcode_graph(
                 }
 
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
-                let encoder = enc_factory.open(&out_track, enc_ctx, PassMode::Single)?;
+                let encoder = if out_codec_id == CodecId::Hevc {
+                    let options: Vec<_> = [
+                        "g",
+                        "qp",
+                        "bf",
+                        "crf",
+                        "preset",
+                        "x265-params",
+                        "tune",
+                        "profile",
+                        "maxrate",
+                        "bufsize",
+                    ]
+                    .into_iter()
+                    .filter_map(|key| {
+                        crate::stream_map::output_option(
+                            &req.codec_options,
+                            key,
+                            out_id.0,
+                            "v",
+                            video_ordinal,
+                        )
+                        .map(|value| (key, value))
+                    })
+                    .collect();
+                    enc_factory.open_with_options(
+                        &out_track,
+                        enc_ctx,
+                        PassMode::Single,
+                        &options,
+                    )?
+                } else {
+                    enc_factory.open(&out_track, enc_ctx, PassMode::Single)?
+                };
                 let extradata = encoder.extradata().to_vec();
                 if let StreamParams::Video(ref mut vp_mut) = out_track.params {
                     vp_mut.extradata = extradata.clone();
@@ -4489,7 +4526,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
-        "ivf" => mt == MediaType::Video,
+        "ivf" | "hevc" => mt == MediaType::Video,
         "mp4" | "mov" | "mpegts" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
             matches!(
@@ -4573,13 +4610,7 @@ fn encoded_packet_contract(fmt: &str, codec_id: CodecId, extradata: Vec<u8>) -> 
                 PacketFraming::AnnexB
             }
         }
-        CodecId::Hevc => {
-            if matches!(fmt, "mp4" | "mov" | "matroska" | "mkv") {
-                PacketFraming::Avcc(4)
-            } else {
-                PacketFraming::AnnexB
-            }
-        }
+        CodecId::Hevc => PacketFraming::Avcc(4),
         CodecId::Av1 => PacketFraming::Obu,
         _ => PacketFraming::Raw,
     };

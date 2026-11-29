@@ -340,6 +340,16 @@ impl std::fmt::Debug for H265Encoder {
 /// not 8-bit 4:2:0 on the inter modes, or is 16-bit grey on the intra
 /// mode), or a codec option is malformed.
 pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
+    make_encoder_impl(params, false)
+}
+
+/// Open a low-delay or intra encoder with its Annex B VPS/SPS/PPS available
+/// before the first input picture, for containers that require global headers.
+pub fn make_movie_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
+    make_encoder_impl(params, true)
+}
+
+fn make_encoder_impl(params: &CodecParameters, global_headers: bool) -> Result<Box<dyn Encoder>> {
     let width = params
         .width
         .ok_or_else(|| Error::InvalidData("h265 encode: width is required".into()))?
@@ -1014,9 +1024,9 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
         _ if full_range_input => PixelFormat::YuvJ420P,
         _ => PixelFormat::Yuv420P,
     });
-    // Parameter sets ride in band in every access unit; no extradata.
+    // Ordinary elementary output carries its parameter sets in band.
     output_params.extradata.clear();
-    Ok(Box::new(H265Encoder {
+    let mut encoder = H265Encoder {
         codec_id: params.codec_id.clone(),
         output_params,
         width,
@@ -1037,10 +1047,49 @@ pub fn make_encoder(params: &CodecParameters) -> Result<Box<dyn Encoder>> {
         frame_index: 0,
         time_base: TimeBase::new(i64::from(fps.1), i64::from(fps.0)),
         threads: 1,
-    }))
+    };
+    if global_headers {
+        let units = match &encoder.mode {
+            EncodeMode::Inter(enc) => enc.parameter_sets(),
+            EncodeMode::Intra { lf, ctu_rc: false, .. } => intra::idr_parameter_sets(
+                encoder.coded_width, encoder.coded_height, &encoder.intra_cfg(), lf
+            ),
+            _ => return Err(Error::InvalidData("h265 global headers require low-delay inter or intra mode without CTU rate feedback".into())),
+        };
+        encoder.output_params.extradata = nal::annexb(&units);
+    }
+    Ok(Box::new(encoder))
 }
 
 impl H265Encoder {
+    fn intra_cfg(&self) -> intra::SpsCfg {
+        let EncodeMode::Intra {
+            tree,
+            aq,
+            timing,
+            hrd,
+            ..
+        } = &self.mode
+        else {
+            unreachable!("intra configuration on a non-intra encoder")
+        };
+        intra::SpsCfg {
+            cu_qp_delta: *aq > 0,
+            timing: *timing,
+            hrd: hrd.as_ref().map(|(signal, _)| *signal),
+            min_cb_log2: if tree.is_some() { 3 } else { 4 },
+            tree: *tree,
+            threads: self.threads,
+            conformance_window: self.crop,
+            still: self.still,
+            video_signal: self.video_signal,
+            ids: self.ids,
+            fmt: self.fmt,
+            chroma_qp_offset: self.chroma_qp_offset,
+            ..intra::SpsCfg::legacy(u32::from(!self.still))
+        }
+    }
+
     /// One `mode = "intra"` frame: the (ABR-elected) QP, the VBV / HRD
     /// re-encode loop and the HRD SEI / filler splicing around the
     /// intra coder — the 8-bit 4:2:0 planes through the historical
@@ -1048,9 +1097,7 @@ impl H265Encoder {
     /// entry.
     fn intra_frame(&mut self, planes: IntraPlanes<'_>) -> Result<Vec<u8>> {
         let (coded_width, coded_height) = (self.coded_width, self.coded_height);
-        let (threads, crop, still) = (self.threads, self.crop, self.still);
-        let (video_signal, ids, fmt) = (self.video_signal, self.ids, self.fmt);
-        let chroma_qp_offset = self.chroma_qp_offset;
+        let mut cfg = self.intra_cfg();
         let EncodeMode::Intra {
             qp,
             tree,
@@ -1058,8 +1105,8 @@ impl H265Encoder {
             lf,
             rc,
             aq,
-            timing,
             hrd,
+            ..
         } = &mut self.mode
         else {
             unreachable!("intra_frame on an intra encoder")
@@ -1073,21 +1120,7 @@ impl H265Encoder {
         } else {
             None
         };
-        let cfg = intra::SpsCfg {
-            cu_qp_delta: *aq > 0 || budget.is_some(),
-            timing: *timing,
-            hrd: hrd.as_ref().map(|(signal, _)| *signal),
-            min_cb_log2: if tree.is_some() { 3 } else { 4 },
-            tree: *tree,
-            threads,
-            conformance_window: crop,
-            still,
-            video_signal,
-            ids,
-            fmt,
-            chroma_qp_offset,
-            ..intra::SpsCfg::legacy(u32::from(!still))
-        };
+        cfg.cu_qp_delta |= budget.is_some();
         // The HRD SEI prefix: every frame is an IRAP access
         // unit, so each carries a §D.2.2 buffering period
         // beside its §D.2.3 pic timing (no output delay:

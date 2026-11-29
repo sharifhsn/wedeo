@@ -723,6 +723,37 @@ impl LowDelayPEncoder {
         })
     }
 
+    fn idr_cfg(&self) -> SpsCfg {
+        SpsCfg {
+            // The current picture plus every short-term
+            // reference the P / B slices keep.
+            max_dec_pic_buffering_minus1: self.refs.max(2) as u32,
+            max_num_reorder_pics: 0,
+            min_cb_log2: if self.amp || self.tree.is_some() {
+                3
+            } else {
+                4
+            },
+            amp: self.amp,
+            cu_qp_delta: self.aq > 0 || self.ctu_budget().is_some(),
+            timing: self.timing,
+            hrd: self.hrd.as_ref().map(|(signal, _)| *signal),
+            temporal_mvp: self.tmvp,
+            tree: self.tree,
+            threads: self.threads,
+            conformance_window: self.conformance_window,
+            still: false,
+            video_signal: self.video_signal,
+            ids: self.ids,
+            fmt: crate::encoder::sample::SampleFmt::YUV420_8,
+            chroma_qp_offset: 0,
+        }
+    }
+
+    pub(super) fn parameter_sets(&self) -> Vec<Vec<u8>> {
+        super::intra::idr_parameter_sets(self.width, self.height, &self.idr_cfg(), &self.filters)
+    }
+
     /// Code the next frame at `qp` WITHOUT committing any encoder
     /// state (the VBV re-encode loop may call this repeatedly).
     #[allow(clippy::type_complexity)]
@@ -742,30 +773,7 @@ impl LowDelayPEncoder {
                 self.width,
                 self.height,
                 qp,
-                &SpsCfg {
-                    // The current picture plus every short-term
-                    // reference the P / B slices keep.
-                    max_dec_pic_buffering_minus1: self.refs.max(2) as u32,
-                    max_num_reorder_pics: 0,
-                    min_cb_log2: if self.amp || self.tree.is_some() {
-                        3
-                    } else {
-                        4
-                    },
-                    amp: self.amp,
-                    cu_qp_delta: self.aq > 0 || self.ctu_budget().is_some(),
-                    timing: self.timing,
-                    hrd: self.hrd.as_ref().map(|(signal, _)| *signal),
-                    temporal_mvp: self.tmvp,
-                    tree: self.tree,
-                    threads: self.threads,
-                    conformance_window: self.conformance_window,
-                    still: false,
-                    video_signal: self.video_signal,
-                    ids: self.ids,
-                    fmt: crate::encoder::sample::SampleFmt::YUV420_8,
-                    chroma_qp_offset: 0,
-                },
+                &self.idr_cfg(),
                 &self.filters,
                 self.aq,
                 self.ctu_budget(),

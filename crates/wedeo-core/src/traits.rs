@@ -428,6 +428,23 @@ pub trait EncoderFactory: Send + Sync {
         ctx: CodecContext,
         pass: PassMode,
     ) -> Result<Box<dyn Encoder>>;
+    /// Open with codec-specific settings. Factories that do not expose settings
+    /// retain their ordinary open path for an empty option list.
+    fn open_with_options(
+        &self,
+        track: &TrackDescriptor,
+        ctx: CodecContext,
+        pass: PassMode,
+        options: &[(&str, &str)],
+    ) -> Result<Box<dyn Encoder>> {
+        if !options.is_empty() {
+            return Err(crate::Error::unsupported(
+                "encoder",
+                "unsupported encoder settings",
+            ));
+        }
+        self.open(track, ctx, pass)
+    }
     /// Open with an explicit compression level when the codec implements one.
     fn open_with_compression_level(
         &self,

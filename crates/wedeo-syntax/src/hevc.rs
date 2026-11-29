@@ -3,6 +3,8 @@
 //! Faithfully ports FFmpeg `n9.1` `libavcodec/hevc/parser.c` (`hevc_find_frame_end`) and
 //! `libavformat/hevc.c` (`hvcc_write`).
 
+pub mod output;
+
 use wedeo_core::{CodecId, Error, PixelLayout, Result, StreamParams, VideoStreamParams};
 
 use crate::raw::{ElementaryFramer, FrameStep};
