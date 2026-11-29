@@ -19,7 +19,7 @@ impl DecoderFactory for Factory {
         &DecoderDescriptor {
             codec_id: CodecId::Hevc,
             name: "hevc",
-            long_name: "HEVC 8/10-bit 4:2:0, fixed hvcC track (OxideAV)",
+            long_name: "HEVC 8/10-bit 4:2:0, fixed hvcC track or Annex B",
             media_type: MediaType::Video,
         }
     }
@@ -61,6 +61,27 @@ impl DecoderFactory for Factory {
             }
         }
         let geometry = geometry.ok_or_else(|| invalid("missing sequence parameter set"))?;
+        let config = record
+            .nal_units
+            .iter()
+            .map(|n| {
+                let mut coded = Vec::with_capacity(n.escaped.len() + 2);
+                coded.extend_from_slice(&[n.header.nal_unit_type << 1, n.header.temporal_id + 1]);
+                coded.extend_from_slice(&n.escaped);
+                coded
+            })
+            .collect();
+        // Some optional extensions are supported by only one of the Rust
+        // decoders. Select at configuration time, before consuming any samples.
+        if let Ok(decoder) = super::hevc_annexb::Pictures::movie(
+            v.color,
+            track.time_base,
+            config,
+            record.length_size,
+            geometry,
+        ) {
+            return Ok(Box::new(decoder));
+        }
         let decoder = sequence(&record.nal_units)?;
         Ok(Box::new(Pictures {
             geometry,

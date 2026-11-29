@@ -1,0 +1,3 @@
+Wedeo uses the published rust_h265 0.4.1 source, crate SHA-256 `673f6ab280648836c8a4b2bdaf4877532b2715e3fdcf6e37a2f46ebed41c8cfd` and upstream commit `f582ce89d110491b159a093c82a27400a0ce08e0`. Upstream offers MIT or Apache-2.0. Both licenses are included.
+
+The local API addition carries optional caller-owned metadata from the first slice to its reconstructed frame, through the ordinary and threaded display queues. Wedeo uses it for MP4/Matroska presentation timestamps and edit visibility. Untagged callers keep using decode_nal. Picture reconstruction and the reference decoder’s display decisions remain upstream. To compare the change, diff src/decoder.rs and src/output.rs against the published crate.

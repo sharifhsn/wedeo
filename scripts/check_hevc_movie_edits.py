@@ -9,7 +9,7 @@ from pathlib import Path
 
 from check_program_stream import clocks, run
 
-CASES = ("AMVP_A_MTK_4", "CAINIT_A_SHARP_4", "DBLK_A_MAIN10_VIXS_3",
+CASES = ("AMP_B_Samsung_6", "BUMPING_A_ericsson_1", "TILES_A_Cisco_2", "AMVP_A_MTK_4", "CAINIT_A_SHARP_4", "DBLK_A_MAIN10_VIXS_3",
          "INITQP_B_Sony_1", "MERGE_A_TI_3", "WPP_A_ericsson_MAIN10_2")
 
 
