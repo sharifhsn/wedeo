@@ -1,0 +1,7 @@
+# MPEG-4 Visual dependency
+
+The base is the published MIT-licensed oxideav-mpeg4video 0.1.8 crate, upstream commit `bd44688135e9894e8b58b8fca1c0a286406ab1af`. Wedeo retains this Rust dependency locally to use the same 8-bit integer inverse transform as its MPEG-1/2 decoder. The kernel in wedeo-video-ops derives from FFmpeg 9.1 and is licensed LGPL-2.1-or-later. Other sample depths retain the original transform. In ecosystem-compat mode the VOP parser can infer a mismatched increment width from bounded marker and header lookahead, while preserving the VOL clock rate. The legacy FFmpeg FATE demo requires 15 coded bits despite a 3-bit declared width.
+
+For streams identifying an XviD encoder build, Wedeo selects the integer row/column transform from the MIT-licensed oxideav-mpeg4video 0.1.11 `src/variant_rc.rs`. This single module was backported to 0.1.8 to retain the workspace toolchain baseline. Transform selection is per decoder and per block. The published Annex A transform remains the default for upstream APIs outside ecosystem mode. The Wedeo picture checks cover FFmpeg's automatic Xvid selection as well as non-Xvid streams. The crate's original MIT license is included; the shared Wedeo integer kernel retains its LGPL notice.
+
+Published crate SHA-256: `d97ea47f6613029b60f1f743dda10dddc4bc993f7259f2ec52577e6c3dbeb384`. The unmodified upstream regression clip `tests/fixtures/mq_ipb_64x64.m4v` was restored from the same upstream commit (the crates.io package omits its tests directory).

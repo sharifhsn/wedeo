@@ -5,6 +5,7 @@
 
 pub mod color;
 pub mod cpu;
+pub mod mpeg_idct;
 pub mod ops;
 pub mod optimizer;
 

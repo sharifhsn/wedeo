@@ -1,0 +1,32 @@
+[package]
+name = "oxideav-mpeg4video"
+version = "0.1.8"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT AND LGPL-2.1-or-later"
+repository = "https://github.com/OxideAV/oxideav-mpeg4video"
+authors = ["Mark Karpeles"]
+description = "Pure-Rust MPEG-4 Part 2 Video (ISO/IEC 14496-2) decoder and encoder for oxideav"
+
+readme = "README.md"
+# The black-box fixtures under tests/ and the fuzz corpus are not part
+# of the published package (crates.io caps uploads at 10 MiB).
+exclude = ["/tests", "/fuzz"]
+homepage = "https://github.com/OxideAV/oxideav-mpeg4video"
+keywords = ["multimedia", "video", "mpeg4", "codec", "pure-rust"]
+categories = ["multimedia::encoding", "multimedia::video"]
+
+[features]
+default = []
+# Enables `#![feature(portable_simd)]` and the `std::simd` code paths
+# in `src/simd/portable.rs`. Requires a nightly toolchain. The default
+# build relies on chunked fixed-size arrays that LLVM auto-vectorises
+# reliably on stable.
+nightly = []
+
+[dependencies]
+oxideav-core = "0.1"
+
+[dependencies.wedeo-video-ops]
+path = "../../crates/wedeo-video-ops"
+version = "0.3.1"

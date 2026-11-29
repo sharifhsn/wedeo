@@ -1873,7 +1873,7 @@ impl Demuxer for Mp4Demuxer {
         self.header
             .tracks
             .iter()
-            .any(|track| track.params.audio().is_some())
+            .any(|track| track.params.audio().is_some() || track.codec_id == CodecId::Mpeg4)
     }
     fn seek_for_packet_copy(&mut self, movie_us: i64) -> Result<bool> {
         self.position_copy(movie_us)

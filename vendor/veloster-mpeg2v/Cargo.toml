@@ -73,3 +73,7 @@ type_complexity = "allow"
 [lints.rust]
 dead_code = "allow"
 unsafe_code = "forbid"
+
+[dependencies.wedeo-video-ops]
+path = "../../crates/wedeo-video-ops"
+version = "0.3.1"

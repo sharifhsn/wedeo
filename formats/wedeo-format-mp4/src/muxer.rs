@@ -1955,7 +1955,8 @@ fn validate_extradata(codec_id: CodecId, extradata: &[u8]) -> Result<()> {
 fn is_supported_codec(codec_id: CodecId) -> bool {
     matches!(
         codec_id,
-        CodecId::H264
+        CodecId::Mpeg4
+            | CodecId::H264
             | CodecId::Hevc
             | CodecId::Av1
             | CodecId::Vp9

@@ -25,6 +25,7 @@ h264 = ["dep:wedeo-codec-h264", "syntax"]
 hevc-encode = ["syntax", "dep:oxideav-core", "dep:oxideav-h265"]
 hevc-decode = ["syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-h265"]
 vp9-high-depth = ["vp9", "wedeo-codec-vp9/high-depth"]
+mpeg4 = ["dep:oxideav-mpeg4video"]
 mpeg12 = ["syntax", "dep:veloster-mpeg2v"]
 prores = ["syntax", "dep:oxideav-prores", "dep:oxideav-core"]
 ffv1-encode = ["dep:oxideav-core", "dep:oxideav-ffv1"]
@@ -45,6 +46,7 @@ png = ["dep:png"]
 gif = ["dep:gif"]
 
 [dependencies]
+oxideav-mpeg4video = { version = "=0.1.8", optional = true }
 gif = { version = "=0.14.2", optional = true, default-features = false, features = ["std"] }
 veloster-mpeg2v = { version="=0.1.10", optional=true, default-features=false }
 oxideav-prores = { version="=0.1.1", optional=true }

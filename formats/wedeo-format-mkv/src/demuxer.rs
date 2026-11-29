@@ -53,6 +53,7 @@ struct MkvTrackState {
     time_base: Rational,
     last_max_pts: Option<i64>,
     saw_reordering: bool,
+    mpeg4_reordered: bool,
     pending_side_data: Vec<SideData>,
 }
 
@@ -1035,6 +1036,12 @@ impl MkvDemuxer {
             desc.metadata.set("title", n);
         }
 
+        let mpeg4_reordered = codec_id == CodecId::Mpeg4
+            && desc
+                .params
+                .video()
+                .and_then(|v| wedeo_syntax::mpeg4::low_delay(&v.extradata))
+                == Some(false);
         self.header.tracks.push(desc);
         self.tracks.push(MkvTrackState {
             track_number,
@@ -1045,6 +1052,7 @@ impl MkvDemuxer {
             time_base: self.segment_time_base,
             last_max_pts: None,
             saw_reordering: false,
+            mpeg4_reordered,
             pending_side_data,
         });
 
@@ -1796,23 +1804,48 @@ impl MkvDemuxer {
 
             // VFR + B-frame rule (ARCHITECTURE.md §6.1):
             // SimpleBlock/Block stores PTS only. Never fabricate corrupt non-monotonic DTS!
-            let dts = match track.last_max_pts {
-                _ if !known => Timestamp::NONE,
-                None => {
-                    track.last_max_pts = Some(pts_ticks);
-                    pts
+            let kind = if desc.codec_id == CodecId::Mpeg4 {
+                let kind = wedeo_syntax::mpeg4::picture_type(payload);
+                if let Some(low_delay) = wedeo_syntax::mpeg4::low_delay(payload) {
+                    track.mpeg4_reordered = !low_delay;
                 }
-                Some(max_pts) if pts_ticks >= max_pts => {
-                    track.last_max_pts = Some(pts_ticks);
-                    if track.saw_reordering {
-                        Timestamp::NONE
-                    } else {
+                if kind == Some(2) {
+                    track.mpeg4_reordered = true;
+                }
+                kind
+            } else {
+                None
+            };
+            let dts = if known && track.mpeg4_reordered && kind.is_some() {
+                if kind == Some(2) {
+                    pts
+                } else {
+                    Timestamp::new(
+                        track
+                            .last_max_pts
+                            .replace(pts_ticks)
+                            .unwrap_or_else(|| pts_ticks.saturating_sub(pkt.duration)),
+                    )
+                }
+            } else {
+                match track.last_max_pts {
+                    _ if !known => Timestamp::NONE,
+                    None => {
+                        track.last_max_pts = Some(pts_ticks);
                         pts
                     }
-                }
-                Some(_) => {
-                    track.saw_reordering = true;
-                    Timestamp::NONE
+                    Some(max_pts) if pts_ticks >= max_pts => {
+                        track.last_max_pts = Some(pts_ticks);
+                        if track.saw_reordering {
+                            Timestamp::NONE
+                        } else {
+                            pts
+                        }
+                    }
+                    Some(_) => {
+                        track.saw_reordering = true;
+                        Timestamp::NONE
+                    }
                 }
             };
 

@@ -100,6 +100,7 @@ pub enum CodecId {
     PcmVidc,
     PcmDvd,
     DvdNav,
+    Msmpeg4v3,
 }
 
 impl CodecId {
@@ -160,6 +161,7 @@ impl CodecId {
             Self::Mpeg1video => "mpeg1video",
             Self::Mpeg2video => "mpeg2video",
             Self::Mpeg4 => "mpeg4",
+            Self::Msmpeg4v3 => "msmpeg4v3",
             Self::Mjpeg => "mjpeg",
             Self::Png => "png",
             Self::Gif => "gif",
@@ -225,6 +227,7 @@ impl CodecId {
             "mpeg1video" => Self::Mpeg1video,
             "mpeg2video" => Self::Mpeg2video,
             "mpeg4" => Self::Mpeg4,
+            "msmpeg4v3" => Self::Msmpeg4v3,
             "mjpeg" => Self::Mjpeg,
             "png" => Self::Png,
             "gif" => Self::Gif,
@@ -294,6 +297,7 @@ impl CodecId {
             | Self::Mpeg1video
             | Self::Mpeg2video
             | Self::Mpeg4
+            | Self::Msmpeg4v3
             | Self::Mjpeg
             | Self::Png
             | Self::Gif

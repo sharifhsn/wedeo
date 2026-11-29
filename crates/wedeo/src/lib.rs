@@ -23,6 +23,8 @@ mod hevc_annexb;
 mod hevc_decode;
 #[cfg(feature = "mpeg12")]
 mod mpeg12_decode;
+#[cfg(feature = "mpeg4")]
+mod mpeg4_decode;
 #[cfg(feature = "prores")]
 mod prores;
 #[cfg(feature = "prores")]
@@ -330,6 +332,8 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "prores")]
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Prores));
 
+    #[cfg(feature = "mpeg4")]
+    reg.register_decoder(std::sync::Arc::new(mpeg4_decode::Factory));
     #[cfg(feature = "mpeg12")]
     for codec in [CodecId::Mpeg1video, CodecId::Mpeg2video] {
         reg.register_decoder(std::sync::Arc::new(mpeg12_decode::Factory(codec)));

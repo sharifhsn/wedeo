@@ -1727,6 +1727,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-mpeg4video"
+version = "0.1.8"
+dependencies = [
+ "oxideav-core",
+ "wedeo-video-ops",
+]
+
+[[package]]
 name = "oxideav-prores"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2765,6 +2773,7 @@ name = "veloster-mpeg2v"
 version = "0.1.10"
 dependencies = [
  "thiserror 2.0.18",
+ "wedeo-video-ops",
 ]
 
 [[package]]
@@ -2877,6 +2886,7 @@ dependencies = [
  "oxideav-core",
  "oxideav-ffv1",
  "oxideav-h265",
+ "oxideav-mpeg4video",
  "oxideav-prores",
  "oxideav-vp8",
  "oxideav-vp9",
@@ -2918,6 +2928,7 @@ dependencies = [
  "oxideav-core",
  "oxideav-h265",
  "oxideav-mpeg12video",
+ "oxideav-mpeg4video",
  "oxideav-prores",
  "oxideav-vp8",
  "oxideav-vp9",

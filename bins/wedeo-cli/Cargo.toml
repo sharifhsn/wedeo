@@ -16,17 +16,18 @@ name = "wedeo"
 path = "src/main.rs"
 
 [features]
-codec-trials = ["dep:oxideav-mpeg12video", "dep:oxideav-prores", "dep:oxideav-core", "dep:oxideav-vp8", "dep:oxideav-vp9", "dep:oxideav-h265"]
+codec-trials = ["dep:oxideav-mpeg4video", "dep:oxideav-mpeg12video", "dep:oxideav-prores", "dep:oxideav-core", "dep:oxideav-vp8", "dep:oxideav-vp9", "dep:oxideav-h265"]
 gpu-wgpu = ["wedeo/gpu-wgpu"]
 
 [dependencies]
+oxideav-mpeg4video = {version = "=0.1.8", optional = true}
 oxideav-mpeg12video = {version = "=0.0.14", optional=true}
 oxideav-prores = {version = "=0.1.1", optional = true}
 oxideav-core = { version = "0.1", optional = true }
 oxideav-vp8 = { version = "=0.2.7", optional = true }
 oxideav-vp9 = { version = "=0.0.13", optional = true }
 oxideav-h265 = { path = "../../vendor/oxideav-h265", version = "=0.0.15", optional = true }
-wedeo = { workspace = true, features = ["rav1d", "mpeg12", "prores", "ffv1-decode", "ffv1-encode", "vp9-high-depth", "vp8-encode", "vp9-encode", "hevc-decode", "hevc-encode"] }
+wedeo = { workspace = true, features = ["rav1d", "mpeg12", "mpeg4", "prores", "ffv1-decode", "ffv1-encode", "vp9-high-depth", "vp8-encode", "vp9-encode", "hevc-decode", "hevc-encode"] }
 sha2 = "0.10.9"
 image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "pnm", "tiff", "webp"] }
 

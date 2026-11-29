@@ -67,13 +67,14 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
             params.pixel_format = Some(ol);
             oxideav_prores::decoder::make_decoder(&params)
         }
+        CodecId::Mpeg4 => oxideav_mpeg4video::decoder::make_decoder(&params),
         CodecId::Mpeg1video | CodecId::Mpeg2video => oxideav_mpeg12video::make_decoder(&params),
         CodecId::Vp8 => oxideav_vp8::decoder::make_decoder(&params),
         CodecId::Vp9 => oxideav_vp9::make_decoder(&params),
         CodecId::Hevc => oxideav_h265::make_decoder(&params),
         _ => {
             return Err(invalid(
-                "trial supports MPEG-1/2, VP8, VP9, HEVC and ProRes",
+                "trial supports MPEG-1/2/4, VP8, VP9, HEVC and ProRes",
             ));
         }
     }
@@ -127,16 +128,26 @@ pub(crate) fn run(reg: &Registry, args: &[String]) -> Result<()> {
                         let (width, height) = wl
                             .plane_dims(video.width, video.height, idx)
                             .ok_or_else(|| invalid("invalid plane index"))?;
-                        if plane.stride != width || plane.data.len() != height * width {
+                        let (stride, rows) = if track.codec_id == CodecId::Mpeg4 {
+                            wl.plane_dims(
+                                video.width.next_multiple_of(16),
+                                video.height.next_multiple_of(16),
+                                idx,
+                            )
+                            .ok_or_else(|| invalid("invalid padded MPEG-4 geometry"))?
+                        } else {
+                            (width, height)
+                        };
+                        if plane.stride != stride || plane.data.len() != rows * stride {
                             return Err(invalid("plane size differs from the fixed trial layout"));
                         }
-                        if raw {
-                            std::io::stdout()
-                                .lock()
-                                .write_all(&plane.data)
-                                .map_err(invalid)?;
-                        } else {
-                            hash.update(&plane.data);
+                        let mut output = std::io::stdout().lock();
+                        for row in plane.data.chunks_exact(stride).take(height) {
+                            if raw {
+                                output.write_all(&row[..width]).map_err(invalid)?;
+                            } else {
+                                hash.update(&row[..width]);
+                            }
                         }
                     }
                     if !raw {

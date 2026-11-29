@@ -20,6 +20,7 @@ pub mod dvd_pcm;
 #[cfg(feature = "flac")]
 pub mod flac;
 pub mod mpeg12;
+pub mod mpeg4;
 pub mod prores;
 pub mod raw;
 #[cfg(feature = "wavpack")]

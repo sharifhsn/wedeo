@@ -227,6 +227,13 @@ wedeo ffmpeg -i camera-main8.mp4 -an -c:v vp9 edit.mkv
 wedeo ffmpeg -copyts -i camera-main422-10.mp4 -an -c:v ffv1 archive.mkv
 ```
 
+MPEG-4 Part 2 Simple and Advanced Simple video in MP4 and Matroska can be decoded, exported and remuxed. Wedeo preserves the picture clock across B-frame reordering, including when stream-copying a Matroska input to MP4.
+
+```sh
+wedeo ffmpeg -copyts -i legacy.mkv -map 0:v:0 -c:v copy archive.mp4
+wedeo ffmpeg -i legacy.mp4 -map 0:v:0 -c:v ffv1 lossless.mkv
+```
+
 Wedeo also writes ProRes editing masters with the Rust OxideAV encoder. MOV and Matroska support Proxy, LT, Standard, HQ, 4444 and 4444 XQ. Automatic profile selection chooses HQ for subsampled color and 4444 for full chroma or alpha.
 
 ```sh
