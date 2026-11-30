@@ -4,12 +4,14 @@
 // Translated from FFmpeg's vp9recon.c (mc_luma_unscaled, mc_chroma_unscaled),
 // vp9_mc_template.c (inter_pred), and vp9dsp_template.c (8-tap filter kernels).
 //
-// Only 8-bit unscaled prediction is implemented. Scaled prediction (when ref
-// dimensions differ from current frame) returns an error.
+// Differently sized references use scaled sample positions and edge extension.
 //
 // LGPL-2.1-or-later — same licence as FFmpeg.
 
+mod scaled;
+
 use std::sync::Arc;
+use wedeo_core::{Error, Result};
 
 use crate::block::BlockInfo;
 use crate::data::{BWH_TAB, VP9_SUBPEL_FILTERS};
@@ -406,7 +408,7 @@ pub fn inter_pred(
     ss_h: bool,
     ss_v: bool,
     scratch: &mut McScratch,
-) {
+) -> Result<()> {
     let McScratch {
         emu: emu_buf,
         tmp_y,
@@ -425,8 +427,32 @@ pub fn inter_pred(
     let ref0_slot = ref_idx[block.ref_frame[0] as usize] as usize;
     let ref0 = match &ref_slots[ref0_slot] {
         Some(r) => r,
-        None => return, // Missing ref frame — skip silently.
+        None => {
+            return Err(Error::invalid_data(
+                "vp9",
+                "missing first reference picture",
+            ));
+        }
     };
+
+    let ref1 = if block.comp {
+        let slot = ref_idx[block.ref_frame[1] as usize] as usize;
+        Some(
+            ref_slots[slot]
+                .as_deref()
+                .ok_or_else(|| Error::invalid_data("vp9", "missing second reference picture"))?,
+        )
+    } else {
+        None
+    };
+    let size = (fb.width, fb.height);
+    if (ref0.width, ref0.height) != size || ref1.is_some_and(|r| (r.width, r.height) != size) {
+        scaled::predict(fb, block, ref0, 0, ss_h, ss_v)?;
+        if let Some(r) = ref1 {
+            scaled::predict(fb, block, r, 1, ss_h, ss_v)?;
+        }
+        return Ok(());
+    }
 
     let filter = block.filter;
 
@@ -518,13 +544,7 @@ pub fn inter_pred(
     }
 
     // --- Compound prediction: average with ref[1] ---
-    if block.comp {
-        let ref1_slot = ref_idx[block.ref_frame[1] as usize] as usize;
-        let ref1 = match &ref_slots[ref1_slot] {
-            Some(r) => r,
-            None => return,
-        };
-
+    if let Some(ref1) = ref1 {
         // MC ref1 into temp buffers, then average with fb.
 
         // Luma ref1 — per-sub-block for sub-8x8, single MC for >=8x8.
@@ -613,6 +633,7 @@ pub fn inter_pred(
             uv_avg_h,
         );
     }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

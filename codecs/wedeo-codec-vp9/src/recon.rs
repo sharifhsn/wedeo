@@ -704,7 +704,7 @@ pub fn reconstruct_inter_block(
         header.subsampling_x,
         header.subsampling_y,
         mc_scratch,
-    );
+    )?;
 
     // 2. If skip, no residual to add.
     if block.skip {
