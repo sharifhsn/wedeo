@@ -237,15 +237,12 @@ impl Geometry {
             .map_err(|e| Error::invalid_data("hevc/sps", e.to_string()))?;
         Self::from_parsed(&s)
     }
-    fn from_parsed(s: &oxideav_h265::SeqParameterSet) -> Result<Self> {
-        if s.chroma_format_idc != 0 && s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
-            return Err(Error::unsupported("hevc/sps", "unequal component depths"));
-        }
-        let (base, crop_x, crop_y) = match s.chroma_format_idc {
-            0 => (PixelLayout::GRAY8, 1u32, 1u32),
-            1 => (PixelLayout::YUV420P, 2, 2),
-            2 => (PixelLayout::YUV422P, 2, 1),
-            3 if !s.separate_colour_plane_flag => (PixelLayout::YUV444P, 1, 1),
+    pub fn pixel_layout(chroma: u32, bits: u8) -> Result<PixelLayout> {
+        let base = match chroma {
+            0 => PixelLayout::GRAY8,
+            1 => PixelLayout::YUV420P,
+            2 => PixelLayout::YUV422P,
+            3 => PixelLayout::YUV444P,
             _ => {
                 return Err(Error::unsupported(
                     "hevc/sps",
@@ -253,13 +250,32 @@ impl Geometry {
                 ));
             }
         };
-        let depth = match s.bit_depth_luma_minus8 {
-            0 => wedeo_core::SampleDepth::U8,
-            2 => wedeo_core::SampleDepth::U10,
-            4 => wedeo_core::SampleDepth::U12,
+        let depth = match bits {
+            8 => wedeo_core::SampleDepth::U8,
+            10 => wedeo_core::SampleDepth::U10,
+            12 => wedeo_core::SampleDepth::U12,
             _ => return Err(Error::unsupported("hevc/sps", "unsupported sample depth")),
         };
-        let layout = PixelLayout { depth, ..base };
+        Ok(PixelLayout { depth, ..base })
+    }
+
+    fn from_parsed(s: &oxideav_h265::SeqParameterSet) -> Result<Self> {
+        if s.chroma_format_idc != 0 && s.bit_depth_luma_minus8 != s.bit_depth_chroma_minus8 {
+            return Err(Error::unsupported("hevc/sps", "unequal component depths"));
+        }
+        if s.separate_colour_plane_flag {
+            return Err(Error::unsupported(
+                "hevc/sps",
+                "unsupported chroma sampling",
+            ));
+        }
+        let layout = Self::pixel_layout(u32::from(s.chroma_format_idc), s.bit_depth_luma())?;
+        let crop_x = if matches!(s.chroma_format_idc, 1 | 2) {
+            2u32
+        } else {
+            1
+        };
+        let crop_y = if s.chroma_format_idc == 1 { 2u32 } else { 1 };
         if u64::from(s.pic_width_in_luma_samples) * u64::from(s.pic_height_in_luma_samples)
             > 32 * 1024 * 1024
         {

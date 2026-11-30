@@ -1,4 +1,4 @@
-//! Fixed-geometry single-layer HEVC from hvcC-signalled MP4 and Matroska.
+//! Single-layer HEVC from hvcC-signalled MP4 and Matroska.
 //! Keep native presentation timestamps in the track clock; the CLI applies container edits.
 use oxideav_h265::{DecodedFrame, NalUnit, SequenceDecoder, hvcc};
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ impl DecoderFactory for Factory {
         &DecoderDescriptor {
             codec_id: CodecId::Hevc,
             name: "hevc",
-            long_name: "HEVC fixed hvcC tracks and Annex B elementary video",
+            long_name: "HEVC hvcC tracks and Annex B elementary video",
             media_type: MediaType::Video,
         }
     }
@@ -33,13 +33,7 @@ impl DecoderFactory for Factory {
                 v.layout.subsampling,
                 Subsampling::Cs400 | Subsampling::Cs422
             ) {
-                let geometry = Geometry {
-                    width: v.width,
-                    height: v.height,
-                    layout: v.layout,
-                };
                 return Ok(Box::new(Pictures::new(
-                    geometry,
                     v.color,
                     track.time_base,
                     Vec::new(),
@@ -70,20 +64,19 @@ impl DecoderFactory for Factory {
             }
             (config, None)
         };
-        let mut geometry = None;
+        let mut has_sps = false;
         for n in &nal_units {
             if n.header.nuh_layer_id != 0 {
                 return Err(unsupported("layered parameter sets"));
             }
             if n.header.nal_unit_type == 33 {
-                let candidate = Geometry::from_sps(&n.rbsp)?;
-                if geometry.is_some_and(|g| g != candidate) {
-                    return Err(unsupported("changing sequence geometry"));
-                }
-                geometry = Some(candidate);
+                Geometry::from_sps(&n.rbsp)?;
+                has_sps = true;
             }
         }
-        let geometry = geometry.ok_or_else(|| invalid("missing sequence parameter set"))?;
+        if !has_sps {
+            return Err(invalid("missing sequence parameter set"));
+        }
         let config = nal_units
             .iter()
             .map(|n| {
@@ -96,12 +89,11 @@ impl DecoderFactory for Factory {
         // Some optional extensions are supported by only one of the Rust
         // decoders. Select at configuration time, before consuming any samples.
         if let Ok(decoder) =
-            super::hevc_annexb::Pictures::movie(v.color, track.time_base, config, length, geometry)
+            super::hevc_annexb::Pictures::movie(v.color, track.time_base, config, length)
         {
             return Ok(Box::new(decoder));
         }
         Ok(Box::new(Pictures::new(
-            geometry,
             v.color,
             track.time_base,
             nal_units,
@@ -126,7 +118,6 @@ struct Clock {
     discard: bool,
 }
 struct Pictures {
-    geometry: Geometry,
     color: ColorDesc,
     config: Vec<NalUnit>,
     decoder: Option<SequenceDecoder>,
@@ -141,7 +132,6 @@ struct Pictures {
 
 impl Pictures {
     fn new(
-        geometry: Geometry,
         color: ColorDesc,
         time_base: Rational,
         config: Vec<NalUnit>,
@@ -149,7 +139,6 @@ impl Pictures {
     ) -> Result<Self> {
         let decoder = sequence(&config)?;
         Ok(Self {
-            geometry,
             color,
             time_base,
             config,
@@ -168,8 +157,8 @@ impl Pictures {
         if unit.header.nuh_layer_id != 0 {
             return Err(unsupported("multiple HEVC layers"));
         }
-        if unit.header.nal_unit_type == 33 && Geometry::from_sps(&unit.rbsp)? != self.geometry {
-            return Err(unsupported("sequence geometry changed"));
+        if unit.header.nal_unit_type == 33 {
+            Geometry::from_sps(&unit.rbsp)?;
         }
         if unit.header.nal_unit_type < 32 {
             let start = unit
@@ -269,7 +258,16 @@ impl Pictures {
         } else {
             f.output_picture()
         };
-        let g = self.geometry;
+        // The output picture carries its own cropped SPS geometry, including
+        // delayed pictures emitted after the next configuration has arrived.
+        let g = Geometry {
+            width: u32::try_from(pic.width_luma()).map_err(invalid)?,
+            height: u32::try_from(pic.height_luma()).map_err(invalid)?,
+            layout: Geometry::pixel_layout(
+                u32::from(pic.chroma_array_type()),
+                pic.bit_depth_luma(),
+            )?,
+        };
         let wide = g.layout.depth != SampleDepth::U8;
         let bytes_per_sample = if wide { 2 } else { 1 };
         let (y, u, v) = pic.into_planes();

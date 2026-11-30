@@ -11,7 +11,6 @@ fn invalid(d: impl ToString) -> Error {
 struct Movie {
     config: Vec<Vec<u8>>,
     length_size: Option<usize>,
-    geometry: Geometry,
 }
 
 struct Clock {
@@ -54,13 +53,11 @@ impl Pictures {
         time_base: Rational,
         config: Vec<Vec<u8>>,
         length_size: Option<usize>,
-        geometry: Geometry,
     ) -> Result<Self> {
         let mut decoder = Self::new(color, time_base);
         decoder.movie = Some(Movie {
             config,
             length_size,
-            geometry,
         });
         decoder.configure()?;
         Ok(decoder)
@@ -87,11 +84,9 @@ impl Pictures {
             return Err(Error::unsupported("hevc", "layered stream"));
         }
         let mut tag = None;
-        if let Some(movie) = &self.movie {
-            if nal.nal_unit_type == rust_h265::NalUnitType::Sps
-                && Geometry::from_sps(&nal.rbsp)? != movie.geometry
-            {
-                return Err(Error::unsupported("hevc", "sequence geometry changed"));
+        if self.movie.is_some() {
+            if nal.nal_unit_type == rust_h265::NalUnitType::Sps {
+                Geometry::from_sps(&nal.rbsp)?;
             }
             if nal.nal_unit_type.is_vcl()
                 && nal
@@ -125,24 +120,14 @@ impl Pictures {
         Ok(())
     }
     fn picture(&self, f: Frame) -> Result<MediaUnit> {
-        let base = match f.chroma_format_idc {
-            1 => PixelLayout::YUV420P,
-            3 => PixelLayout::YUV444P,
-            _ => {
-                return Err(Error::unsupported("hevc", "unsupported chroma sampling"));
-            }
-        };
-        let depth = match f.bit_depth {
-            8 => SampleDepth::U8,
-            10 => SampleDepth::U10,
-            12 => SampleDepth::U12,
-            _ => {
-                return Err(Error::unsupported("hevc", "unsupported picture depth"));
-            }
-        };
-        let layout = PixelLayout { depth, ..base };
+        let layout = Geometry::pixel_layout(f.chroma_format_idc, f.bit_depth)?;
+        let depth = layout.depth;
         let mut planes = Vec::with_capacity(3);
-        for (i, samples) in [f.y, f.u, f.v].into_iter().enumerate() {
+        for (i, samples) in [f.y, f.u, f.v]
+            .into_iter()
+            .take(layout.plane_count())
+            .enumerate()
+        {
             let (width, height) = layout
                 .plane_dims(f.width, f.height, i)
                 .ok_or_else(|| invalid("invalid decoded plane"))?;
@@ -175,12 +160,7 @@ impl Pictures {
         let mut frame = VideoFrame::from_planes(f.width, f.height, layout, planes);
         frame.color = self.color;
         frame.time_base = self.time_base;
-        if let Some(movie) = &self.movie {
-            if layout != movie.geometry.layout
-                || (frame.width, frame.height) != (movie.geometry.width, movie.geometry.height)
-            {
-                return Err(invalid("decoded picture differs from hvcC geometry"));
-            }
+        if self.movie.is_some() {
             let clock = f
                 .tag
                 .as_ref()
