@@ -28,9 +28,11 @@ impl Packed {
         Some(Self { offsets, step })
     }
 }
+mod wide;
 pub fn supports(src: PixelLayout, dst: PixelLayout) -> bool {
     let rgb = |l: PixelLayout| {
-        Packed::for_layout(l).is_some()
+        wide::planar_layout(l).is_some()
+            || Packed::for_layout(l).is_some()
             || l.model == ColorModel::Rgb
                 && l.packing == PlanePacking::Planar
                 && l.order == CompOrder::Gbr
@@ -181,14 +183,22 @@ impl OutputMatrix {
             clip((v * self.vr) >> 16),
         ]
     }
-    fn gbr(&self, s: [i64; 3], bits: u8, bias: i64) -> [u16; 3] {
+    fn gbr(&self, s: [i64; 3], bits: u8, bias: i64, unsigned_chroma: bool) -> [u16; 3] {
         // The C kernels accumulate signed 32-bit lanes. In the 16-bit
         // path FFmpeg biases luma before adding chroma in 64-bit precision.
         if bits == 16 {
             let y = i64::from((s[0] - (1 << 30)) as i32 >> 14) + 65536 - self.offset;
             let y = i64::from((y * self.y + (1 << 13) - (1 << 29)) as i32);
-            let u = i64::from((s[1] - (128 << 23)) as i32 >> 14);
-            let v = i64::from((s[2] - (128 << 23)) as i32 >> 14);
+            let chroma = |sum: i64| {
+                let lane = (sum - (128 << 23)) as i32;
+                if unsigned_chroma {
+                    i64::from((lane as u32) >> 14)
+                } else {
+                    i64::from(lane >> 14)
+                }
+            };
+            let u = chroma(s[1]);
+            let v = chroma(s[2]);
             let clip = |c: i64| {
                 let sum = y + i64::from(c as i32);
                 let lane = if cfg!(target_arch = "x86_64") {
@@ -235,6 +245,7 @@ struct Scaler {
     input: [[i64; 3]; 3],
     output: OutputMatrix,
     half_out: bool,
+    packed_output16: bool,
     lookup: HalfChroma,
     packed_mmx: bool,
     accurate: bool,
@@ -253,8 +264,28 @@ fn yuv444(layout: PixelLayout, depth: SampleDepth) -> PixelLayout {
 
 impl SwsBackend for Backend {
     fn compile(&self, ops: &SwsOpList) -> Result<Box<dyn CompiledSws>> {
-        let src = ops.src.clone();
-        let dst = ops.dst.clone();
+        let mut src = ops.src.clone();
+        let mut dst = ops.dst.clone();
+        let input = wide::planar_layout(src.layout);
+        let output = wide::planar_layout(dst.layout);
+        if let Some(layout) = input {
+            src.layout = layout;
+        }
+        if let Some(layout) = output {
+            dst.layout = layout;
+        }
+        let inner = self.compile_planes(src, dst, input.is_some(), output.is_some())?;
+        Ok(wide::wrap(inner, input, output.map(|_| ops.dst.layout)))
+    }
+}
+impl Backend {
+    fn compile_planes(
+        &self,
+        src: VideoContract,
+        dst: VideoContract,
+        packed_input16: bool,
+        packed_output16: bool,
+    ) -> Result<Box<dyn CompiledSws>> {
         if !supports(src.layout, dst.layout) {
             return Err(unsupported("unsupported RGB layout"));
         }
@@ -272,7 +303,7 @@ impl SwsBackend for Backend {
             output.color.range = input.color.range;
             output.color.chroma_location = ChromaLocation::Unspecified;
         }
-        let half_out = Packed::for_layout(dst.layout).is_some()
+        let half_out = (packed_output16 || Packed::for_layout(dst.layout).is_some())
             && dst.width.is_multiple_of(2)
             && src.layout.model == ColorModel::Ycbcr
             && matches!(
@@ -291,7 +322,7 @@ impl SwsBackend for Backend {
             dst.width
         };
         if src.layout.model == ColorModel::Rgb
-            && src.layout.depth == SampleDepth::U8
+            && (src.layout.depth == SampleDepth::U8 || packed_input16)
             && src.width.is_multiple_of(2)
             && chroma_width <= src.width / 2
         {
@@ -306,6 +337,8 @@ impl SwsBackend for Backend {
         }
         let from = input_matrix(dst.color.matrix)?;
         let to = OutputMatrix::new(self.input_matrix, input.color.range == ColorRange::Full)?;
+        let dst_layout = dst.layout;
+        let dst_width = dst.width;
         Ok(Box::new(Scaler {
             filter,
             src,
@@ -315,13 +348,14 @@ impl SwsBackend for Backend {
             packed_mmx: cfg!(target_arch = "x86_64")
                 && half_out
                 && !self.bitexact
-                && ops.dst.width >= 8
+                && dst_width >= 8
                 && matches!(
-                    ops.dst.layout,
+                    dst_layout,
                     PixelLayout::RGBA8 | PixelLayout::BGRA8 | PixelLayout::BGR24
                 ),
             accurate: self.accurate,
             half_out,
+            packed_output16,
             lookup: HalfChroma::new(self.input_matrix, input.color.range == ColorRange::Full)?,
             sar: self.sar,
         }))
@@ -403,15 +437,19 @@ impl Scaler {
         if (frame.width, frame.height) != (self.dst.width, self.dst.height) {
             return Ok(false);
         }
-        let Some(dst) = Packed::for_layout(self.dst.layout) else {
-            return Ok(false);
-        };
         let source = Packed::for_layout(frame.layout);
         let subsampled = matches!(
             frame.layout,
             PixelLayout::YUV420P | PixelLayout::YUVA420P | PixelLayout::YUV422P
         ) && frame.height.is_multiple_of(2)
             && !self.accurate;
+        if self.packed_output16 && self.dst.layout == PixelLayout::GBRP16LE && subsampled {
+            wide::unscaled_rgb48(frame, pool, &self.lookup)?;
+            return Ok(true);
+        }
+        let Some(dst) = Packed::for_layout(self.dst.layout) else {
+            return Ok(false);
+        };
         if source.is_none() && !subsampled {
             return Ok(false);
         }
@@ -539,14 +577,23 @@ impl Scaler {
                     } else {
                         let coeff = self.input[i];
                         let base = if paired { 2 * x } else { x };
-                        let channel =
-                            |c| read(base, c) + if paired { read(base + 1, c) } else { 0 };
+                        let channel = |c| {
+                            let first = read(base, c);
+                            if !paired {
+                                return first;
+                            }
+                            let sum = first + read(base + 1, c);
+                            if bits == 16 { (sum + 1) >> 1 } else { sum }
+                        };
+                        // Packed 16-bit readers average each channel before the
+                        // matrix; the 8-bit reader retains the extra bit in the sum.
+                        let extra = u8::from(paired && bits != 16);
                         let bias = if i == 0 { 16i64 } else { 128i64 };
-                        let shift = if bits == 16 { 15 } else { bits + 1 } + u8::from(paired);
+                        let shift = if bits == 16 { 15 } else { bits + 1 } + extra;
                         let sum = coeff[0] * channel(0)
                             + coeff[1] * channel(1)
                             + coeff[2] * channel(2)
-                            + (bias << (bits + 7 + u8::from(paired)));
+                            + (bias << (bits + 7 + extra));
                         ((sum + (1 << (shift - 1))) >> shift) << if bits < 16 { 2 } else { 0 }
                     };
                     *word = (value as u16).to_le_bytes();
@@ -589,6 +636,13 @@ impl Scaler {
             } else {
                 512
             };
+            // yuv2rgba64_full_1_c_template uses unsigned interpolation
+            // coefficients for two chroma rows before its 14-bit shift.
+            let unsigned_chroma = self.packed_output16
+                && !self.half_out
+                && single
+                && chroma.taps == 2
+                && chroma.row(y)[1] != 0;
             let fast = self.packed_mmx
                 && y + 2 < self.dst.height as usize
                 && (self.dst.layout != PixelLayout::RGBA8 || (!single && !two && !self.accurate));
@@ -646,16 +700,21 @@ impl Scaler {
                 };
                 let [g, b, r] = if fast {
                     self.output.gbr_q3(lane(0), lane(1), lane(2))
-                } else if self.half_out {
+                } else if self.half_out && bits == 8 {
                     self.lookup.gbr([read(0), read(1), read(2)])
                 } else {
-                    self.output.gbr([read(0), read(1), read(2)], bits, bias)
+                    self.output
+                        .gbr([read(0), read(1), read(2)], bits, bias, unsigned_chroma)
                 };
                 let a = if self.dst.layout.alpha == AlphaMode::None || src.len() < 4 {
                     (1i64 << bits) - 1
                 } else if fast {
                     (lane(3) >> 3).clamp(0, 255)
-                } else if self.half_out && single && (chroma.taps == 1 || chroma.row(y)[1] == 0) {
+                } else if self.half_out
+                    && bits == 8
+                    && single
+                    && (chroma.taps == 1 || chroma.row(y)[1] == 0)
+                {
                     ((read(3) / 4096 * 255 + 16384) >> 15).clamp(0, 255)
                 } else if bits == 16 {
                     ((read(3) + (1 << 14)) >> 15).clamp(0, 65535)
