@@ -337,6 +337,13 @@ impl Decoder for Pictures {
                 return Err(unsupported("changing packet clock"));
             }
             self.submit(p)?;
+            // One packet contains a complete access unit. Reconstruct its last
+            // slice now, retaining reference pictures for subsequent packets.
+            self.decoder
+                .as_mut()
+                .expect("initialized above")
+                .flush()
+                .map_err(invalid)?;
         } else if !self.draining {
             let decoder = self.decoder.as_mut().expect("initialized above");
             decoder.flush().map_err(invalid)?;
