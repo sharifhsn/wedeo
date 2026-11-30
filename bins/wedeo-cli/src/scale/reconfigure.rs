@@ -47,12 +47,24 @@ impl Program {
                         ..input.color
                     },
                 );
+                let original_layout = input.layout;
                 let packed_output = super::packing::working(step.layout);
                 if let Some(planar) = super::packing::working(input.layout)
                     && (step.layout != input.layout
                         || step.size != (input.width, input.height)
                         || step.input_range != step.output_range)
                 {
+                    let planar = if matches!(input.layout, PixelLayout::YA8 | PixelLayout::YA16LE)
+                        && step.layout.alpha == AlphaMode::None
+                        && step.layout.model != ColorModel::Rgb
+                    {
+                        PixelLayout {
+                            depth: input.layout.depth,
+                            ..PixelLayout::GRAY8
+                        }
+                    } else {
+                        planar
+                    };
                     if input.layout == PixelLayout::XYZ12LE {
                         input.color = wedeo::video_ops::planar::rgb::output_color(
                             input.layout,
@@ -76,9 +88,15 @@ impl Program {
                     &input,
                     &unpacked,
                     false,
+                    matches!(original_layout, PixelLayout::NV12 | PixelLayout::NV21),
                     matches!(
                         step.layout,
-                        PixelLayout::YUYV422 | PixelLayout::UYVY422 | PixelLayout::YA16LE
+                        PixelLayout::YUYV422
+                            | PixelLayout::UYVY422
+                            | PixelLayout::YA16LE
+                            | PixelLayout::YA8
+                            | PixelLayout::NV12
+                            | PixelLayout::NV21
                     )
                     .then_some(step.layout),
                 )? {

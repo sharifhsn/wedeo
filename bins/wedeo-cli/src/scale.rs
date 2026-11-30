@@ -852,6 +852,7 @@ fn operation(
     src: &VideoContract,
     s: &Step,
     gpu: bool,
+    semiplanar_input: bool,
     packed: Option<PixelLayout>,
 ) -> Result<Option<Operation>> {
     let layout = s.layout;
@@ -888,7 +889,7 @@ fn operation(
     {
         ops.src = src.clone();
         ops.dst = dst.clone();
-        Some(Box::new(rgb::Backend {
+        let backend = rgb::Backend {
             kernel: s.flags.kernel,
             accurate: s.flags.accurate,
             bitexact: s.flags.bitexact,
@@ -896,7 +897,12 @@ fn operation(
             input_range: s.input_range,
             input_matrix: s.input_matrix,
             input_location: s.input_location,
-        }))
+        };
+        if semiplanar_input {
+            Some(Box::new(rgb::SemiplanarInput(backend)))
+        } else {
+            Some(Box::new(backend))
+        }
     } else if !gpu
         && PlanarResize::can_convert(src.layout, dst.layout)
         && src.crop == CropRect::ZERO
@@ -968,7 +974,7 @@ pub(crate) fn attach(
             next
         } else if let Some(mode) = s.field {
             builder.add_video_filter("setfield", src.clone(), mode)?
-        } else if let Some((dst, ops, _)) = operation(&src, s, true, None)? {
+        } else if let Some((dst, ops, _)) = operation(&src, s, true, false, None)? {
             src = dst;
             builder.add_sws(ops)?
         } else {

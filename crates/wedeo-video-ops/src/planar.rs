@@ -663,7 +663,20 @@ impl PlanarBackend {
                     });
                     plane.unscaled_depth = None;
                 }
-                plane.dither_input = false;
+                if target == PixelLayout::YA8 {
+                    // The packed YA8 writer uses a full sum with constant rounding.
+                    // Its two-row interpolation is the exception and truncates.
+                    plane.accurate = true;
+                    plane.unscaled_depth = None;
+                    plane.packed_bias = Some(if lum == 2 && chr == 2 { 0 } else { 64 });
+                }
+                if matches!(target, PixelLayout::NV12 | PixelLayout::NV21) {
+                    // The semiplanar output path sums before shifting, including
+                    // luma: it does not select the planar-only MMX vertical filter.
+                    plane.accurate = true;
+                } else {
+                    plane.dither_input = false;
+                }
                 plane.packed_yuyv = truncate && !general;
             }
         }

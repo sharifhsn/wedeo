@@ -128,7 +128,13 @@ pub(super) fn convert(mut frame: VideoFrame, target: PixelLayout) -> Result<Vide
         return convert422(frame, target);
     }
     let unpack = working(frame.layout).is_some();
-    if (unpack && working(frame.layout) != Some(target))
+    let gray_only = matches!(frame.layout, PixelLayout::YA8 | PixelLayout::YA16LE)
+        && target
+            == (PixelLayout {
+                depth: frame.layout.depth,
+                ..PixelLayout::GRAY8
+            });
+    if (unpack && working(frame.layout) != Some(target) && !gray_only)
         || (!unpack && working(target) != Some(frame.layout))
     {
         return Err(bad());
@@ -166,7 +172,7 @@ pub(super) fn convert(mut frame: VideoFrame, target: PixelLayout) -> Result<Vide
         }
     } else if matches!(packed, PixelLayout::YA8 | PixelLayout::YA16LE) {
         if unpack {
-            for i in 0..4 {
+            for i in 0..target.plane_count() {
                 output.push(make_plane(w * bps, h, |y, d| {
                     if i == 1 || i == 2 {
                         if bps == 1 {

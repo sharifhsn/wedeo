@@ -274,6 +274,7 @@ struct Scaler {
     packed_output16: bool,
     lookup: HalfChroma,
     packed_mmx: bool,
+    semiplanar_input: bool,
     accurate: bool,
     sar: Rational,
 }
@@ -290,6 +291,22 @@ fn yuv444(layout: PixelLayout, depth: SampleDepth) -> PixelLayout {
 
 impl SwsBackend for Backend {
     fn compile(&self, ops: &SwsOpList) -> Result<Box<dyn CompiledSws>> {
+        self.compile_input(ops, false)
+    }
+}
+/// RGB conversion after a native NV12/NV21 plane split.
+pub struct SemiplanarInput(pub Backend);
+impl SwsBackend for SemiplanarInput {
+    fn compile(&self, ops: &SwsOpList) -> Result<Box<dyn CompiledSws>> {
+        self.0.compile_input(ops, true)
+    }
+}
+impl Backend {
+    fn compile_input(
+        &self,
+        ops: &SwsOpList,
+        semiplanar_input: bool,
+    ) -> Result<Box<dyn CompiledSws>> {
         let mut src = ops.src.clone();
         let mut dst = ops.dst.clone();
         let input = wide::planar_layout(src.layout);
@@ -300,7 +317,13 @@ impl SwsBackend for Backend {
         if let Some(layout) = output {
             dst.layout = layout;
         }
-        let inner = self.compile_planes(src, dst, input.is_some(), output.is_some())?;
+        let inner = self.compile_planes(
+            src,
+            dst,
+            input.is_some(),
+            output.is_some(),
+            semiplanar_input,
+        )?;
         Ok(wide::wrap(inner, input, output.map(|_| ops.dst.layout)))
     }
 }
@@ -311,6 +334,7 @@ impl Backend {
         dst: VideoContract,
         packed_input16: bool,
         packed_output16: bool,
+        semiplanar_input: bool,
     ) -> Result<Box<dyn CompiledSws>> {
         if !supports(src.layout, dst.layout) {
             return Err(unsupported("unsupported RGB layout"));
@@ -382,6 +406,7 @@ impl Backend {
             accurate: self.accurate,
             half_out,
             packed_output16,
+            semiplanar_input,
             lookup: HalfChroma::new(self.input_matrix, input.color.range == ColorRange::Full)?,
             sar: self.sar,
         }))
@@ -468,7 +493,8 @@ impl Scaler {
             frame.layout,
             PixelLayout::YUV420P | PixelLayout::YUVA420P | PixelLayout::YUV422P
         ) && frame.height.is_multiple_of(2)
-            && !self.accurate;
+            && !self.accurate
+            && !self.semiplanar_input;
         if self.packed_output16 && self.dst.layout == PixelLayout::GBRP16LE && subsampled {
             wide::unscaled_rgb48(frame, pool, &self.lookup)?;
             return Ok(true);
