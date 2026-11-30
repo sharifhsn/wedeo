@@ -1,0 +1,432 @@
+//! Reconstruct a subframe in its native sample domain before canvas composition.
+use super::{Factory, MAX_PIXELS, Rectangle, Subframe, bad, le32};
+use image_webp::WebPDecoder;
+use oxideav_vp8::Vp8DecoderState;
+use std::io::Cursor;
+use wedeo_core::*;
+
+pub(super) fn lossy_color() -> ColorDesc {
+    ColorDesc {
+        range: ColorRange::Limited,
+        matrix: MatrixCoefficients::Bt470bg,
+        ..ColorDesc::UNSPECIFIED
+    }
+}
+
+// Decode a single VP8L payload using the Rust library's still reader. The
+// animation reader would apply a different canvas and alpha rounding policy.
+fn lossless(payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
+    if payload.len() < 5 || payload[0] != 0x2f {
+        return Err(bad("invalid VP8L header"));
+    }
+    let dims = le32(&payload[1..]);
+    if (dims & 0x3fff) + 1 != w || ((dims >> 14) & 0x3fff) + 1 != h {
+        return Err(bad("VP8L rectangle dimensions disagree"));
+    }
+    let pad = payload.len() & 1;
+    let mut file = Vec::with_capacity(20 + payload.len() + pad);
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&((12 + payload.len() + pad) as u32).to_le_bytes());
+    file.extend_from_slice(b"WEBPVP8L");
+    file.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    file.extend_from_slice(payload);
+    // The alpha-used flag is only a hint. Request all four components.
+    file[24] |= 0x10;
+    if pad != 0 {
+        file.push(0);
+    }
+    let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(bad)?;
+    if decoder.dimensions() != (w as u32, h as u32)
+        || decoder.is_animated()
+        || decoder.output_buffer_size() != Some(w * h * 4)
+    {
+        return Err(bad("unexpected VP8L raster"));
+    }
+    let mut out = vec![0; w * h * 4];
+    decoder.read_image(&mut out).map_err(bad)?;
+    Ok(out)
+}
+fn alpha(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
+    let (&control, bytes) = data.split_first().ok_or_else(|| bad("empty ALPH"))?;
+    let mut samples = match control & 3 {
+        0 if bytes.len() == w * h => bytes.to_vec(),
+        1 => {
+            let bits = ((w - 1) | ((h - 1) << 14) | (1 << 28)) as u32;
+            let mut wrapped = vec![0x2f];
+            wrapped.extend_from_slice(&bits.to_le_bytes());
+            wrapped.extend_from_slice(bytes);
+            lossless(&wrapped, w, h)?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| p[1])
+                .collect()
+        }
+        _ => return Err(bad("invalid WebP alpha compression or length")),
+    };
+    let filter = (control >> 2) & 3;
+    if filter != 0 {
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let pred = match (x, y, filter) {
+                    (0, 0, _) => 0,
+                    (0, _, _) => samples[i - w],
+                    (_, 0, _) | (_, _, 1) => samples[i - 1],
+                    (_, _, 2) => samples[i - w],
+                    _ => (i32::from(samples[i - 1]) + i32::from(samples[i - w])
+                        - i32::from(samples[i - w - 1]))
+                    .clamp(0, 255) as u8,
+                };
+                samples[i] = samples[i].wrapping_add(pred);
+            }
+        }
+    }
+    Ok(samples)
+}
+
+struct Raster {
+    w: usize,
+    h: usize,
+    layout: PixelLayout,
+    planes: Vec<Vec<u8>>,
+}
+impl Raster {
+    fn blank(w: usize, h: usize, layout: PixelLayout) -> Self {
+        let planes = (0..layout.plane_count())
+            .map(|i| {
+                let (stride, rows) = layout.plane_dims(w as u32, h as u32, i).unwrap();
+                let value = if layout == PixelLayout::ARGB8 {
+                    0
+                } else {
+                    [16, 128, 128, 0][i]
+                };
+                vec![value; stride * rows]
+            })
+            .collect();
+        Self {
+            w,
+            h,
+            layout,
+            planes,
+        }
+    }
+    fn decode(s: &Subframe<'_>, r: Rectangle) -> Result<Self> {
+        let (w, h) = (r.w, r.h);
+        if s.lossless {
+            let mut rgba = lossless(s.data, w, h)?;
+            for pixel in rgba.as_chunks_mut::<4>().0 {
+                pixel.rotate_right(1);
+            }
+            return Ok(Self {
+                w,
+                h,
+                layout: PixelLayout::ARGB8,
+                planes: vec![rgba],
+            });
+        }
+        if s.data.len() < 10 || s.data[0] & 1 != 0 || s.data[3..6] != [0x9d, 0x01, 0x2a] {
+            return Err(bad("WebP requires a VP8 key picture"));
+        }
+        let dims = |i| usize::from(u16::from_le_bytes([s.data[i], s.data[i + 1]]) & 0x3fff);
+        if (dims(6), dims(8)) != (w, h) {
+            return Err(bad("VP8 dimensions disagree with ANMF"));
+        }
+        let f = Vp8DecoderState::new()
+            .with_max_pixels_per_frame(MAX_PIXELS)
+            .decode_frame(s.data)
+            .map_err(bad)?;
+        let cw = w.div_ceil(2);
+        let ch = h.div_ceil(2);
+        if f.y.len() != w * h || f.u.len() != cw * ch || f.v.len() != cw * ch {
+            return Err(bad("invalid VP8 image planes"));
+        }
+        let a = match s.alpha {
+            Some(data) => alpha(data, w, h)?,
+            None => vec![255; w * h],
+        };
+        Ok(Self {
+            w,
+            h,
+            layout: PixelLayout::YUVA420P,
+            planes: vec![f.y, f.u, f.v, a],
+        })
+    }
+    fn to_argb(&self) -> Self {
+        let mut pixels = Vec::with_capacity(self.w * self.h * 4);
+        let cw = self.w.div_ceil(2);
+        for y in 0..self.h {
+            for x in 0..self.w {
+                let i = y * self.w + x;
+                let ci = (y / 2) * cw + x / 2;
+                let l = (i32::from(self.planes[0][i]) - 16) * 1192;
+                let u = i32::from(self.planes[1][ci]) - 128;
+                let v = i32::from(self.planes[2][ci]) - 128;
+                let channel = |delta: i32| ((l + delta + 512) >> 10).clamp(0, 255) as u8;
+                pixels.extend_from_slice(&[
+                    self.planes[3][i],
+                    channel(1634 * v),
+                    channel(-401 * u - 832 * v),
+                    channel(2066 * u),
+                ]);
+            }
+        }
+        Self {
+            w: self.w,
+            h: self.h,
+            layout: PixelLayout::ARGB8,
+            planes: vec![pixels],
+        }
+    }
+    fn clear(&mut self, r: Rectangle) {
+        for (i, plane) in self.planes.iter_mut().enumerate() {
+            let (sx, bpp, value) = if self.layout == PixelLayout::ARGB8 {
+                (1, 4, 0)
+            } else {
+                (
+                    if i == 1 || i == 2 { 2 } else { 1 },
+                    1,
+                    [16, 128, 128, 0][i],
+                )
+            };
+            let stride = self.w.div_ceil(sx) * bpp;
+            for y in r.y / sx..r.y / sx + r.h.div_ceil(sx) {
+                let at = y * stride + r.x / sx * bpp;
+                plane[at..at + r.w.div_ceil(sx) * bpp].fill(value);
+            }
+        }
+    }
+    fn draw(&mut self, r: Rectangle, src: &Raster, replace: bool) {
+        if self.layout == PixelLayout::ARGB8 {
+            for y in 0..r.h {
+                let at = ((r.y + y) * self.w + r.x) * 4;
+                let dst = &mut self.planes[0][at..at + r.w * 4];
+                let line = &src.planes[0][y * r.w * 4..(y + 1) * r.w * 4];
+                if replace {
+                    dst.copy_from_slice(line);
+                    continue;
+                }
+                for (d, s) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(line.as_chunks::<4>().0)
+                {
+                    match s[0] {
+                        0 => {}
+                        255 => *d = *s,
+                        fa => {
+                            let mix = Blend::new(fa, d[0]);
+                            for i in 1..4 {
+                                d[i] = mix.sample(s[i], d[i]);
+                            }
+                            d[0] = mix.alpha;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        // Chroma uses the ceiling mean alpha in its 2x2 tile, including
+        // single-row/column edges. Read destination alpha before overwriting it.
+        for cy in 0..r.h.div_ceil(2) {
+            for cx in 0..r.w.div_ceil(2) {
+                let si = cy * r.w.div_ceil(2) + cx;
+                let di = (r.y / 2 + cy) * self.w.div_ceil(2) + r.x / 2 + cx;
+                let mut fg = 0;
+                let mut bg = 0;
+                let mut count = 0;
+                if !replace {
+                    for y in cy * 2..(cy * 2 + 2).min(r.h) {
+                        for x in cx * 2..(cx * 2 + 2).min(r.w) {
+                            fg += u32::from(src.planes[3][y * r.w + x]);
+                            bg += u32::from(self.planes[3][(r.y + y) * self.w + r.x + x]);
+                            count += 1;
+                        }
+                    }
+                }
+                for i in [1, 2] {
+                    let d = &mut self.planes[i][di];
+                    let s = src.planes[i][si];
+                    if replace || fg == 255 * count {
+                        *d = s;
+                    } else if fg != 0 {
+                        *d = Blend::new(fg.div_ceil(count) as u8, bg.div_ceil(count) as u8)
+                            .sample(s, *d);
+                    }
+                }
+            }
+        }
+        for y in 0..r.h {
+            for x in 0..r.w {
+                let si = y * r.w + x;
+                let di = (r.y + y) * self.w + r.x + x;
+                let fa = src.planes[3][si];
+                if replace || fa == 255 {
+                    self.planes[0][di] = src.planes[0][si];
+                    self.planes[3][di] = fa;
+                } else if fa != 0 {
+                    let mix = Blend::new(fa, self.planes[3][di]);
+                    self.planes[0][di] = mix.sample(src.planes[0][si], self.planes[0][di]);
+                    self.planes[3][di] = mix.alpha;
+                }
+            }
+        }
+    }
+}
+struct Blend {
+    fg: u32,
+    bg: u32,
+    alpha: u8,
+    scale: u32,
+}
+impl Blend {
+    fn new(fg: u8, bg: u8) -> Self {
+        let fg = u32::from(fg);
+        let bg = u32::from(bg) * (256 - fg) >> 8;
+        let a = fg + bg;
+        Self {
+            fg,
+            bg,
+            alpha: a as u8,
+            scale: (1 << 24) / a,
+        }
+    }
+    fn sample(&self, f: u8, b: u8) -> u8 {
+        ((u32::from(f) * self.fg + u32::from(b) * self.bg) * self.scale >> 24) as u8
+    }
+}
+
+struct Pictures {
+    w: usize,
+    h: usize,
+    canvas: Option<Raster>,
+    previous: Option<Rectangle>,
+    color: ColorDesc,
+    ready: Option<VideoFrame>,
+    drained: bool,
+    health: StreamHealth,
+}
+impl DecoderFactory for Factory {
+    fn descriptor(&self) -> &DecoderDescriptor {
+        &DecoderDescriptor {
+            codec_id: CodecId::WebpAnim,
+            name: "webp_anim",
+            long_name: "Animated WebP (Rust VP8 and VP8L)",
+            media_type: MediaType::Video,
+        }
+    }
+    fn open(&self, t: &TrackDescriptor, _: CodecContext) -> Result<Box<dyn Decoder>> {
+        let v = t
+            .params
+            .video()
+            .ok_or_else(|| bad("missing WebP video parameters"))?;
+        if v.width == 0 || v.height == 0 || u64::from(v.width) * u64::from(v.height) > MAX_PIXELS {
+            return Err(bad("invalid WebP canvas"));
+        }
+        Ok(Box::new(Pictures {
+            w: v.width as usize,
+            h: v.height as usize,
+            canvas: None,
+            previous: None,
+            color: ColorDesc::UNSPECIFIED,
+            ready: None,
+            drained: false,
+            health: StreamHealth::new(),
+        }))
+    }
+}
+impl Pictures {
+    fn render(&mut self, p: &Packet) -> Result<VideoFrame> {
+        let b = p.data.data();
+        let r = Rectangle::parse(b, self.w, self.h)?;
+        let s = Subframe::parse(&b[16..])?;
+        let tile = Raster::decode(&s, r)?;
+        let key = p.flags.contains(PacketFlags::KEY);
+        let replace = r.flags & 2 != 0 || !s.lossless && s.alpha.is_none();
+        if key || r.flags & 2 != 0 && (r.x, r.y, r.w, r.h) == (0, 0, self.w, self.h) {
+            self.canvas = None;
+        }
+        let canvas = if let Some(c) = self.canvas.as_mut() {
+            if c.layout != PixelLayout::ARGB8 && tile.layout == PixelLayout::ARGB8 {
+                *c = c.to_argb();
+            }
+            if let Some(prev) = self.previous.filter(|v| v.flags & 1 != 0) {
+                c.clear(prev);
+            }
+            c
+        } else {
+            self.canvas
+                .insert(Raster::blank(self.w, self.h, tile.layout))
+        };
+        if canvas.layout == PixelLayout::ARGB8 && tile.layout != canvas.layout {
+            canvas.draw(r, &tile.to_argb(), replace);
+        } else {
+            canvas.draw(r, &tile, replace);
+        }
+        self.previous = Some(r);
+        if !s.lossless {
+            self.color = lossy_color();
+        }
+        let planes = canvas
+            .planes
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let (w, h) = canvas
+                    .layout
+                    .plane_dims(self.w as u32, self.h as u32, i)
+                    .unwrap();
+                BorderedPlane::from_buffer(Buffer::from_slice(b), 0, w as isize, w, h)
+            })
+            .collect();
+        let mut out = VideoFrame::from_planes(self.w as u32, self.h as u32, canvas.layout, planes);
+        out.pts = p.pts;
+        out.pkt_dts = p.dts;
+        out.time_base = p.time_base;
+        out.duration = p.duration;
+        out.color = self.color;
+        out.picture_type = if key {
+            out.flags.insert(FrameFlags::KEY);
+            PictureType::I
+        } else {
+            PictureType::P
+        };
+        Ok(out)
+    }
+}
+impl Decoder for Pictures {
+    fn send_packet(&mut self, p: Option<&Packet>) -> Result<SendStatus> {
+        if self.ready.is_some() {
+            return Ok(SendStatus::Full);
+        }
+        if let Some(p) = p {
+            if self.drained {
+                return Err(bad("WebP packet after EOS"));
+            }
+            self.ready = Some(self.render(p)?);
+        } else {
+            self.drained = true;
+        }
+        Ok(SendStatus::Accepted)
+    }
+    fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
+        Ok(if let Some(f) = self.ready.take() {
+            RecvStatus::Ready(MediaUnit::Video(f))
+        } else if self.drained {
+            RecvStatus::Eof
+        } else {
+            RecvStatus::NeedMore
+        })
+    }
+    fn flush(&mut self) {
+        self.ready = None;
+        self.canvas = None;
+        self.previous = None;
+        self.color = ColorDesc::UNSPECIFIED;
+        self.drained = false;
+    }
+    fn health(&self) -> &StreamHealth {
+        &self.health
+    }
+}

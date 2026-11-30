@@ -2950,6 +2950,7 @@ version = "0.3.1"
 dependencies = [
  "crc32fast",
  "gif",
+ "image-webp",
  "openjp2",
  "oxideav-core",
  "oxideav-ffv1",

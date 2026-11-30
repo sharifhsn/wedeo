@@ -15,6 +15,8 @@ mod gif_movie;
 pub mod jpeg2000;
 #[cfg(feature = "png")]
 mod png;
+#[cfg(feature = "webp-animation")]
+mod webp_anim;
 #[cfg(feature = "png")]
 pub use png::{create_apng_muxer, write_rgba8_png};
 #[cfg(feature = "ffv1-decode")]
@@ -295,6 +297,8 @@ pub fn native_registry() -> Registry {
     png::register(&mut reg);
     #[cfg(feature = "gif")]
     gif_movie::register(&mut reg);
+    #[cfg(feature = "webp-animation")]
+    webp_anim::register(&mut reg);
 
     raw_video::register(&mut reg);
     // Native container formats first (highest probe priority).
