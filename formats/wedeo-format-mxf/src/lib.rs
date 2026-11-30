@@ -14,8 +14,14 @@ fn ioerr(e: io::Error) -> Error {
 pub fn register(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(Factory));
 }
+// Veloce reads index keys through its own 64 KiB window. Buffering that
+// window again reads past requested payloads at every noncontiguous offset.
+struct Positioned {
+    input: Box<dyn ByteSource>,
+    pos: Option<u64>,
+}
 struct Source {
-    io: RefCell<BufByteSource>,
+    io: RefCell<Positioned>,
     len: u64,
 }
 impl Source {
@@ -43,7 +49,10 @@ impl Source {
             }
         };
         Ok(Self {
-            io: RefCell::new(BufByteSource::new(src)),
+            io: RefCell::new(Positioned {
+                input: src,
+                pos: None,
+            }),
             len,
         })
     }
@@ -65,13 +74,31 @@ impl Source {
         .map_err(ioerr)?;
         Ok(buffer)
     }
-    // FFmpeg reports the KLV key position for frame wrapping and the essence
-    // byte position for clip wrapping. BER lengths are variable-width.
-    fn key_position(&self, offset: u64, size: u64) -> Result<u64> {
-        let n = offset.min(25) as usize;
-        let mut buf = [0u8; 25];
-        self.read_at(offset - n as u64, &mut buf[..n])
+    fn packet(&self, row: Row) -> Result<(u64, Buffer)> {
+        if !row.frame_klv {
+            return Ok((row.offset, self.buffer(row.offset, row.len)?));
+        }
+        if row.len > 256 * 1024 * 1024 {
+            return Err(bad("MXF picture exceeds packet limit"));
+        }
+        // Read the variable-length KLV header together with its payload. The
+        // logical packet still starts on the allocation's next 64-byte boundary.
+        let n = row.offset.min(25) as usize;
+        let mut full = Buffer::new(64 + row.len);
+        let bytes = full
+            .try_data_mut()
+            .ok_or_else(|| bad("missing CPU packet buffer"))?;
+        self.read_at(row.offset - n as u64, &mut bytes[64 - n..])
             .map_err(ioerr)?;
+        let pos = Self::key_position(&bytes[64 - n..64], row.offset, row.len as u64)?;
+        let data = full
+            .subslice(64..64 + row.len)
+            .ok_or_else(|| bad("invalid packet extent"))?;
+        Ok((pos, data))
+    }
+    // FFmpeg reports the KLV key for frame wrapping and data offsets for clip wrapping.
+    fn key_position(buf: &[u8], offset: u64, size: u64) -> Result<u64> {
+        let n = buf.len();
         for i in 0..n.saturating_sub(16) {
             let k = &buf[i..n];
             if !k.starts_with(&[6, 14, 43, 52]) {
@@ -108,10 +135,13 @@ impl mxf::ByteSource for Source {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
         let mut io = self.io.borrow_mut();
-        if io.tell() != offset {
-            io.seek_abs(offset)?;
+        if io.pos != Some(offset) {
+            io.input.seek(SeekFrom::Start(offset))?;
         }
-        io.read_exact(b)
+        io.pos = None;
+        io.input.read_exact(b)?;
+        io.pos = Some(offset + b.len() as u64);
+        Ok(())
     }
 }
 struct Factory;
@@ -464,12 +494,7 @@ impl Demuxer for Movie {
         else {
             return Ok(RecvStatus::Eof);
         };
-        let pos = if row.frame_klv {
-            self.source.key_position(row.offset, row.len as u64)?
-        } else {
-            row.offset
-        };
-        let bytes = self.source.buffer(row.offset, row.len)?;
+        let (pos, bytes) = self.source.packet(row)?;
         let desc = &self.header.tracks[i];
         let mut p = Packet::new(bytes, desc.id, desc.time_base);
         p.pts = Timestamp::new(row.pts);
