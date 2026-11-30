@@ -2629,6 +2629,13 @@ fn build_transcode_graph(
                         let ff_window = ffmpeg_output_clip || trim_clip.is_none();
                         clipped_copy |= ff_window;
                         remap.clip_copy(clip, &mut out_track, ff_window, src.format, &out_fmt, req);
+                    } else if out_fmt == "ivf" && req.ffmpeg_input_clock.is_some() {
+                        remap.unclipped_clock = Some(CopyMuxClock {
+                            last_output: Timestamp::NONE,
+                            mux_time_base: out_track.time_base,
+                            allow_equal_dts: false,
+                            exit_on_error: req.pcm_errors.is_some_and(|e| e.exit_on_error),
+                        });
                     }
                     let n_remap = builder.add_node(Box::new(remap));
                     builder.connect(source_node, source_port, n_remap, 0)?;
@@ -2642,6 +2649,17 @@ fn build_transcode_graph(
                 let vp = in_track.params.video().ok_or_else(|| {
                     Error::internal("transcode", "video track missing VideoStreamParams")
                 })?;
+                let initial;
+                let vp = if let Some((width, height)) = vp.first_picture_size {
+                    initial = VideoStreamParams {
+                        width,
+                        height,
+                        ..vp.clone()
+                    };
+                    &initial
+                } else {
+                    vp
+                };
                 let dec_factory = reg.find_decoder(in_track.codec_id).ok_or_else(|| {
                     Error::not_found(
                         "transcode",
@@ -2912,6 +2930,15 @@ fn build_transcode_graph(
                     cur_contract,
                     &steps,
                     req.prefer_gpu,
+                    crate::scale::Request {
+                        expression: filter.map(str::to_owned),
+                        size: req.size,
+                        flags: output_option("sws_flags").map(str::to_owned),
+                        range: output_option("color_range")
+                            .or((out_codec_id == CodecId::Mjpeg).then_some("full"))
+                            .map(str::to_owned),
+                        strict: req.strict,
+                    },
                 )?;
                 let contract = PortContract::Video(enc_contract);
                 let n_enc =
@@ -5042,6 +5069,10 @@ struct CopyWindow {
     reorder: Vec<Option<i64>>,
     decoder_delay: i64,
     ended: bool,
+    mux_clock: CopyMuxClock,
+}
+
+struct CopyMuxClock {
     last_output: Timestamp,
     mux_time_base: Rational,
     allow_equal_dts: bool,
@@ -5105,9 +5136,21 @@ impl CopyWindow {
         };
         pkt.pts = Timestamp::new(pts.saturating_sub(origin));
         pkt.dts = Timestamp::new(dts.saturating_sub(origin));
+        self.mux_clock.apply(pkt)?;
+        Ok(true)
+    }
+}
+
+impl CopyMuxClock {
+    fn apply(&mut self, pkt: &mut Packet) -> Result<()> {
         // Replayed edit preroll may run backwards. ffmpeg_mux advances
         // nonmonotonic DTS by one output tick after making the cut.
-        let mux_dts = pkt.dts.rescale(tb, self.mux_time_base, Rounding::NearInf);
+        let dts = if pkt.dts.is_known() { pkt.dts } else { pkt.pts };
+        if !dts.is_known() {
+            return Ok(());
+        }
+        let tb = pkt.time_base;
+        let mux_dts = dts.rescale(tb, self.mux_time_base, Rounding::NearInf);
         if let Some(last) = self.last_output.get()
             && (mux_dts.raw() < last || !self.allow_equal_dts && mux_dts.raw() == last)
         {
@@ -5136,7 +5179,7 @@ impl CopyWindow {
         } else {
             self.last_output = mux_dts;
         }
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -5152,6 +5195,7 @@ struct PacketTransformNode {
     sent_packets: u64,
     trim: Option<(wedeo::graph::ClipRange, bool)>,
     output_window: Option<CopyWindow>,
+    unclipped_clock: Option<CopyMuxClock>,
     wait_for_keyframe: bool,
     seen_keyframe: bool,
     /// Compressed packets since the most recent keyframe before `clip.start`,
@@ -5178,6 +5222,7 @@ impl PacketTransformNode {
             sent_packets: 0,
             trim: None,
             output_window: None,
+            unclipped_clock: None,
             wait_for_keyframe: false,
             seen_keyframe: false,
             pre_gop: Vec::new(),
@@ -5231,19 +5276,23 @@ impl PacketTransformNode {
                 next_dts: Timestamp::NONE,
                 reorder: vec![None; reorder],
                 decoder_delay,
-                last_output: Timestamp::NONE,
-                allow_equal_dts: matches!(output_format, "mkv" | "matroska" | "webm"),
-                mux_time_base: if matches!(output_format, "mkv" | "matroska" | "webm") {
-                    Rational::new(1, 1000)
-                } else {
-                    track
-                        .params
-                        .audio()
-                        .filter(|a| a.sample_rate != 0 && matches!(output_format, "mov" | "mp4"))
-                        .map_or(track.time_base, |a| Rational::new(1, a.sample_rate as i32))
+                mux_clock: CopyMuxClock {
+                    last_output: Timestamp::NONE,
+                    allow_equal_dts: matches!(output_format, "mkv" | "matroska" | "webm"),
+                    mux_time_base: if matches!(output_format, "mkv" | "matroska" | "webm") {
+                        Rational::new(1, 1000)
+                    } else {
+                        track
+                            .params
+                            .audio()
+                            .filter(|a| {
+                                a.sample_rate != 0 && matches!(output_format, "mov" | "mp4")
+                            })
+                            .map_or(track.time_base, |a| Rational::new(1, a.sample_rate as i32))
+                    },
+                    exit_on_error: matches!(output_format, "mov" | "mp4")
+                        && req.pcm_errors.is_some_and(|e| e.exit_on_error),
                 },
-                exit_on_error: matches!(output_format, "mov" | "mp4")
-                    && req.pcm_errors.is_some_and(|e| e.exit_on_error),
                 ended: false,
             });
             // The selected packets now carry presentation timestamps. The
@@ -5334,6 +5383,9 @@ impl GraphNode for PacketTransformNode {
                     tags.apply(header)?;
                 }
             }
+        }
+        if let Some(clock) = &mut self.unclipped_clock {
+            clock.apply(&mut pkt)?;
         }
         if let Some(window) = &mut self.output_window {
             if !window.select(&mut pkt, self.sent_packets > 0)? {

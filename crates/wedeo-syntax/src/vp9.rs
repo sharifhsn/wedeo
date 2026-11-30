@@ -124,6 +124,11 @@ pub fn refine_video_params(video: &mut VideoStreamParams, frame: &[u8]) {
     if let Ok(h) = parse_frame_header(frame)
         && let Some(layout) = h.pixel_layout
     {
+        if let Some((width, height)) = h.width.zip(h.height) {
+            // VP9 coded geometry is also used for packet-copy stream headers.
+            video.width = width;
+            video.height = height;
+        }
         video.layout = layout;
         if video.color == ColorDesc::UNSPECIFIED {
             video.color = h.color;

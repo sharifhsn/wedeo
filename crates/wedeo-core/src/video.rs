@@ -1069,6 +1069,9 @@ bitflags! {
 /// VFR-native: `avg_frame_rate` is advisory metadata only, never used to compute PTS.
 #[derive(Debug, Clone)]
 pub struct VideoStreamParams {
+    /// First coded picture size, if it differs from the container's declaration.
+    /// Packet copy preserves the declaration; encoders negotiate from the picture.
+    pub first_picture_size: Option<(u32, u32)>,
     pub width: u32,
     pub height: u32,
     pub layout: PixelLayout,
@@ -1084,6 +1087,7 @@ pub struct VideoStreamParams {
 impl VideoStreamParams {
     pub fn new(width: u32, height: u32, layout: PixelLayout) -> Self {
         Self {
+            first_picture_size: None,
             width,
             height,
             layout,

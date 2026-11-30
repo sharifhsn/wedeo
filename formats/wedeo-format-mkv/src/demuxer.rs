@@ -187,10 +187,13 @@ impl MkvDemuxer {
             self.index_probed_keyframe(&packet);
             let desc = &mut self.header.tracks[packet.track_id.0 as usize];
             if desc.packet_presence != Some(true)
-                && desc.codec_id == CodecId::Vp9
                 && let StreamParams::Video(v) = &mut desc.params
             {
-                wedeo_syntax::vp9::refine_video_params(v, packet.data.data());
+                match desc.codec_id {
+                    CodecId::Vp8 => wedeo_syntax::vp8::refine_video_params(v, packet.data.data()),
+                    CodecId::Vp9 => wedeo_syntax::vp9::refine_video_params(v, packet.data.data()),
+                    _ => {}
+                }
             }
             #[cfg(feature = "ffv1")]
             if desc.packet_presence != Some(true)

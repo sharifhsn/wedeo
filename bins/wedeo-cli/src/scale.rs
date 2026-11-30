@@ -619,8 +619,8 @@ enum FieldMode {
     Top,
     Progressive,
 }
-impl wedeo::graph::VideoFilter for FieldMode {
-    fn process(&mut self, mut frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+impl FieldMode {
+    fn apply(self, frame: &mut VideoFrame) {
         frame
             .flags
             .set(FrameFlags::INTERLACED, !matches!(self, Self::Progressive));
@@ -629,8 +629,103 @@ impl wedeo::graph::VideoFilter for FieldMode {
                 .flags
                 .set(FrameFlags::TOP_FIELD_FIRST, matches!(self, Self::Top));
         }
+    }
+}
+impl wedeo::graph::VideoFilter for FieldMode {
+    fn process(&mut self, mut frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+        self.apply(&mut frame);
         Ok(Some(frame))
     }
+}
+
+mod reconfigure;
+pub(crate) use reconfigure::Request;
+
+type Operation = (
+    VideoContract,
+    SwsOpList,
+    Option<Box<dyn wedeo::video_ops::SwsBackend>>,
+);
+
+fn operation(src: &VideoContract, s: &Step, gpu: bool) -> Result<Option<Operation>> {
+    let layout = s.layout;
+    let mut color = src.color;
+    color.chroma_location = s.output_location;
+    color.range = s.output_range;
+    color.matrix = s.output_matrix;
+    let dst = VideoContract::new(s.size.0, s.size.1, layout)
+        .with_color(rgb::output_color(src.layout, layout, color));
+    if *src == dst && s.input_location == s.output_location && s.input_range == s.output_range {
+        return Ok(None);
+    }
+    let opts = SwsOptions {
+        scaler: s.flags.kernel.generic().unwrap_or(SwsScaler::Bicubic),
+        ..Default::default()
+    };
+    let mut ops = SwsOpList::build(src, &dst, opts)?;
+    if s.interl != 0
+        && (gpu
+            || !PlanarResize::can_convert(src.layout, dst.layout)
+            || src.crop != CropRect::ZERO
+            || src.display_matrix != IDENTITY_DISPLAY_MATRIX)
+    {
+        return Err(Error::unsupported(
+            "scale",
+            "field scaling requires planar CPU input and output without an unapplied display transform",
+        ));
+    }
+    let backend: Option<Box<dyn wedeo::video_ops::SwsBackend>> = if s.interl == 0
+        && !gpu
+        && rgb::supports(src.layout, dst.layout)
+        && src.crop == CropRect::ZERO
+        && src.display_matrix == IDENTITY_DISPLAY_MATRIX
+    {
+        ops.src = src.clone();
+        ops.dst = dst.clone();
+        Some(Box::new(rgb::Backend {
+            kernel: s.flags.kernel,
+            accurate: s.flags.accurate,
+            bitexact: s.flags.bitexact,
+            sar: s.sar,
+            input_range: s.input_range,
+            input_matrix: s.input_matrix,
+            input_location: s.input_location,
+        }))
+    } else if !gpu
+        && PlanarResize::can_convert(src.layout, dst.layout)
+        && src.crop == CropRect::ZERO
+        && src.display_matrix == IDENTITY_DISPLAY_MATRIX
+    {
+        // Keep the original chroma-location tags: legacy swscale interprets
+        // unspecified siting as centered for a plane-only conversion.
+        ops.src = src.clone();
+        ops.dst = dst.clone();
+        let backend = PlanarBackend {
+            kernel: s.flags.kernel,
+            input_location: s.input_location,
+            input_range: s.input_range,
+            sar: s.sar,
+            accurate: s.flags.accurate,
+            bitexact: s.flags.bitexact,
+        };
+        if s.interl == 0 {
+            Some(Box::new(backend))
+        } else {
+            Some(Box::new(wedeo::video_ops::planar::FieldBackend {
+                planar: backend,
+                force: s.interl == 1,
+            }))
+        }
+    } else {
+        if s.flags.kernel.generic().is_none() {
+            return Err(Error::unsupported(
+                "scale",
+                "this kernel requires planar CPU input and output",
+            ));
+        }
+        None
+    };
+    Ok(Some((dst, ops, backend)))
 }
 
 pub(crate) fn attach(
@@ -639,100 +734,32 @@ pub(crate) fn attach(
     mut src: VideoContract,
     steps: &[Step],
     gpu: bool,
+    request: Request,
 ) -> Result<NodeId> {
-    for s in steps {
-        if let Some(mode) = s.field {
-            let next = builder.add_video_filter("setfield", src.clone(), mode)?;
-            builder.connect(node, 0, next, 0)?;
-            node = next;
-            continue;
-        }
-        let layout = s.layout;
-        let mut color = src.color;
-        color.chroma_location = s.output_location;
-        color.range = s.output_range;
-        color.matrix = s.output_matrix;
-        let dst = VideoContract::new(s.size.0, s.size.1, layout)
-            .with_color(rgb::output_color(src.layout, layout, color));
-        if src == dst && s.input_location == s.output_location && s.input_range == s.output_range {
-            continue;
-        }
-        let opts = SwsOptions {
-            scaler: s.flags.kernel.generic().unwrap_or(SwsScaler::Bicubic),
-            ..Default::default()
-        };
-        let mut ops = SwsOpList::build(&src, &dst, opts)?;
-        if s.interl != 0
-            && (gpu
-                || !PlanarResize::can_convert(src.layout, dst.layout)
-                || src.crop != CropRect::ZERO
-                || src.display_matrix != IDENTITY_DISPLAY_MATRIX)
-        {
-            return Err(Error::unsupported(
-                "scale",
-                "field scaling requires planar CPU input and output without an unapplied display transform",
-            ));
-        }
-        let next = if s.interl == 0
-            && !gpu
-            && rgb::supports(src.layout, dst.layout)
-            && src.crop == CropRect::ZERO
-            && src.display_matrix == IDENTITY_DISPLAY_MATRIX
-        {
-            ops.src = src.clone();
-            ops.dst = dst.clone();
-            builder.add_sws_with_backend(
-                ops,
-                &rgb::Backend {
-                    kernel: s.flags.kernel,
-                    accurate: s.flags.accurate,
-                    bitexact: s.flags.bitexact,
-                    sar: s.sar,
-                    input_range: s.input_range,
-                    input_matrix: s.input_matrix,
-                    input_location: s.input_location,
-                },
-            )?
-        } else if !gpu
-            && PlanarResize::can_convert(src.layout, dst.layout)
-            && src.crop == CropRect::ZERO
-            && src.display_matrix == IDENTITY_DISPLAY_MATRIX
-        {
-            // Keep the original chroma-location tags: legacy swscale interprets
-            // unspecified siting as centered for a plane-only conversion.
-            ops.src = src.clone();
-            ops.dst = dst.clone();
-            let backend = PlanarBackend {
-                kernel: s.flags.kernel,
-                input_location: s.input_location,
-                input_range: s.input_range,
-                sar: s.sar,
-                accurate: s.flags.accurate,
-                bitexact: s.flags.bitexact,
-            };
-            if s.interl == 0 {
-                builder.add_sws_with_backend(ops, &backend)?
-            } else {
-                builder.add_sws_with_backend(
-                    ops,
-                    &wedeo::video_ops::planar::FieldBackend {
-                        planar: backend,
-                        force: s.interl == 1,
-                    },
-                )?
-            }
+    if !gpu {
+        let filter = reconfigure::CpuChain::new(src.clone(), steps, request)?;
+        let name = if !wedeo::graph::VideoFilter::scaling_operations(&filter).is_empty() {
+            "sws_op_list"
+        } else if steps.iter().any(|s| s.field.is_some()) {
+            "setfield"
         } else {
-            if s.flags.kernel.generic().is_none() {
-                return Err(Error::unsupported(
-                    "scale",
-                    "this kernel requires planar CPU input and output",
-                ));
-            }
+            "video_geometry"
+        };
+        let next = builder.add_video_filter(name, src, filter)?;
+        builder.connect(node, 0, next, 0)?;
+        return Ok(next);
+    }
+    for s in steps {
+        let next = if let Some(mode) = s.field {
+            builder.add_video_filter("setfield", src.clone(), mode)?
+        } else if let Some((dst, ops, _)) = operation(&src, s, true)? {
+            src = dst;
             builder.add_sws(ops)?
+        } else {
+            continue;
         };
         builder.connect(node, 0, next, 0)?;
         node = next;
-        src = dst;
     }
     Ok(node)
 }

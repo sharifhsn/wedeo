@@ -90,6 +90,10 @@ pub struct RunReport {
 
 /// Core synchronous node execution contract in a flat-indexed media DAG.
 pub trait GraphNode: Send {
+    fn scaling_operations(&self) -> &[SwsOpList] {
+        &[]
+    }
+
     fn name(&self) -> &str;
     fn input_contracts(&self) -> &[PortContract];
     fn output_contracts(&self) -> &[PortContract];
@@ -717,6 +721,10 @@ impl SwsNode {
 }
 
 impl GraphNode for SwsNode {
+    fn scaling_operations(&self) -> &[SwsOpList] {
+        std::slice::from_ref(self.ops())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1114,6 +1122,10 @@ impl<F: VideoFilter + 'static> VideoFilterNode<F> {
 }
 
 impl<F: VideoFilter + 'static> GraphNode for VideoFilterNode<F> {
+    fn scaling_operations(&self) -> &[SwsOpList] {
+        self.filter.scaling_operations()
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -1930,17 +1942,18 @@ impl GraphBuilder {
         // automatically negotiated bridge, including its place in the plan.
         let mut scale_inputs = vec![None; self.nodes.len()];
         for edge in &original_edges {
-            if self.nodes[edge.to_node.index()].as_any().is::<SwsNode>() {
+            if !self.nodes[edge.to_node.index()]
+                .scaling_operations()
+                .is_empty()
+            {
                 scale_inputs[edge.to_node.index()] = Some(edge.from_node);
             }
         }
         for edge in &original_edges {
-            if let Some(from) = scale_inputs[edge.from_node.index()]
-                && let Some(sws) = self.nodes[edge.from_node.index()]
-                    .as_any()
-                    .downcast_ref::<SwsNode>()
-            {
-                let op = sws.ops();
+            let Some(from) = scale_inputs[edge.from_node.index()] else {
+                continue;
+            };
+            for op in self.nodes[edge.from_node.index()].scaling_operations() {
                 let reasons = classify_video_conversion_loss(&op.src, &op.dst);
                 let summary = format!(
                     "SwsOpList {}x{} {} -> {}x{} {}",

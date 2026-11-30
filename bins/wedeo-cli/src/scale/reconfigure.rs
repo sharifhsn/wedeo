@@ -1,0 +1,145 @@
+//! Re-evaluate the user filter sequence when decoded pictures change geometry.
+use super::{FieldMode, Step, operation, steps};
+use std::sync::Arc;
+use wedeo::core::*;
+use wedeo::graph::VideoFilter;
+use wedeo::video_ops::{CompiledSws, CpuSwsBackend, SwsOpList, VideoContract};
+
+pub(crate) struct Request {
+    pub expression: Option<String>,
+    pub size: Option<(u32, u32)>,
+    pub flags: Option<String>,
+    pub range: Option<String>,
+    pub strict: bool,
+}
+
+enum Stage {
+    Field(FieldMode),
+    Scale(Box<dyn CompiledSws>),
+}
+
+#[derive(Default)]
+struct Program {
+    stages: Vec<Stage>,
+    ops: Vec<SwsOpList>,
+}
+
+impl Program {
+    fn append(&mut self, mut input: VideoContract, sequence: &[Step]) -> Result<VideoContract> {
+        for step in sequence {
+            if let Some(field) = step.field {
+                self.stages.push(Stage::Field(field));
+            } else if let Some((output, ops, backend)) = operation(&input, step, false)? {
+                let default = CpuSwsBackend::new();
+                let compiled = backend.as_deref().unwrap_or(&default).compile(&ops)?;
+                self.stages.push(Stage::Scale(compiled));
+                self.ops.push(ops);
+                input = output;
+            }
+        }
+        Ok(input)
+    }
+}
+
+pub(super) struct CpuChain {
+    request: Request,
+    input: VideoContract,
+    output: VideoContract,
+    reported: Vec<SwsOpList>,
+    stages: Vec<Stage>,
+    pool: Arc<BufferPool>,
+}
+
+impl CpuChain {
+    pub fn new(input: VideoContract, sequence: &[Step], request: Request) -> Result<Self> {
+        let mut program = Program::default();
+        let output = program.append(input.clone(), sequence)?;
+        Ok(Self {
+            request,
+            input,
+            output,
+            reported: program.ops,
+            stages: program.stages,
+            pool: BufferPool::new(),
+        })
+    }
+
+    fn rebuild(&mut self, frame: &VideoFrame) -> Result<()> {
+        let req = &self.request;
+        let mut v = VideoStreamParams::new(frame.width, frame.height, frame.layout);
+        v.color = frame.color;
+        v.crop = frame.crop;
+        v.sar = frame.sar;
+        let mut input = VideoContract::new(v.width, v.height, v.layout)
+            .with_color(v.color)
+            .with_crop(v.crop);
+        input.display_matrix = self.input.display_matrix;
+        // FFmpeg rebuilds scaler_out after a format change, even if the input
+        // later returns to its original size. User filters negotiate first;
+        // the output scaler negotiates the encoder's fixed format and size.
+        let fixed_size = (self.output.width, self.output.height);
+        if req.strict && req.size.is_none() {
+            let user = steps(
+                req.expression.as_deref(),
+                None,
+                req.flags.as_deref(),
+                &v,
+                Some(self.output.layout),
+                req.range.as_deref(),
+            )?;
+            let mut intermediate = input.clone();
+            if let Some(step) = user.last() {
+                (intermediate.width, intermediate.height) = step.size;
+                intermediate.layout = step.layout;
+            }
+            let losses = wedeo::graph::classify_video_conversion_loss(&intermediate, &self.output);
+            if !losses.is_empty() {
+                return Err(Error::invalid_argument(
+                    "scale",
+                    format!(
+                        "strict mode rejected implicit resize: {}",
+                        losses.join(", ")
+                    ),
+                ));
+            }
+        }
+        let sequence = steps(
+            req.expression.as_deref(),
+            Some(req.size.unwrap_or(fixed_size)),
+            req.flags.as_deref(),
+            &v,
+            Some(self.output.layout),
+            req.range.as_deref(),
+        )?;
+        let mut program = Program::default();
+        program.append(input.clone(), &sequence)?;
+        self.stages = program.stages;
+        self.input = input;
+        Ok(())
+    }
+}
+
+impl VideoFilter for CpuChain {
+    fn negotiate(&mut self, _: &VideoContract) -> Result<VideoContract> {
+        Ok(self.output.clone())
+    }
+    fn scaling_operations(&self) -> &[SwsOpList] {
+        &self.reported
+    }
+    fn process(&mut self, mut frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+        if (frame.width, frame.height, frame.layout)
+            != (self.input.width, self.input.height, self.input.layout)
+        {
+            self.rebuild(&frame)?;
+        }
+        for stage in &mut self.stages {
+            match stage {
+                Stage::Field(mode) => mode.apply(&mut frame),
+                Stage::Scale(scale) => {
+                    frame = scale.execute(&frame, &self.pool)?;
+                }
+            }
+        }
+        Ok(Some(frame))
+    }
+}

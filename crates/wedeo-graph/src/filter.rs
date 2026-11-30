@@ -66,6 +66,11 @@ fn pack_sample_f64(fmt: SampleFormat, val: f64, dst: &mut [u8]) {
 
 /// First-class ergonomic custom video filter (~15 LOC for a user filter).
 pub trait VideoFilter: Send {
+    /// Explicit scaling operations, in execution order, for loss and plan reporting.
+    fn scaling_operations(&self) -> &[wedeo_video_ops::SwsOpList] {
+        &[]
+    }
+
     /// Negotiate output contract given input [`VideoContract`]. Defaults to identity pass-through.
     fn negotiate(&mut self, input: &VideoContract) -> Result<VideoContract> {
         Ok(input.clone())
