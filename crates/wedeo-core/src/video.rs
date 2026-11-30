@@ -40,19 +40,25 @@ pub enum Subsampling {
 }
 
 impl Subsampling {
-    /// Compute chroma plane dimensions in pixels using ceiling division (`div_ceil`)
-    /// so odd frame dimensions match FFmpeg / AV1 / VP9 / H.264 rules.
+    /// Horizontal and vertical luma samples per chroma location. Monochrome
+    /// pictures have no chroma alignment constraint.
+    pub const fn factors(self) -> (u32, u32) {
+        match self {
+            Self::Cs444 | Self::Cs400 => (1, 1),
+            Self::Cs422 => (2, 1),
+            Self::Cs440 => (1, 2),
+            Self::Cs420 => (2, 2),
+            Self::Cs411 => (4, 1),
+            Self::Cs410 => (4, 4),
+        }
+    }
     #[inline]
     pub const fn chroma_dims(self, width: u32, height: u32) -> (u32, u32) {
-        match self {
-            Self::Cs444 => (width, height),
-            Self::Cs422 => (width.div_ceil(2), height),
-            Self::Cs440 => (width, height.div_ceil(2)),
-            Self::Cs420 => (width.div_ceil(2), height.div_ceil(2)),
-            Self::Cs411 => (width.div_ceil(4), height),
-            Self::Cs410 => (width.div_ceil(4), height.div_ceil(4)),
-            Self::Cs400 => (0, 0),
+        if matches!(self, Self::Cs400) {
+            return (0, 0);
         }
+        let (x, y) = self.factors();
+        (width.div_ceil(x), height.div_ceil(y))
     }
 }
 

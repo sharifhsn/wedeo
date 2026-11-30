@@ -225,7 +225,7 @@ wedeo transcode -i input.mkv --size 640x360 --video ffv1 -o resized.mkv
 
 The CPU scaler filters planar YUV and gray samples at native precision. It supports point (`neighbor`), bilinear, bicubic, Lanczos, area, Gaussian, sinc, spline, bicublin and experimental kernels. To select the output sample format, use `-pix_fmt` or follow the scale filter with `format=yuv420p`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
 
-### Crop, flip and rotate
+### Crop, flip, rotate and pad
 
 ```sh
 wedeo ffmpeg -i input.mkv -vf "crop=iw/2:ih/2,hflip,transpose=clock" -c:v ffv1 edited.mkv
@@ -233,6 +233,12 @@ wedeo ffmpeg -i input.mkv -vf "crop=w=320:h=240:x=mod(n*2\\,iw-ow+1):y=(ih-oh)/2
 ```
 
 Crop width and height are evaluated against each input geometry. Its offsets can follow the displayed frame number `n` or presentation time in seconds `t`. Subsampled formats align the rectangle to the chroma grid by default. Use `exact=1` to request the given luma coordinates. Transpose accepts `clock`, `cclock`, `clock_flip` and `cclock_flip` and the optional `passthrough=portrait` or `passthrough=landscape`. Each operation runs in filter order, including when combined with `scale` and `format`.
+
+To add a centered border, use negative offsets. Set the sample aspect ratio with `setsar` or the display aspect ratio with `setdar`. These two filters change the aspect metadata while keeping the stored pixels and dimensions.
+
+```sh
+wedeo ffmpeg -i input.mkv -vf "pad=iw+32:ih+32:-1:-1:color=DarkSeaGreen,setsar=1/1" -c:v ffv1 framed.mkv
+```
 
 ### Pipe raw RGB, YUV and alpha planes
 

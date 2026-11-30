@@ -84,6 +84,7 @@ struct Plane {
     dst_depth: u8,
     dither_offset: usize,
     packed_yuyv: bool,
+    packed_bias: Option<i64>,
     dither_input: bool,
     load_zero_taps: bool,
     range: Option<RangeMap>,
@@ -161,14 +162,15 @@ impl Plane {
                 let output_shift = 12 + internal - self.dst_depth;
                 // x86 swscale's even-width YUYV single-row writer shifts the
                 // 15-bit intermediate without a bias, except on its scalar tail.
-                let rounding =
-                    if self.packed_yuyv && self.y.taps == 1 && dy + 2 < full_height as usize {
-                        0
-                    } else if self.dither_input && self.dst_depth == 8 {
-                        i64::from(DITHER[dy & 7][(dx + self.dither_offset) & 7])
-                    } else {
-                        64
-                    };
+                let rounding = if let Some(bias) = self.packed_bias {
+                    bias
+                } else if self.packed_yuyv && self.y.taps == 1 && dy + 2 < full_height as usize {
+                    0
+                } else if self.dither_input && self.dst_depth == 8 {
+                    i64::from(DITHER[dy & 7][(dx + self.dither_offset) & 7])
+                } else {
+                    64
+                };
                 let mut sum = if fast {
                     (rounding + (self.y.taps as i64 - 1) * 8) >> 4
                 } else {
@@ -234,7 +236,15 @@ impl Plane {
                     } else {
                         u16::from(line[x])
                     };
-                    sum += i64::from(pixel) * i64::from(c);
+                    // An exact crop may leave a deep chroma plane at a byte
+                    // boundary inside a sample. FFmpeg's x86 horizontal
+                    // convolution reads sub-16-bit input in signed word lanes.
+                    let value = if cfg!(target_arch = "x86_64") && deep && self.src_depth < 16 {
+                        i64::from(pixel as i16)
+                    } else {
+                        i64::from(pixel)
+                    };
+                    sum += value * i64::from(c);
                 }
                 let horizontal = (sum >> shift).clamp(
                     if internal == 15 { -32768 } else { i64::MIN },
@@ -449,6 +459,7 @@ impl PlanarResize {
                     ),
                 load_zero_taps: false,
                 packed_yuyv: false,
+                packed_bias: None,
                 dither_input: layout.depth.bits() > 8,
                 dither_offset: if output.layout.model == ColorModel::Ycbcr && i == 2 {
                     3
@@ -585,8 +596,8 @@ impl PlanarBackend {
     }
 }
 /// Use the packed writer's rounding before the planar samples are interleaved.
-pub struct Packed422Backend(pub PlanarBackend, pub PixelLayout);
-impl crate::SwsBackend for Packed422Backend {
+pub struct PackedOutputBackend(pub PlanarBackend, pub PixelLayout);
+impl crate::SwsBackend for PackedOutputBackend {
     fn compile(&self, ops: &crate::SwsOpList) -> Result<Box<dyn crate::CompiledSws>> {
         self.0.compile_output(ops, None, Some(self.1))
     }
@@ -636,9 +647,24 @@ impl PlanarBackend {
                 && !self.bitexact
                 && last.width >= 8
                 && last.width.is_multiple_of(2);
-            for plane in &mut last.planes {
+            // vscale.c dispatches the packed writer using both luma and
+            // chroma tap counts, even for gray-and-alpha output.
+            let lum = last.planes[0].y.taps;
+            let chr = last.planes.get(1).map_or(1, |p| p.y.taps);
+            let general = !(lum == 1 && chr <= 2 || lum == 2 && chr == 2);
+            for (i, plane) in last.planes.iter_mut().enumerate() {
+                if target == PixelLayout::YA16LE && matches!(i, 0 | 3) {
+                    plane.packed_bias = Some(if !general {
+                        0
+                    } else if i == 0 {
+                        8 * 128
+                    } else {
+                        64
+                    });
+                    plane.unscaled_depth = None;
+                }
                 plane.dither_input = false;
-                plane.packed_yuyv = truncate;
+                plane.packed_yuyv = truncate && !general;
             }
         }
         Ok(Box::new(Compiled {

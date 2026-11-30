@@ -873,7 +873,7 @@ impl MkvDemuxer {
                         Rational::new(1, 1)
                     }
                 } else {
-                    Rational::new(1, 1)
+                    Rational::new(0, 1)
                 };
 
                 let avg_frame_rate = if default_duration_ns > 0 {

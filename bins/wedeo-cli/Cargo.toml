@@ -20,6 +20,7 @@ codec-trials = ["dep:oxideav-mpeg4video", "dep:oxideav-mpeg12video", "dep:oxidea
 gpu-wgpu = ["wedeo/gpu-wgpu"]
 
 [dependencies]
+palette = { version = "=0.7.6", default-features = false, features = ["std", "named_from_str"] }
 openjp2 = { version = "=0.7.2", default-features = false, features = ["image"] }
 oxideav-mpeg4video = {version = "=0.1.8", optional = true}
 oxideav-mpeg12video = {version = "=0.0.14", optional=true}

@@ -11,4 +11,5 @@ description = "Pure-Rust FFmpeg n9.1 SwsOpList video scaling, pixel layout, colo
 workspace = true
 
 [dependencies]
+fast_transpose = "=0.2.8"
 wedeo-core.workspace = true

@@ -15,7 +15,7 @@ pub(crate) struct Request {
 }
 
 enum Stage {
-    Repack(PixelLayout),
+    Repack(PixelLayout, ColorDesc),
     Geometry(super::geometry::Filter),
     Field(FieldMode),
     Scale(Box<dyn CompiledSws>),
@@ -37,21 +37,50 @@ impl Program {
                 self.stages.push(Stage::Field(field));
             } else {
                 let mut unpacked = step.clone();
-                let packed_output = super::packed422::packed(step.layout);
-                if super::packed422::packed(input.layout)
-                    && (step.layout != input.layout || step.size != (input.width, input.height))
+                let final_color = wedeo::video_ops::planar::rgb::output_color(
+                    input.layout,
+                    step.layout,
+                    ColorDesc {
+                        matrix: step.output_matrix,
+                        range: step.output_range,
+                        chroma_location: step.output_location,
+                        ..input.color
+                    },
+                );
+                let packed_output = super::packing::working(step.layout);
+                if let Some(planar) = super::packing::working(input.layout)
+                    && (step.layout != input.layout
+                        || step.size != (input.width, input.height)
+                        || step.input_range != step.output_range)
                 {
-                    self.stages.push(Stage::Repack(PixelLayout::YUV422P));
-                    input.layout = PixelLayout::YUV422P;
+                    if input.layout == PixelLayout::XYZ12LE {
+                        input.color = wedeo::video_ops::planar::rgb::output_color(
+                            input.layout,
+                            planar,
+                            input.color,
+                        );
+                        unpacked.input_range = input.color.range;
+                        unpacked.input_matrix = input.color.matrix;
+                    }
+                    self.stages.push(Stage::Repack(planar, input.color));
+                    input.layout = planar;
                 }
-                if packed_output && input.layout != step.layout {
-                    unpacked.layout = PixelLayout::YUV422P;
+                if let Some(planar) = packed_output.filter(|_| input.layout != step.layout) {
+                    unpacked.layout = planar;
+                    if step.layout == PixelLayout::XYZ12LE {
+                        unpacked.output_range = ColorRange::Full;
+                        unpacked.output_matrix = MatrixCoefficients::Identity;
+                    }
                 }
                 if let Some((output, ops, backend)) = operation(
                     &input,
                     &unpacked,
                     false,
-                    packed_output.then_some(step.layout),
+                    matches!(
+                        step.layout,
+                        PixelLayout::YUYV422 | PixelLayout::UYVY422 | PixelLayout::YA16LE
+                    )
+                    .then_some(step.layout),
                 )? {
                     let default = CpuSwsBackend::new();
                     let compiled = backend.as_deref().unwrap_or(&default).compile(&ops)?;
@@ -59,8 +88,9 @@ impl Program {
                     self.ops.push(ops);
                     input = output;
                 }
-                if packed_output && input.layout != step.layout {
-                    self.stages.push(Stage::Repack(step.layout));
+                if packed_output.is_some() && input.layout != step.layout {
+                    input.color = final_color;
+                    self.stages.push(Stage::Repack(step.layout, final_color));
                     input.layout = step.layout;
                 }
             }
@@ -168,7 +198,10 @@ impl VideoFilter for CpuChain {
         }
         for stage in &mut self.stages {
             match stage {
-                Stage::Repack(target) => frame = super::packed422::convert(frame, *target)?,
+                Stage::Repack(target, color) => {
+                    frame = super::packing::convert(frame, *target)?;
+                    frame.color = *color;
+                }
                 Stage::Geometry(filter) => frame = filter.apply(frame, Some(&self.pool))?,
                 Stage::Field(mode) => mode.apply(&mut frame),
                 Stage::Scale(scale) => {

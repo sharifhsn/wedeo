@@ -354,135 +354,24 @@ impl VideoFilter for PadFilter {
         Ok(out)
     }
 
-    fn process(&mut self, frame: VideoFrame, _pool: &BufferPool) -> Result<Option<VideoFrame>> {
-        if self.x.saturating_add(frame.width) > self.dst_width
-            || self.y.saturating_add(frame.height) > self.dst_height
-        {
-            return Err(Error::invalid_argument(
-                "pad",
-                "frame dimensions + offset exceed PadFilter canvas size",
-            ));
-        }
-        if frame.width == self.dst_width && frame.height == self.dst_height {
-            return Ok(Some(frame));
-        }
-        let Some(src_planes) = frame.planes() else {
-            return Err(Error::unsupported(
-                "pad",
-                "GPU frame unsupported in PadFilter",
-            ));
-        };
-
-        let layout = frame.layout;
-        let fill = self.effective_fill(layout, frame.color.range);
-        let bps = layout.depth.bytes_per_sample();
-        let shift = layout.depth.bits().saturating_sub(8);
-        let plane_count = layout.plane_count();
-        let mut dst_planes = Vec::with_capacity(plane_count);
-
-        for p_idx in 0..plane_count {
-            let (dst_wb, dst_h) = layout
-                .plane_dims(self.dst_width, self.dst_height, p_idx)
-                .ok_or_else(|| Error::invalid_argument("pad", "invalid plane index"))?;
-            let mut dst_p = alloc_plane(dst_wb, dst_h, BorderPadding::NONE);
-
-            let (sub_x, sub_y) = if matches!(
-                layout.packing,
-                PlanePacking::Planar | PlanePacking::SemiPlanar
-            ) && (p_idx == 1 || p_idx == 2)
-            {
-                let (cw, ch) = layout.subsampling.chroma_dims(2, 2);
-                ((2 / cw.max(1)).max(1), (2 / ch.max(1)).max(1))
-            } else {
-                (1, 1)
-            };
-
-            // Fill canvas background
-            for row_y in 0..dst_h {
-                let row = dst_p.row_mut(row_y).expect("fresh plane is writable");
-                match layout.packing {
-                    PlanePacking::Planar => {
-                        let comp = fill[p_idx.min(3)];
-                        if bps == 1 {
-                            row.fill(comp);
-                        } else if bps == 2 {
-                            let val16 = (comp as u16) << shift;
-                            let bytes = val16.to_le_bytes();
-                            for chunk in row.as_chunks_mut::<2>().0 {
-                                chunk.copy_from_slice(&bytes);
-                            }
-                        }
-                    }
-                    PlanePacking::SemiPlanar => {
-                        if p_idx == 0 {
-                            if bps == 1 {
-                                row.fill(fill[0]);
-                            } else if bps == 2 {
-                                let val16 = (fill[0] as u16) << shift;
-                                let bytes = val16.to_le_bytes();
-                                for chunk in row.as_chunks_mut::<2>().0 {
-                                    chunk.copy_from_slice(&bytes);
-                                }
-                            }
-                        } else if bps == 1 {
-                            for pair in row.as_chunks_mut::<2>().0 {
-                                pair[0] = fill[1];
-                                pair[1] = fill[2];
-                            }
-                        }
-                    }
-                    PlanePacking::Packed => {
-                        let px: &[u8] = match layout.order {
-                            CompOrder::Rgba => &[fill[0], fill[1], fill[2], fill[3]],
-                            CompOrder::Bgra => &[fill[2], fill[1], fill[0], fill[3]],
-                            CompOrder::Argb => &[fill[3], fill[0], fill[1], fill[2]],
-                            CompOrder::Abgr => &[fill[3], fill[2], fill[1], fill[0]],
-                            CompOrder::Rgb => &[fill[0], fill[1], fill[2]],
-                            CompOrder::Bgr => &[fill[2], fill[1], fill[0]],
-                            _ => &[fill[0]],
-                        };
-                        for chunk in row.chunks_exact_mut(px.len()) {
-                            chunk.copy_from_slice(px);
-                        }
-                    }
+    fn process(&mut self, frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+        let depth = frame.layout.depth.bits();
+        let fill = self
+            .effective_fill(frame.layout, frame.color.range)
+            .map(|v| {
+                if matches!(frame.layout.depth, SampleDepth::F16 | SampleDepth::F32) {
+                    u16::from(v) * 257
+                } else {
+                    u16::from(v) << depth.saturating_sub(8)
                 }
-            }
-
-            // Copy active source rows into offset
-            let src_p = &src_planes[p_idx];
-            let off_y = (self.y / sub_y) as usize;
-            let px_stride = dst_wb / (self.dst_width.div_ceil(sub_x) as usize).max(1);
-            let off_x_bytes = (self.x / sub_x) as usize * px_stride;
-
-            for sy in 0..src_p.height {
-                let dy = off_y + sy;
-                if dy < dst_h
-                    && let (Some(s_row), Some(d_row)) = (src_p.row(sy), dst_p.row_mut(dy))
-                {
-                    let copy_len = s_row.len().min(d_row.len().saturating_sub(off_x_bytes));
-                    d_row[off_x_bytes..off_x_bytes + copy_len].copy_from_slice(&s_row[..copy_len]);
-                }
-            }
-
-            dst_planes.push(dst_p);
-        }
-
-        let mut out =
-            VideoFrame::from_planes(self.dst_width, self.dst_height, frame.layout, dst_planes);
-        out.color = frame.color;
-        out.crop = frame.crop;
-        out.sar = frame.sar;
-        out.picture_type = frame.picture_type;
-        out.flags = frame.flags;
-        out.repeat_pict = frame.repeat_pict;
-        out.pts = frame.pts;
-        out.pkt_dts = frame.pkt_dts;
-        out.duration = frame.duration;
-        out.time_base = frame.time_base;
-        out.side_data = frame.side_data;
-        Ok(Some(out))
+            });
+        let width = frame.width;
+        self.paint(frame, fill, width).map(Some)
     }
 }
+
+#[path = "pad.rs"]
+mod pad;
 
 // ============================================================================
 // 2. OverlayFilter (shared with bitmap PGS/DVD subtitles via wedeo_video_ops)

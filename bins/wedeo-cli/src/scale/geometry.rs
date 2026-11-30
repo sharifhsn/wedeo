@@ -1,5 +1,6 @@
 //! Sample-preserving crop, flips and quarter turns on CPU picture planes.
 use super::{expression, output_sar};
+mod canvas;
 use wedeo::core::*;
 use wedeo::graph::VideoFilter;
 use wedeo::video_ops::VideoContract;
@@ -8,22 +9,11 @@ fn invalid(msg: &'static str) -> Error {
     Error::invalid_argument("video geometry", msg)
 }
 
-fn subsampling(layout: PixelLayout) -> (u32, u32) {
-    match layout.subsampling {
-        Subsampling::Cs420 => (2, 2),
-        Subsampling::Cs422 => (2, 1),
-        Subsampling::Cs440 => (1, 2),
-        Subsampling::Cs411 => (4, 1),
-        Subsampling::Cs410 => (4, 4),
-        _ => (1, 1),
-    }
-}
-
 pub(super) fn accepted_layout(name: &str, layout: PixelLayout) -> bool {
-    let (x, y) = subsampling(layout);
+    let (x, y) = layout.subsampling.factors();
     match name {
         "transpose" => x == y,
-        "crop" | "hflip" => !matches!(layout.order, CompOrder::Yuyv | CompOrder::Uyvy),
+        "pad" | "crop" | "hflip" => !matches!(layout.order, CompOrder::Yuyv | CompOrder::Uyvy),
         _ => true,
     }
 }
@@ -31,6 +21,8 @@ pub(super) fn accepted_layout(name: &str, layout: PixelLayout) -> bool {
 #[derive(Clone)]
 enum Op {
     Crop(Box<Crop>),
+    Pad(wedeo::graph::PadFilter),
+    Aspect,
     HFlip,
     VFlip,
     Transpose(u8),
@@ -47,6 +39,9 @@ impl Filter {
     // vf_crop advertises keep_aspect on the filter link but leaves the input
     // frame SAR intact. Encoders observe the ratio on the delivered picture.
     pub(super) fn frame_sar(&self, sar: Rational) -> Rational {
+        if matches!(self.op, Op::Aspect) {
+            return self.sar;
+        }
         if matches!(self.op, Op::Transpose(_)) && sar.is_valid() {
             sar.invert()
         } else {
@@ -66,6 +61,15 @@ impl Filter {
             sar,
         };
         out.op = match name {
+            "pad" => {
+                let pad = canvas::padding(args.unwrap_or(""), size, layout, sar)?;
+                out.size = (pad.dst_width, pad.dst_height);
+                Op::Pad(pad)
+            }
+            "setsar" | "setdar" => {
+                out.sar = canvas::aspect(name, args.unwrap_or(""), size, layout, sar)?;
+                Op::Aspect
+            }
             "crop" => {
                 let (crop, dims, aspect) = Crop::parse(args.unwrap_or(""), size, layout, sar)?;
                 out.size = dims;
@@ -138,49 +142,95 @@ impl Filter {
 }
 
 #[derive(Clone)]
-struct Crop {
+struct Variables {
     source: (u32, u32),
     raw: (f64, f64),
-    input_sar: Rational,
+    sar: Rational,
     align: (u32, u32),
+    xy: (f64, f64),
+    aspect: f64,
+}
+impl Variables {
+    fn new(source: (u32, u32), layout: PixelLayout, sar: Rational) -> Self {
+        Self {
+            source,
+            raw: (f64::NAN, f64::NAN),
+            sar,
+            align: layout.subsampling.factors(),
+            xy: (f64::NAN, f64::NAN),
+            aspect: f64::from(source.0) / f64::from(source.1),
+        }
+    }
+    fn eval(&self, text: &str, clock: Option<(u64, f64)>) -> Result<f64> {
+        let (w, h) = self.source;
+        let sar = if self.sar.is_valid() {
+            self.sar.to_f64()
+        } else {
+            1.0
+        };
+        expression::eval(text, &|key| {
+            Some(match key {
+                "iw" | "in_w" | "w" => f64::from(w),
+                "ih" | "in_h" | "h" => f64::from(h),
+                "ow" | "out_w" => self.raw.0,
+                "oh" | "out_h" => self.raw.1,
+                "x" => self.xy.0,
+                "y" => self.xy.1,
+                "a" => self.aspect,
+                "sar" => sar,
+                "dar" => sar * self.aspect,
+                "hsub" => f64::from(self.align.0),
+                "vsub" => f64::from(self.align.1),
+                "n" => clock?.0 as f64,
+                "t" => clock?.1,
+                "PI" => std::f64::consts::PI,
+                "E" => std::f64::consts::E,
+                "PHI" => (1. + 5.0f64.sqrt()) / 2.,
+                "NAN" => f64::NAN,
+                _ => return None,
+            })
+        })
+    }
+}
+
+fn options<'a, const N: usize>(
+    text: &'a str,
+    mut values: [&'a str; N],
+    keys: [&[&str]; N],
+) -> Result<[&'a str; N]> {
+    for (position, field) in text.split(':').enumerate() {
+        if field.is_empty() {
+            continue;
+        }
+        let (index, value) = if let Some((k, v)) = field.split_once('=') {
+            (
+                keys.iter()
+                    .position(|names| names.contains(&k))
+                    .ok_or_else(|| invalid("unknown filter option"))?,
+                v,
+            )
+        } else {
+            (position, field)
+        };
+        *values
+            .get_mut(index)
+            .ok_or_else(|| invalid("too many filter options"))? = value;
+    }
+    Ok(values)
+}
+
+#[derive(Clone)]
+struct Crop {
+    vars: Variables,
     exact: bool,
     x_expr: String,
     y_expr: String,
-    xy: (f64, f64),
     origin: (u32, u32),
     frame: u64,
 }
 impl Crop {
     fn eval(&self, text: &str, t: f64) -> Result<f64> {
-        let (w, h) = self.source;
-        let sar = if self.input_sar.is_valid() {
-            self.input_sar.to_f64()
-        } else {
-            1.0
-        };
-        let aspect = f64::from(w as f32 / h as f32);
-        expression::eval(text, &|key| {
-            Some(match key {
-                "iw" | "in_w" => f64::from(w),
-                "ih" | "in_h" => f64::from(h),
-                "ow" | "out_w" => self.raw.0,
-                "oh" | "out_h" => self.raw.1,
-                "x" => self.xy.0,
-                "y" => self.xy.1,
-                "a" => aspect,
-                "sar" => sar,
-                "dar" => sar * aspect,
-                "hsub" => f64::from(self.align.0),
-                "vsub" => f64::from(self.align.1),
-                "n" => self.frame as f64,
-                "t" => t,
-                "PI" => std::f64::consts::PI,
-                "E" => std::f64::consts::E,
-                "PHI" => (1.0 + 5.0f64.sqrt()) / 2.0,
-                "NAN" => f64::NAN,
-                _ => return None,
-            })
-        })
+        self.vars.eval(text, Some((self.frame, t)))
     }
     fn parse(
         args: &str,
@@ -188,51 +238,36 @@ impl Crop {
         layout: PixelLayout,
         sar: Rational,
     ) -> Result<(Self, (u32, u32), Rational)> {
-        let mut options = ["iw", "ih", "(iw-ow)/2", "(ih-oh)/2", "0", "0"];
-        for (i, arg) in args.split(':').enumerate() {
-            if arg.is_empty() {
-                continue;
-            }
-            let (slot, value) = if let Some((key, val)) = arg.split_once('=') {
-                (
-                    match key {
-                        "w" | "out_w" => 0,
-                        "h" | "out_h" => 1,
-                        "x" => 2,
-                        "y" => 3,
-                        "keep_aspect" => 4,
-                        "exact" => 5,
-                        _ => return Err(invalid("unknown crop option")),
-                    },
-                    val,
-                )
-            } else {
-                (i, arg)
-            };
-            *options
-                .get_mut(slot)
-                .ok_or_else(|| invalid("too many crop options"))? = value;
-        }
+        let options = options(
+            args,
+            ["iw", "ih", "(iw-ow)/2", "(ih-oh)/2", "0", "0"],
+            [
+                &["w", "out_w"],
+                &["h", "out_h"],
+                &["x"],
+                &["y"],
+                &["keep_aspect"],
+                &["exact"],
+            ],
+        )?;
         let flag = |text: &str| match text {
             "1" | "true" | "yes" | "on" => Ok(true),
             "0" | "false" | "no" | "off" => Ok(false),
             _ => Err(invalid("invalid boolean crop option")),
         };
+        let mut vars = Variables::new(source, layout, sar);
+        vars.aspect = f64::from(source.0 as f32 / source.1 as f32);
         let mut c = Self {
-            source,
-            raw: (f64::NAN, f64::NAN),
-            input_sar: sar,
-            align: subsampling(layout),
+            vars,
             exact: flag(options[5])?,
             x_expr: options[2].into(),
             y_expr: options[3].into(),
-            xy: (f64::NAN, f64::NAN),
             origin: (0, 0),
             frame: 0,
         };
-        c.raw.0 = c.eval(options[0], f64::NAN)?;
-        c.raw.1 = c.eval(options[1], f64::NAN)?;
-        c.raw.0 = c.eval(options[0], f64::NAN)?;
+        c.vars.raw.0 = c.eval(options[0], f64::NAN)?;
+        c.vars.raw.1 = c.eval(options[1], f64::NAN)?;
+        c.vars.raw.0 = c.eval(options[0], f64::NAN)?;
         let dim = |n: f64, max: u32, align: u32| -> Result<u32> {
             if !n.is_finite() || n < 0.0 || n > f64::from(i32::MAX) {
                 return Err(invalid("invalid crop dimension"));
@@ -247,8 +282,8 @@ impl Crop {
             Ok(v)
         };
         let dims = (
-            dim(c.raw.0, source.0, c.align.0)?,
-            dim(c.raw.1, source.1, c.align.1)?,
+            dim(c.vars.raw.0, source.0, c.vars.align.0)?,
+            dim(c.vars.raw.1, source.1, c.vars.align.1)?,
         );
         c.origin = ((source.0 - dims.0) / 2, (source.1 - dims.1) / 2);
         c.eval(&c.x_expr, f64::NAN)?;
@@ -268,9 +303,9 @@ impl Crop {
             .pts
             .get()
             .map_or(f64::NAN, |p| p as f64 * frame.time_base.to_f64());
-        self.xy.0 = self.eval(&self.x_expr, t)?;
-        self.xy.1 = self.eval(&self.y_expr, t)?;
-        self.xy.0 = self.eval(&self.x_expr, t)?;
+        self.vars.xy.0 = self.eval(&self.x_expr, t)?;
+        self.vars.xy.1 = self.eval(&self.y_expr, t)?;
+        self.vars.xy.0 = self.eval(&self.x_expr, t)?;
         let clamp = |v: f64, last: u32, max: u32, alignment: u32| {
             let v = if v.is_nan() {
                 last
@@ -281,16 +316,16 @@ impl Crop {
         };
         self.origin = (
             clamp(
-                self.xy.0,
+                self.vars.xy.0,
                 self.origin.0,
-                self.source.0 - size.0,
-                self.align.0,
+                self.vars.source.0 - size.0,
+                self.vars.align.0,
             ),
             clamp(
-                self.xy.1,
+                self.vars.xy.1,
                 self.origin.1,
-                self.source.1 - size.1,
-                self.align.1,
+                self.vars.source.1 - size.1,
+                self.vars.align.1,
             ),
         );
         self.frame += 1;
@@ -312,6 +347,9 @@ impl Filter {
         mut frame: VideoFrame,
         pool: Option<&std::sync::Arc<BufferPool>>,
     ) -> Result<VideoFrame> {
+        if let Op::Pad(pad) = &self.op {
+            return pad.paint_rgba(frame, pad.color);
+        }
         let input = (frame.width, frame.height);
         let (w, h) = self.size;
         let origin = if let Op::Crop(c) = &mut self.op {
@@ -329,13 +367,14 @@ impl Filter {
                 .ok_or_else(|| invalid("missing plane geometry"))?;
             let unit = layout.plane_dims(1, 1, i).unwrap().0;
             match self.op {
-                Op::Pass => {}
+                Op::Pass | Op::Aspect => {}
+                Op::Pad(_) => unreachable!("padding handled above"),
                 Op::Crop(_) => {
                     let (dx, dy) = if matches!(i, 1 | 2)
                         && (layout.packing == PlanePacking::Planar
                             || i == 1 && layout.packing == PlanePacking::SemiPlanar)
                     {
-                        subsampling(layout)
+                        layout.subsampling.factors()
                     } else {
                         (1, 1)
                     };

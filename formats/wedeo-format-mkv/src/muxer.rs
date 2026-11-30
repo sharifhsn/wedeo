@@ -481,26 +481,35 @@ impl Muxer for MkvMuxer {
                     let (crop_w, crop_h) = v.crop.display_size(v.width, v.height);
                     let base_w = if crop_w > 0 { crop_w } else { v.width };
                     let base_h = if crop_h > 0 { crop_h } else { v.height };
-                    if v.sar.is_valid() && v.sar != Rational::new(1, 1) {
-                        let num = i64::from(v.sar.num).max(1) as u64;
-                        let den = i64::from(v.sar.den).max(1) as u64;
-                        let mut a = u64::from(base_w);
-                        let mut b = den;
-                        while b != 0 {
-                            let t = a % b;
-                            a = b;
-                            b = t;
+                    // matroskaenc tests the rounded display width first; a
+                    // ratio indistinguishable at this resolution is square.
+                    if v.sar.num > 0 && v.sar.den > 0 {
+                        let display_w =
+                            wedeo_core::rescale(base_w.into(), v.sar.num.into(), v.sar.den.into());
+                        if display_w > i32::MAX.into() {
+                            return Err(Error::invalid_argument("mkv", "display width overflow"));
                         }
-                        let g = a.max(1);
-                        let disp_w = (u64::from(base_w) / g).saturating_mul(num).max(1);
-                        let disp_h = u64::from(base_h).saturating_mul(den / g).max(1);
-                        write_uint_element(&mut video_el, DISPLAY_WIDTH, disp_w);
-                        write_uint_element(&mut video_el, DISPLAY_HEIGHT, disp_h);
-                        write_uint_element(&mut video_el, DISPLAY_UNIT, 0);
-                    } else if v.crop != CropRect::ZERO {
-                        write_uint_element(&mut video_el, DISPLAY_WIDTH, u64::from(base_w));
-                        write_uint_element(&mut video_el, DISPLAY_HEIGHT, u64::from(base_h));
-                        write_uint_element(&mut video_el, DISPLAY_UNIT, 0);
+                        if display_w != i64::from(base_w) {
+                            let (dw, dh, unit) = if self.webm_only || header.format_name == "webm" {
+                                (display_w as u64, u64::from(base_h), 0)
+                            } else {
+                                let (num, den, _) = wedeo_core::reduce(
+                                    i64::from(base_w) * i64::from(v.sar.num),
+                                    i64::from(base_h) * i64::from(v.sar.den),
+                                    1024 * 1024,
+                                );
+                                (num as u64, den as u64, 3)
+                            };
+                            write_uint_element(&mut video_el, DISPLAY_WIDTH, dw);
+                            write_uint_element(&mut video_el, DISPLAY_HEIGHT, dh);
+                            write_uint_element(&mut video_el, DISPLAY_UNIT, unit);
+                        } else if v.crop != CropRect::ZERO {
+                            write_uint_element(&mut video_el, DISPLAY_WIDTH, u64::from(base_w));
+                            write_uint_element(&mut video_el, DISPLAY_HEIGHT, u64::from(base_h));
+                            write_uint_element(&mut video_el, DISPLAY_UNIT, 0);
+                        }
+                    } else if !self.webm_only && header.format_name != "webm" {
+                        write_uint_element(&mut video_el, DISPLAY_UNIT, 4);
                     }
 
                     if v.color != ColorDesc::UNSPECIFIED || v.layout.depth.bits() > 8 {

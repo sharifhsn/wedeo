@@ -1,7 +1,8 @@
 //! FFmpeg output scaling. Evaluate dimensions against each selected video stream.
 mod expression;
 mod geometry;
-mod packed422;
+mod packing;
+mod packing_xyz;
 use wedeo::core::*;
 use wedeo::graph::{GraphBuilder, NodeId};
 use wedeo::video_ops::planar::rgb;
@@ -109,7 +110,15 @@ fn layout_chain<'a>(filters: &'a [&'a str]) -> &'a [&'a str] {
         .take_while(|f| {
             matches!(
                 filter_name(f),
-                "crop" | "hflip" | "vflip" | "transpose" | "null" | "setfield"
+                "crop"
+                    | "hflip"
+                    | "vflip"
+                    | "transpose"
+                    | "pad"
+                    | "setsar"
+                    | "setdar"
+                    | "null"
+                    | "setfield"
             )
         })
         .count();
@@ -241,7 +250,10 @@ pub(crate) fn steps(
             let (name, args) = item
                 .split_once('=')
                 .map_or((item, None), |(k, v)| (k, Some(v)));
-            if matches!(name, "crop" | "hflip" | "vflip" | "transpose") {
+            if matches!(
+                name,
+                "crop" | "hflip" | "vflip" | "transpose" | "pad" | "setsar" | "setdar"
+            ) {
                 let mut template = Step {
                     interl: 0,
                     field: None,
@@ -272,7 +284,10 @@ pub(crate) fn steps(
                         .and_then(|f| f.trim().strip_prefix("format="))
                         .map(|f| select_format(f, current, requested))
                         .transpose()?
-                        .or(requested);
+                        .or_else(|| {
+                            requested
+                                .filter(|_| index + chain.len() == filters.len() && size.is_none())
+                        });
                     let mut fallback = current;
                     fallback.packing = PlanePacking::Planar;
                     fallback.subsampling = if chain.iter().any(|f| filter_name(f) == "transpose") {
@@ -535,8 +550,8 @@ pub(crate) fn steps(
         || (output != current
             && (PlanarResize::can_convert(current, output)
                 || rgb::supports(current, output)
-                || packed422::packed(output)
-                || packed422::packed(current)))
+                || packing::working(output).is_some()
+                || packing::working(current).is_some()))
     {
         let size = size.unwrap_or(geometry);
         let size = validate(i64::from(size.0), i64::from(size.1))?;
@@ -900,7 +915,7 @@ fn operation(
             bitexact: s.flags.bitexact,
         };
         if let Some(target) = packed.filter(|_| s.interl == 0) {
-            Some(Box::new(wedeo::video_ops::planar::Packed422Backend(
+            Some(Box::new(wedeo::video_ops::planar::PackedOutputBackend(
                 backend, target,
             )))
         } else if s.interl == 0 {

@@ -11,6 +11,7 @@ description = "VFR-native flat DOD media DAG, auto-adapter, timeline algebra, an
 workspace = true
 
 [dependencies]
+half = { version = "2.7", default-features = false }
 wedeo-core.workspace = true
 wedeo-syntax.workspace = true
 wedeo-video-ops.workspace = true
