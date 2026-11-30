@@ -294,12 +294,27 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 let input_format = format.take();
                 let forced_j2k = input_format.as_deref() == Some("image2pipe")
                     && video_codec.as_deref() == Some("jpeg2000");
-                let raw = if forced_j2k
-                    || RawInput::is_jpeg2000(
+                let forced_webp = matches!(input_format.as_deref(), Some("image2pipe" | "image2"))
+                    && video_codec.as_deref() == Some("webp");
+                let raw = if forced_webp
+                    || RawInput::is_webp_sequence(
                         input_format.as_deref(),
                         &path,
                         raw_video_rate.as_deref(),
                     ) {
+                    if video_codec.as_deref() == Some("webp") {
+                        video_codec = None;
+                    }
+                    Some(RawInput::WebpSequence(RawInput::picture_rate(
+                        input_rate.or(raw_video_rate.take()).as_deref(),
+                    )?))
+                } else if forced_j2k
+                    || RawInput::is_jpeg2000(
+                        input_format.as_deref(),
+                        &path,
+                        raw_video_rate.as_deref(),
+                    )
+                {
                     if video_codec.as_deref() == Some("jpeg2000") {
                         video_codec = None;
                     }

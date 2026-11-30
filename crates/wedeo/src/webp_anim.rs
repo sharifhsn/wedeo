@@ -1,5 +1,7 @@
 //! Animated WebP ANMF packets and their millisecond presentation timeline.
 mod picture;
+mod still;
+pub use still::open_sequence as open_webp_sequence;
 mod write;
 use std::io::{Read, SeekFrom};
 use std::sync::Arc;
@@ -30,6 +32,7 @@ fn signature(b: &[u8]) -> bool {
 }
 struct Factory;
 pub(crate) fn register(reg: &mut Registry) {
+    still::register(reg);
     reg.register_muxer(Arc::new(Factory));
     reg.register_encoder(Arc::new(Factory));
     reg.register_decoder(Arc::new(Factory));
@@ -120,6 +123,7 @@ impl<'a> Subframe<'a> {
             match kind {
                 b"ALPH" if alpha.is_none() && image.is_none() => alpha = Some(&part[..n]),
                 b"VP8 " | b"VP8L" if image.is_none() => image = Some((kind == b"VP8L", &part[..n])),
+                b"ANIM" | b"ANMF" => return Err(bad("animation control inside a WebP image")),
                 b"ALPH" | b"VP8 " | b"VP8L" => {
                     return Err(bad("duplicate or misplaced WebP subchunk"));
                 }

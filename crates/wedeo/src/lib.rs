@@ -22,7 +22,7 @@ mod webp_anim;
 #[cfg(feature = "png")]
 pub use png::{create_apng_muxer, write_rgba8_png};
 #[cfg(feature = "webp-animation")]
-pub use webp_anim::create_webp_muxer;
+pub use webp_anim::{create_webp_muxer, open_webp_sequence};
 #[cfg(feature = "ffv1-decode")]
 mod ffv1_decode;
 #[cfg(feature = "hevc-decode")]

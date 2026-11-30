@@ -174,6 +174,25 @@ impl Raster {
             planes: vec![f.y, f.u, f.v, a],
         })
     }
+    fn frame(&self, p: &Packet, color: ColorDesc, layout: PixelLayout) -> VideoFrame {
+        let planes = self
+            .planes
+            .iter()
+            .take(layout.plane_count())
+            .enumerate()
+            .map(|(i, b)| {
+                let (w, h) = layout.plane_dims(self.w as u32, self.h as u32, i).unwrap();
+                BorderedPlane::from_buffer(Buffer::from_slice(b), 0, w as isize, w, h)
+            })
+            .collect();
+        let mut out = VideoFrame::from_planes(self.w as u32, self.h as u32, layout, planes);
+        out.pts = p.pts;
+        out.pkt_dts = p.dts;
+        out.time_base = p.time_base;
+        out.duration = p.duration;
+        out.color = color;
+        out
+    }
     fn to_argb(&self) -> Self {
         let mut pixels = Vec::with_capacity(self.w * self.h * 4);
         let cw = self.w.div_ceil(2);
@@ -323,6 +342,40 @@ impl Blend {
     }
 }
 
+pub(super) fn still_frame(
+    sub: &Subframe<'_>,
+    w: usize,
+    h: usize,
+    p: &Packet,
+) -> Result<VideoFrame> {
+    let r = Rectangle {
+        x: 0,
+        y: 0,
+        w,
+        h,
+        delay: 0,
+        flags: 2,
+    };
+    let decoded = Raster::decode(sub, r)?;
+    let layout = if !sub.lossless && sub.alpha.is_none() {
+        PixelLayout::YUV420P
+    } else {
+        decoded.layout
+    };
+    let mut f = decoded.frame(
+        p,
+        if sub.lossless {
+            ColorDesc::UNSPECIFIED
+        } else {
+            lossy_color()
+        },
+        layout,
+    );
+    f.picture_type = PictureType::I;
+    f.flags.insert(FrameFlags::KEY);
+    Ok(f)
+}
+
 struct Pictures {
     bg: Background,
     w: usize,
@@ -396,24 +449,7 @@ impl Pictures {
         if !s.lossless {
             self.color = lossy_color();
         }
-        let planes = canvas
-            .planes
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let (w, h) = canvas
-                    .layout
-                    .plane_dims(self.w as u32, self.h as u32, i)
-                    .unwrap();
-                BorderedPlane::from_buffer(Buffer::from_slice(b), 0, w as isize, w, h)
-            })
-            .collect();
-        let mut out = VideoFrame::from_planes(self.w as u32, self.h as u32, canvas.layout, planes);
-        out.pts = p.pts;
-        out.pkt_dts = p.dts;
-        out.time_base = p.time_base;
-        out.duration = p.duration;
-        out.color = self.color;
+        let mut out = canvas.frame(p, self.color, canvas.layout);
         out.picture_type = if key {
             out.flags.insert(FrameFlags::KEY);
             PictureType::I

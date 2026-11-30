@@ -2777,7 +2777,10 @@ fn build_transcode_graph(
                 out_vp.color = dst_color;
                 out_vp.sar = steps.last().map_or(vp.sar, |step| step.sar);
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
-                out_vp.bit_rate = if matches!(out_codec_id, CodecId::Ffv1 | CodecId::WebpAnim) {
+                out_vp.bit_rate = if matches!(
+                    out_codec_id,
+                    CodecId::Ffv1 | CodecId::Webp | CodecId::WebpAnim
+                ) {
                     if req.video_bitrate.is_some() {
                         return Err(Error::unsupported(
                             "lossless video encoder",
@@ -2844,7 +2847,7 @@ fn build_transcode_graph(
                         "crf",
                         "preset",
                     ],
-                    CodecId::WebpAnim => &["lossless", "crf", "qp", "quality"],
+                    CodecId::Webp | CodecId::WebpAnim => &["lossless", "crf", "qp", "quality"],
                     CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 => &[
                         "g",
                         "qp",
@@ -4790,7 +4793,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
-    if codec == CodecId::WebpAnim {
+    if matches!(codec, CodecId::Webp | CodecId::WebpAnim) {
         return PixelLayout::RGBA8;
     }
     if codec == CodecId::Apng {

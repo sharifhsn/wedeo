@@ -46,6 +46,7 @@ pub enum CodecId {
     Jpeg2000,
     Png,
     Apng,
+    Webp,
     WebpAnim,
     Gif,
     H264,
@@ -168,6 +169,7 @@ impl CodecId {
             Self::Mjpeg => "mjpeg",
             Self::Jpeg2000 => "jpeg2000",
             Self::Png => "png",
+            Self::Webp => "webp",
             Self::WebpAnim => "webp_anim",
             Self::Apng => "apng",
             Self::Gif => "gif",
@@ -237,6 +239,7 @@ impl CodecId {
             "mjpeg" => Self::Mjpeg,
             "jpeg2000" => Self::Jpeg2000,
             "png" => Self::Png,
+            "webp" | "libwebp" => Self::Webp,
             "webp_anim" | "libwebp_anim" => Self::WebpAnim,
             "apng" => Self::Apng,
             "gif" => Self::Gif,
@@ -310,6 +313,7 @@ impl CodecId {
             | Self::Mjpeg
             | Self::Jpeg2000
             | Self::Png
+            | Self::Webp
             | Self::WebpAnim
             | Self::Apng
             | Self::Gif

@@ -82,6 +82,7 @@ pub(crate) enum RawInput {
     },
     Elementary(&'static str),
     Jpeg2000(Rational),
+    WebpSequence(Rational),
 }
 
 impl RawInput {
@@ -143,6 +144,14 @@ impl RawInput {
         })
     }
 
+    pub fn is_webp_sequence(name: Option<&str>, path: &str, rate: Option<&str>) -> bool {
+        name == Some("webp_pipe")
+            || (name.is_none()
+                && rate.is_some()
+                && std::path::Path::new(path)
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("webp")))
+    }
     pub fn is_jpeg2000(name: Option<&str>, path: &str, rate: Option<&str>) -> bool {
         name == Some("j2k_pipe")
             || (name.is_none()
@@ -212,6 +221,7 @@ impl RawInput {
             None => Box::new(FileSource::open(path)?),
         };
         match self {
+            Self::WebpSequence(fps) => wedeo::open_webp_sequence(source, *fps),
             Self::Jpeg2000(fps) => wedeo::jpeg2000::open_sequence(source, *fps),
             Self::Video { size, layout, fps } => {
                 wedeo::raw_video::open(source, *size, *layout, *fps)

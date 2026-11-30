@@ -64,6 +64,7 @@ impl EncoderFactory for Factory {
             return Err(bad("invalid VP8L encoder size"));
         }
         Ok(Box::new(EncoderState {
+            animated: t.codec_id == CodecId::WebpAnim,
             w: v.width as usize,
             h: v.height as usize,
             id: t.id,
@@ -73,7 +74,31 @@ impl EncoderFactory for Factory {
         }))
     }
 }
+impl EncoderFactory for super::still::Factory {
+    fn descriptor(&self) -> &EncoderDescriptor {
+        &EncoderDescriptor {
+            codec_id: CodecId::Webp,
+            name: "webp",
+            long_name: "Lossless WebP still (Rust VP8L)",
+            media_type: MediaType::Video,
+        }
+    }
+    fn open(&self, t: &TrackDescriptor, c: CodecContext, p: PassMode) -> Result<Box<dyn Encoder>> {
+        EncoderFactory::open(&Factory, t, c, p)
+    }
+    fn open_with_options(
+        &self,
+        t: &TrackDescriptor,
+        c: CodecContext,
+        p: PassMode,
+        o: &[(&str, &str)],
+    ) -> Result<Box<dyn Encoder>> {
+        EncoderFactory::open_with_options(&Factory, t, c, p, o)
+    }
+}
+
 struct EncoderState {
+    animated: bool,
     w: usize,
     h: usize,
     id: TrackId,
@@ -106,7 +131,7 @@ impl Encoder for EncoderState {
             .planes()
             .and_then(|p| p.first())
             .ok_or_else(|| bad("expected RGBA CPU plane"))?;
-        let previous = if hint.force_keyframe {
+        let previous = if !self.animated || hint.force_keyframe {
             None
         } else {
             self.previous.as_ref()
@@ -132,12 +157,17 @@ impl Encoder for EncoderState {
         if webp.len() < 20 || &webp[..4] != b"RIFF" || &webp[8..16] != b"WEBPVP8L" {
             return Err(bad("unexpected VP8L encoder output"));
         }
-        let mut payload = Vec::with_capacity(16 + webp.len() - 12);
-        for value in [x / 2, y / 2, w - 1, h - 1, 0] {
-            payload.extend_from_slice(&u24(value)?);
-        }
-        payload.push(2);
-        payload.extend_from_slice(&webp[12..]);
+        let payload = if self.animated {
+            let mut payload = Vec::with_capacity(16 + webp.len() - 12);
+            for value in [x / 2, y / 2, w - 1, h - 1, 0] {
+                payload.extend_from_slice(&u24(value)?);
+            }
+            payload.push(2);
+            payload.extend_from_slice(&webp[12..]);
+            payload
+        } else {
+            webp
+        };
         let mut p = Packet::new(Buffer::from_slice(&payload), self.id, f.time_base);
         p.pts = f.pts;
         p.dts = f.pts;
@@ -145,7 +175,9 @@ impl Encoder for EncoderState {
         if (w, h) == (self.w, self.h) {
             p.flags.insert(PacketFlags::KEY);
         }
-        self.previous = Some(plane.clone());
+        if self.animated {
+            self.previous = Some(plane.clone());
+        }
         self.ready = Some(p);
         Ok(SendStatus::Accepted)
     }
@@ -198,10 +230,64 @@ pub fn create_webp_muxer(
         w: 0,
         h: 0,
         started: false,
+        stills: false,
+        generated_prefix: false,
+        has_alpha: false,
+        metadata: None,
         previous: None,
     }))
 }
+#[derive(PartialEq, Eq, Default)]
+struct MetadataChunks {
+    before: Vec<u8>,
+    after: Vec<u8>,
+    flags: u8,
+}
+
+/// Promote an independently coded still to a full, replacing frame. Metadata
+/// in a sequence must be representable by one global RIFF header.
+fn promote(wire: &[u8], w: usize, h: usize) -> Result<(MetadataChunks, Vec<u8>)> {
+    let (_, actual_w, actual_h) = super::still::parts(wire)?;
+    if (actual_w, actual_h) != (w, h) {
+        return Err(bad("stream copy cannot change the WebP canvas size"));
+    }
+    let mut m = MetadataChunks::default();
+    let mut frame = Vec::new();
+    for v in [0, 0, w - 1, h - 1, 0] {
+        frame.extend_from_slice(&u24(v)?);
+    }
+    frame.push(2);
+    let mut at = 12;
+    while at < wire.len() {
+        let kind = &wire[at..at + 4];
+        let size = le32(&wire[at + 4..]);
+        let end = at + 8 + size + (size & 1);
+        let c = &wire[at..end];
+        match kind {
+            b"VP8X" => {}
+            b"VP8L" | b"VP8 " | b"ALPH" => frame.extend_from_slice(c),
+            b"ICCP" => {
+                m.flags |= 0x20;
+                m.before.extend_from_slice(c);
+            }
+            _ => {
+                m.flags |= match kind {
+                    b"EXIF" => 8,
+                    b"XMP " => 4,
+                    _ => 0,
+                };
+                m.after.extend_from_slice(c);
+            }
+        }
+        at = end;
+    }
+    Ok((m, frame))
+}
 struct Mux {
+    stills: bool,
+    generated_prefix: bool,
+    has_alpha: bool,
+    metadata: Option<MetadataChunks>,
     out: Output,
     id: Option<TrackId>,
     requested: Option<u16>,
@@ -214,6 +300,7 @@ struct Mux {
 }
 impl Mux {
     fn prefix(&mut self, original: Option<&Buffer>) -> Result<()> {
+        self.generated_prefix = original.is_none();
         let mut b = if let Some(prefix) = original {
             let b = prefix.data();
             if !signature(b) || (le24(&b[24..]) + 1, le24(&b[27..]) + 1) != (self.w, self.h) {
@@ -224,6 +311,10 @@ impl Mux {
             let mut b = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x12\0\0\0".to_vec();
             b.extend_from_slice(&u24(self.w - 1)?);
             b.extend_from_slice(&u24(self.h - 1)?);
+            if let Some(meta) = &self.metadata {
+                b[20] |= meta.flags;
+                b.extend_from_slice(&meta.before);
+            }
             b.extend_from_slice(b"ANIM\x06\0\0\0");
             b.extend_from_slice(&self.bg);
             b.extend_from_slice(&self.plays.to_le_bytes());
@@ -244,20 +335,57 @@ impl Mux {
                     break;
                 }
                 at = at
-                    .checked_add(8 + n + (n & 1))
+                    .checked_add(8)
+                    .and_then(|v| v.checked_add(n))
+                    .and_then(|v| v.checked_add(n & 1))
                     .ok_or_else(|| bad("WebP prefix overflow"))?;
             }
         }
         self.out.write_all(&b).map_err(io)
     }
     fn emit(&mut self, p: Packet, next: Option<&Packet>) -> Result<()> {
-        let b = p.data.data();
+        if self.stills && !self.started && next.is_none() {
+            super::still::parts(p.data.data())?;
+            self.out.write_all(p.data.data()).map_err(io)?;
+            self.started = true;
+            return Ok(());
+        }
+        let frame = if self.stills {
+            let (meta, frame) = promote(p.data.data(), self.w, self.h)?;
+            if self.metadata.as_ref().is_some_and(|m| *m != meta) {
+                return Err(bad("conflicting WebP sequence metadata"));
+            }
+            self.metadata = Some(meta);
+            Some(frame)
+        } else {
+            None
+        };
+        let b = frame.as_deref().unwrap_or_else(|| p.data.data());
         let r = Rectangle::parse(b, self.w, self.h)?;
         let sub = Subframe::parse(&b[16..])?;
+        self.has_alpha |=
+            sub.alpha.is_some() || sub.lossless && sub.data.get(4).is_some_and(|b| b & 0x10 != 0);
         let layout = p.side_data.iter().find_map(|s| match s {
             SideData::WebpRiffLayout { prefix, following } => Some((prefix, following)),
             _ => None,
         });
+        if !self.started
+            && next.is_none()
+            && layout.is_none()
+            && self.requested.is_none()
+            && sub.lossless
+            && (r.x, r.y, r.w, r.h) == (0, 0, self.w, self.h)
+        {
+            let form_size = u32::try_from(4 + b.len() - 16).map_err(bad)?;
+            self.out
+                .write_all(b"RIFF")
+                .and_then(|_| self.out.write_all(&form_size.to_le_bytes()))
+                .and_then(|_| self.out.write_all(b"WEBP"))
+                .and_then(|_| self.out.write_all(&b[16..]))
+                .map_err(io)?;
+            self.started = true;
+            return Ok(());
+        }
         if !self.started {
             if !p.flags.contains(PacketFlags::KEY)
                 && ((r.x, r.y, r.w, r.h) != (0, 0, self.w, self.h)
@@ -303,7 +431,8 @@ impl Muxer for Mux {
         let [t] = h.tracks.as_slice() else {
             return Err(bad("WebP requires one video track"));
         };
-        if t.codec_id != CodecId::WebpAnim {
+        self.stills = t.codec_id == CodecId::Webp;
+        if !self.stills && t.codec_id != CodecId::WebpAnim {
             return Err(bad("WebP muxer needs ANMF packets"));
         }
         let v = t.params.video().ok_or_else(|| bad("missing canvas size"))?;
@@ -337,6 +466,9 @@ impl Muxer for Mux {
             .take()
             .ok_or_else(|| bad("empty WebP timeline"))?;
         self.emit(last, None)?;
+        if let Some(meta) = &self.metadata {
+            self.out.write_all(&meta.after).map_err(io)?;
+        }
         let size = self
             .out
             .stream_position()
@@ -344,6 +476,13 @@ impl Muxer for Mux {
             .checked_sub(8)
             .and_then(|x| u32::try_from(x).ok())
             .ok_or_else(|| bad("WebP exceeds RIFF size"))?;
+        if self.generated_prefix {
+            let flags = 2
+                | if self.has_alpha { 16 } else { 0 }
+                | self.metadata.as_ref().map_or(0, |m| m.flags);
+            self.out.seek(SeekFrom::Start(20)).map_err(io)?;
+            self.out.write_all(&[flags]).map_err(io)?;
+        }
         self.out.seek(SeekFrom::Start(4)).map_err(io)?;
         self.out.write_all(&size.to_le_bytes()).map_err(io)?;
         self.out.finish().map_err(io)
