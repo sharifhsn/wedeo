@@ -34,6 +34,7 @@ pub use prores::prores_output_format;
 pub mod raw_video;
 mod reader;
 #[cfg(any(
+    feature = "mjpeg-encode",
     feature = "prores",
     feature = "vp8-encode",
     feature = "vp9-encode",
@@ -317,6 +318,8 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "vp8")]
     vp8::register(&mut reg);
 
+    #[cfg(feature = "mjpeg-encode")]
+    reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Mjpeg));
     #[cfg(feature = "vp8-encode")]
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Vp8));
     #[cfg(feature = "vp9-encode")]

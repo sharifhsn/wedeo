@@ -2693,10 +2693,15 @@ fn build_transcode_graph(
                         output_option("sws_flags"),
                         vp,
                         layout,
-                        output_option("color_range"),
+                        output_option("color_range")
+                            .or((out_codec_id == CodecId::Mjpeg).then_some("full")),
                     )
                 };
-                let mut steps = plan_scale(req.pixel_layout)?;
+                let requested_layout = req.pixel_layout.or_else(|| {
+                    (out_codec_id == CodecId::Mjpeg)
+                        .then(|| compatible_video_encoder_layout(out_codec_id, vp.layout))
+                });
+                let mut steps = plan_scale(requested_layout)?;
                 let filtered_layout = steps.last().map_or(vp.layout, |s| s.layout);
                 let (coded_tag, dst_layout) = if out_codec_id == CodecId::Prores {
                     let (tag, layout) = wedeo::prores_output_format(
@@ -2725,6 +2730,14 @@ fn build_transcode_graph(
                 }
                 dst_color =
                     wedeo::video_ops::planar::rgb::output_color(vp.layout, dst_layout, dst_color);
+                // With gray input the scale planner already assumes full range and
+                // can omit a no-op. Carry that range into the JPEG declaration.
+                if out_codec_id == CodecId::Mjpeg
+                    && dst_layout == PixelLayout::GRAY8
+                    && dst_color.range == wedeo::core::ColorRange::Unspecified
+                {
+                    dst_color.range = wedeo::core::ColorRange::Full;
+                }
                 let mut enc_contract =
                     VideoContract::new(dst_w, dst_h, dst_layout).with_color(dst_color);
                 if steps.is_empty()
@@ -2748,7 +2761,7 @@ fn build_transcode_graph(
                     0
                 } else if matches!(
                     out_codec_id,
-                    CodecId::Prores | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
+                    CodecId::Mjpeg | CodecId::Prores | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
                 ) {
                     req.video_bitrate.unwrap_or(0)
                 } else {
@@ -2773,6 +2786,7 @@ fn build_transcode_graph(
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
                 out_track.codec_tag = coded_tag;
                 let option_keys: &[&str] = match out_codec_id {
+                    CodecId::Mjpeg => &["q", "jpeg_quality", "g", "bf", "crf", "preset", "profile"],
                     CodecId::Prores => &[
                         "q",
                         "mbs_per_slice",
@@ -4705,6 +4719,15 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
+    if codec == CodecId::Mjpeg {
+        return match src {
+            PixelLayout::GRAY8
+            | PixelLayout::YUV420P
+            | PixelLayout::YUV422P
+            | PixelLayout::YUV444P => src,
+            _ => PixelLayout::YUV420P,
+        };
+    }
     if codec == CodecId::Vp8 {
         return PixelLayout::YUV420P;
     }

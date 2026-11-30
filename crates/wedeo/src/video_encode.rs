@@ -3,6 +3,8 @@ use oxideav_core as ox;
 use wedeo_core::*;
 
 pub(crate) enum Factory {
+    #[cfg(feature = "mjpeg-encode")]
+    Mjpeg,
     #[cfg(feature = "prores")]
     Prores,
     #[cfg(feature = "hevc-encode")]
@@ -34,6 +36,13 @@ mod vpx;
 impl EncoderFactory for Factory {
     fn descriptor(&self) -> &EncoderDescriptor {
         match self {
+            #[cfg(feature = "mjpeg-encode")]
+            Self::Mjpeg => &EncoderDescriptor {
+                codec_id: CodecId::Mjpeg,
+                name: "mjpeg",
+                long_name: "Motion JPEG intra pictures (OxideAV)",
+                media_type: MediaType::Video,
+            },
             #[cfg(feature = "prores")]
             Self::Prores => &EncoderDescriptor {
                 codec_id: CodecId::Prores,
@@ -88,7 +97,7 @@ impl EncoderFactory for Factory {
     ) -> Result<Box<dyn Encoder>> {
         if !matches!(
             self.descriptor().codec_id,
-            CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 | CodecId::Prores
+            CodecId::Mjpeg | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 | CodecId::Prores
         ) && !options.is_empty()
         {
             return Err(Error::unsupported(
@@ -113,6 +122,50 @@ impl EncoderFactory for Factory {
         params.width = Some(v.width);
         params.height = Some(v.height);
         let (make, key_interval): (MakeEncoder, Option<u32>) = match self {
+            #[cfg(feature = "mjpeg-encode")]
+            Self::Mjpeg => {
+                if v.color.range != ColorRange::Full {
+                    return Err(invalid("MJPEG encoder requires full-range samples"));
+                }
+                if v.bit_rate > 0 {
+                    return Err(invalid("target bitrate is unsupported for MJPEG"));
+                }
+                params.pixel_format = Some(match v.layout {
+                    PixelLayout::YUV420P => ox::PixelFormat::YuvJ420P,
+                    PixelLayout::YUV422P => ox::PixelFormat::YuvJ422P,
+                    PixelLayout::YUV444P => ox::PixelFormat::YuvJ444P,
+                    PixelLayout::GRAY8 => ox::PixelFormat::Gray8,
+                    _ => {
+                        return Err(invalid(
+                            "MJPEG encoder accepts eight-bit gray, 4:2:0, 4:2:2 or 4:4:4",
+                        ));
+                    }
+                });
+                let mut quality = None;
+                for &(key, value) in options {
+                    let q = match key {
+                        "jpeg_quality" => {
+                            value.parse::<u32>().ok().filter(|q| (1..=100).contains(q))
+                        }
+                        "q" => value
+                            .parse::<u32>()
+                            .ok()
+                            .filter(|q| (2..=31).contains(q))
+                            .map(|q| 100 - 3 * q),
+                        _ => {
+                            return Err(invalid(format!("unsupported MJPEG encoder option {key}")));
+                        }
+                    }
+                    .ok_or_else(|| invalid(format!("invalid {key} setting")))?;
+                    if quality.replace(q).is_some() {
+                        return Err(invalid("specify only one MJPEG quality setting"));
+                    }
+                }
+                params
+                    .options
+                    .insert("quality", quality.unwrap_or(85).to_string());
+                (Box::new(oxideav_mjpeg::registry::make_encoder), None)
+            }
             #[cfg(feature = "prores")]
             Self::Prores => {
                 let config = super::prores::encode_config(track, v, options)?;
@@ -203,6 +256,7 @@ impl EncoderFactory for Factory {
                 (Packing::Hevc(config), bytes)
             }
             #[cfg(any(
+                feature = "mjpeg-encode",
                 feature = "vp8-encode",
                 feature = "vp9-encode",
                 feature = "prores",
@@ -250,6 +304,7 @@ mod hevc;
 
 enum Packing {
     #[cfg(any(
+        feature = "mjpeg-encode",
         feature = "vp8-encode",
         feature = "vp9-encode",
         feature = "prores",
@@ -305,6 +360,7 @@ impl Encoder for Writer {
             #[cfg(feature = "hevc-encode")]
             Packing::Hevc(_) => hint.target_qp.is_some(),
             #[cfg(any(
+                feature = "mjpeg-encode",
                 feature = "vp8-encode",
                 feature = "vp9-encode",
                 feature = "prores",
@@ -374,6 +430,7 @@ impl Encoder for Writer {
             #[cfg(feature = "hevc-encode")]
             Packing::Hevc(config) => hevc::movie_sample(&packet.data, config)?,
             #[cfg(any(
+                feature = "mjpeg-encode",
                 feature = "vp8-encode",
                 feature = "vp9-encode",
                 feature = "prores",

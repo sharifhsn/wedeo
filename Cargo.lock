@@ -1722,6 +1722,9 @@ name = "oxideav-mjpeg"
 version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "df71808e9e127983b8c27b1f83bcb7eb3badb0d337337086a32a1620d0cf1844"
+dependencies = [
+ "oxideav-core",
+]
 
 [[package]]
 name = "oxideav-mp2"
