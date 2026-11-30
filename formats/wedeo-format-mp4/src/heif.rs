@@ -2,6 +2,7 @@
 use super::{StsdEntry, TrackParseState, boxes};
 use std::collections::BTreeMap;
 use wedeo_core::{BufByteSource, Error, MemorySource, Result, TrackDisposition};
+use wedeo_core::{ImageGrid, ImagePresentation, TrackId};
 
 fn bad(s: &'static str) -> Error {
     Error::invalid_data("heif", s)
@@ -74,6 +75,7 @@ type Props<'a> = Vec<([u8; 4], &'a [u8])>;
 #[derive(Default)]
 struct Table<'a> {
     primary: Option<u32>,
+    references: Vec<([u8; 4], u32, Vec<u32>)>,
     items: Vec<(u32, [u8; 4], &'a [u8])>,
     extents: BTreeMap<u32, (bool, u64, u32)>,
     properties: Props<'a>,
@@ -198,13 +200,7 @@ impl<'a> Table<'a> {
         }
         Ok(())
     }
-    fn track(
-        &self,
-        id: u32,
-        kind: [u8; 4],
-        limit: u64,
-        budget: &mut usize,
-    ) -> Result<TrackParseState> {
+    fn extent(&self, id: u32, limit: u64) -> Result<(u64, u32)> {
         let &(relative, mut pos, size) = self
             .extents
             .get(&id)
@@ -224,6 +220,148 @@ impl<'a> Table<'a> {
         {
             return Err(bad("invalid image extent"));
         }
+        Ok((pos, size))
+    }
+
+    fn references(&mut self, mut r: Reader<'a>) -> Result<()> {
+        let (ver, _) = r.full()?;
+        if ver > 1 {
+            return Err(unsupported("item reference version"));
+        }
+        while !r.0.is_empty() {
+            let (kind, data) = r.atom()?;
+            let mut item = Reader(data);
+            let id = item.id(ver != 0)?;
+            let count = item.uint(2)?;
+            if count > 4096 || self.references.len() >= 4096 {
+                return Err(bad("too many item references"));
+            }
+            let mut targets = Vec::new();
+            for _ in 0..count {
+                targets.push(item.id(ver != 0)?);
+            }
+            self.references.push((kind, id, targets));
+        }
+        Ok(())
+    }
+    fn is_alpha(&self, id: u32) -> bool {
+        self.associations
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .any(|&(i, _)| {
+                self.properties.get(i).is_some_and(|(k, p)| {
+                    k == b"auxC"
+                        && p.get(4..)
+                            .and_then(|b| b.split(|&v| v == 0).next())
+                            .is_some_and(|urn| {
+                                matches!(
+                                    urn,
+                                    b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha"
+                                        | b"urn:mpeg:hevc:2015:auxid:1"
+                                )
+                            })
+                })
+            })
+    }
+    fn grid(
+        &self,
+        id: u32,
+        rows: &[TrackParseState],
+        limit: u64,
+        io: &mut BufByteSource,
+    ) -> Result<ImageGrid> {
+        let locate = |id| {
+            rows.iter()
+                .position(|t| t.track_id == id)
+                .map(|i| TrackId(i as u32))
+                .ok_or_else(|| bad("unknown coded tile"))
+        };
+        if let Some(t) = rows.iter().find(|t| t.track_id == id) {
+            return Ok(ImageGrid {
+                title: self
+                    .items
+                    .iter()
+                    .find(|(i, _, _)| *i == id)
+                    .and_then(|(_, _, name)| {
+                        (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+                    }),
+                item_id: id,
+                tiled: false,
+                width: t.width,
+                height: t.height,
+                columns: 1,
+                tiles: vec![locate(id)?],
+            });
+        }
+        if !self.items.iter().any(|(i, k, _)| *i == id && k == b"grid") {
+            return Err(unsupported("derived image type"));
+        }
+        let (pos, len) = self.extent(id, limit)?;
+        if !matches!(len, 8 | 12) {
+            return Err(bad("invalid grid descriptor size"));
+        }
+        let mark = io.tell();
+        io.seek_abs(pos).map_err(|e| Error::io("heif/grid", &e))?;
+        let data = boxes::read_bytes_vec(io, len as usize)?;
+        io.seek_abs(mark).map_err(|e| Error::io("heif/grid", &e))?;
+        let mut p = Reader(&data);
+        if p.uint(1)? != 0 {
+            return Err(unsupported("grid version"));
+        }
+        let size = match p.uint(1)? {
+            0 => 2,
+            1 => 4,
+            _ => return Err(bad("invalid grid flags")),
+        };
+        let heights = p.uint(1)? as usize + 1;
+        let columns = p.uint(1)? as usize + 1;
+        let width = p.uint(size)? as u32;
+        let height = p.uint(size)? as u32;
+        if !p.0.is_empty()
+            || width == 0
+            || height == 0
+            || u64::from(width) * u64::from(height) > 32 * 1024 * 1024
+        {
+            return Err(bad("invalid grid dimensions"));
+        }
+        let (_, _, items) = self
+            .references
+            .iter()
+            .find(|(k, from, _)| k == b"dimg" && *from == id)
+            .ok_or_else(|| bad("missing tile references"))?;
+        if items.len() != columns * heights {
+            return Err(bad("tile count differs from grid"));
+        }
+        let tiles = items
+            .iter()
+            .map(|i| locate(*i))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ImageGrid {
+            title: self
+                .items
+                .iter()
+                .find(|(i, _, _)| *i == id)
+                .and_then(|(_, _, name)| {
+                    (!name.is_empty()).then(|| String::from_utf8_lossy(name).into_owned())
+                }),
+            item_id: id,
+            tiled: true,
+            width,
+            height,
+            columns,
+            tiles,
+        })
+    }
+
+    fn track(
+        &self,
+        id: u32,
+        kind: [u8; 4],
+        limit: u64,
+        budget: &mut usize,
+    ) -> Result<TrackParseState> {
+        let (pos, size) = self.extent(id, limit)?;
         let mut entry = StsdEntry::empty(kind);
         let props = self
             .associations
@@ -259,12 +397,12 @@ impl<'a> Table<'a> {
                     boxes::apply_video_property(&mut entry, &k, &mut io, data.len() as u64)?;
                 }
                 b"pixi" | b"ispe" => {}
-                b"auxC" => return Err(unsupported("auxiliary image composition")),
+                b"auxC" => {}
                 _ if essential => return Err(unsupported("unknown essential image property")),
                 _ => {}
             }
         }
-        if t.width == 0 || t.height == 0 || entry.extradata.is_empty() {
+        if t.width == 0 || t.height == 0 || (kind == *b"hvc1" && entry.extradata.is_empty()) {
             return Err(bad("missing coded image configuration"));
         }
         if angle != 0 || flip.is_some() {
@@ -289,7 +427,13 @@ impl<'a> Table<'a> {
     }
 }
 
-pub(super) fn tracks(data: &[u8], base: u64, limit: u64) -> Result<Vec<TrackParseState>> {
+pub(super) struct Index {
+    pub tracks: Vec<TrackParseState>,
+    pub grids: Vec<ImageGrid>,
+    pub presentation: Option<ImagePresentation>,
+}
+
+pub(super) fn tracks(data: &[u8], base: u64, limit: u64, io: &mut BufByteSource) -> Result<Index> {
     let mut r = Reader(data);
     let (v, _) = r.full()?;
     if v != 0 {
@@ -304,6 +448,7 @@ pub(super) fn tracks(data: &[u8], base: u64, limit: u64) -> Result<Vec<TrackPars
                 let (v, _) = p.full()?;
                 t.primary = Some(p.id(v != 0)?);
             }
+            b"iref" => t.references(Reader(payload))?,
             b"iinf" => t.info(Reader(payload))?,
             b"iloc" => t.locations(Reader(payload))?,
             b"iprp" => t.properties(Reader(payload))?,
@@ -325,12 +470,67 @@ pub(super) fn tracks(data: &[u8], base: u64, limit: u64) -> Result<Vec<TrackPars
                 track.title = Some(String::from_utf8_lossy(name).into_owned());
             }
             rows.push(track);
-        } else if t.primary == Some(id) {
-            return Err(unsupported("derived primary image"));
         }
     }
-    if !rows.iter().any(|r| Some(r.track_id) == t.primary) {
-        return Err(bad("missing primary coded image"));
+    let primary = t.primary.ok_or_else(|| bad("missing primary image"))?;
+    let mut aux = None;
+    for (kind, from, to) in &t.references {
+        if kind == b"auxl"
+            && to.contains(&primary)
+            && t.is_alpha(*from)
+            && aux.replace(*from).is_some()
+        {
+            return Err(bad("multiple auxiliary alpha images"));
+        }
     }
-    Ok(rows)
+    let grids = t
+        .items
+        .iter()
+        .filter(|(_, k, _)| k == b"grid")
+        .map(|(id, _, _)| t.grid(*id, &rows, limit, io))
+        .collect::<Result<Vec<_>>>()?;
+    if aux.is_some() || !rows.iter().any(|r| r.track_id == primary) {
+        let mut component = |id| match grids.iter().find(|g| g.item_id == id) {
+            Some(g) => Ok(g.clone()),
+            None => t.grid(id, &rows, limit, io),
+        };
+        let color = component(primary)?;
+        let alpha = aux.map(component).transpose()?;
+        if t.references.iter().any(|(k, from, to)| {
+            k == b"prem" && *from == primary && aux.is_some_and(|id| to.contains(&id))
+        }) {
+            return Err(unsupported("premultiplied auxiliary image presentation"));
+        }
+        let image = t.track(primary, *b"grid", limit, &mut budget)?;
+        let entry = image
+            .stsd_entry
+            .ok_or_else(|| bad("missing presentation properties"))?;
+        let aux_props = aux
+            .map(|id| t.track(id, *b"grid", limit, &mut budget))
+            .transpose()?;
+        let alpha_crop = aux_props
+            .as_ref()
+            .and_then(|p| p.stsd_entry.as_ref())
+            .map_or(wedeo_core::CropRect::ZERO, |p| p.crop);
+        let alpha_matrix = aux_props.and_then(|p| p.display_matrix);
+        let presentation = ImagePresentation {
+            alpha_crop,
+            alpha_matrix,
+            color,
+            alpha,
+            crop: entry.crop,
+            display_matrix: image.display_matrix,
+            sar: entry.sar.unwrap_or(wedeo_core::Rational::new(1, 1)),
+        };
+        return Ok(Index {
+            tracks: rows,
+            grids,
+            presentation: Some(presentation),
+        });
+    }
+    Ok(Index {
+        tracks: rows,
+        grids,
+        presentation: None,
+    })
 }

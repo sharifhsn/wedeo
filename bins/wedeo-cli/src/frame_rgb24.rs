@@ -28,7 +28,7 @@ fn image_error(err: image::ImageError) -> Error {
 fn still_picture(
     reg: &Registry,
     path: &str,
-    wide: Option<bool>,
+    requested: Option<PixelLayout>,
     hint: Option<ImageFormat>,
     reduce: u32,
 ) -> Result<Option<DynamicImage>> {
@@ -46,7 +46,7 @@ fn still_picture(
                 Box::new(wedeo::core::MemorySource::new(bytes)),
                 length,
                 reduce,
-                wide,
+                requested,
             )
             .map(Some);
         }
@@ -69,7 +69,7 @@ fn still_picture(
             Box::new(wedeo::core::FileSource::from_file(file.into_inner())),
             length,
             reduce,
-            wide,
+            requested,
         )
         .map(Some);
     }
@@ -260,7 +260,7 @@ fn heif_picture(
     source: Box<dyn wedeo::core::ByteSource>,
     length: u64,
     reduce: u32,
-    wide: Option<bool>,
+    requested: Option<PixelLayout>,
 ) -> Result<DynamicImage> {
     if reduce != 0 {
         return Err(Error::invalid_argument(
@@ -271,17 +271,22 @@ fn heif_picture(
     if length > MAX_ENCODED_BYTES {
         return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
     }
-    let mut reader = VideoReader::from_source(reg, source, ErrorPolicy::Strict)?;
+    let mut reader = VideoReader::from_source_for_output(
+        reg,
+        source,
+        ErrorPolicy::Strict,
+        requested.or(Some(PixelLayout::RGBA8)),
+    )?;
     dimensions(reader.params().width, reader.params().height)?;
     let frame = reader
         .next_frame()?
         .ok_or_else(|| Error::invalid_data(NAME, "missing coded image"))?;
-    let wide = wide.unwrap_or(frame.layout.depth.bits() > 8);
-    let layout = if wide {
+    let layout = requested.unwrap_or(if frame.layout.depth.bits() > 8 {
         PixelLayout::RGBA64LE
     } else {
         PixelLayout::RGBA8
-    };
+    });
+    let wide = layout == PixelLayout::RGBA64LE;
     let image = crate::scale::convert_still(frame, reader.params(), layout)?;
     let (w, h) = (image.width, image.height);
     let plane = image
@@ -296,7 +301,9 @@ fn heif_picture(
                 .ok_or_else(|| Error::invalid_data(NAME, "incomplete image row"))?,
         );
     }
-    if wide {
+    if layout == PixelLayout::RGB24 {
+        image::RgbImage::from_raw(w, h, pixels).map(DynamicImage::ImageRgb8)
+    } else if wide {
         let samples = pixels
             .as_chunks::<2>()
             .0
@@ -354,8 +361,8 @@ pub(crate) fn convert(reg: &Registry, args: &[String]) -> Result<()> {
         _ => return Err(Error::invalid_argument("frame-image", USAGE)),
     };
     let wide = match format.as_str() {
-        "rgba8" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "tga" => Some(false),
-        "rgba64le" => Some(true),
+        "rgba8" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "tga" => Some(PixelLayout::RGBA8),
+        "rgba64le" => Some(PixelLayout::RGBA64LE),
         _ => None,
     };
     let image = still_picture(reg, path, wide, hint, reduce)?
@@ -442,7 +449,7 @@ pub(crate) fn convert(reg: &Registry, args: &[String]) -> Result<()> {
 }
 
 fn first_picture(reg: &Registry, path: &str) -> Result<RgbImage> {
-    if let Some(image) = still_picture(reg, path, Some(false), None, 0)? {
+    if let Some(image) = still_picture(reg, path, Some(PixelLayout::RGB24), None, 0)? {
         return Ok(image.into_rgb8());
     }
 

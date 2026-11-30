@@ -205,7 +205,15 @@ wedeo ffmpeg -i photo.avif -c:v copy preserved.mp4
 wedeo ffmpeg -i sequence.ivf -frames:v 1 -c:v copy -f avif pipe:1 > first.avif
 ```
 
-Direct AVIF and HEIC input accepts contiguous coded image items from files and stdin, including multiple images, clean apertures, mirroring and quarter-turn rotations. The default image is the primary item. Select another with `-map 0:v:1`. The AVIF writer accepts one independent AV1 picture. Compressed copy preserves its coded data. Fresh encoding uses rav1e with 8-, 10- or 12-bit planar samples. A lower `-qp` within 1–255 requests higher quality. The single-image writer currently exports color only. Tiled and auxiliary-alpha presentations need additional group handling.
+Direct AVIF and HEIC input accepts contiguous coded image items from files and stdin, including multiple images, clean apertures, mirroring and quarter-turn rotations. The default image is the primary item. Select another with `-map 0:v:1`. The still AVIF writer accepts one independent AV1 color picture and an optional matching monochrome alpha picture. Compressed copy preserves the coded samples. Fresh encoding uses rav1e with 8-, 10- or 12-bit planar samples. A lower `-qp` within 1–255 requests higher quality. For a pair of stored color and alpha streams, map both to preserve transparency during copy:
+
+```sh
+wedeo ffmpeg -i transparent.avif -map 0:v:0 -map 0:v:1 -c:v copy preserved.avif
+wedeo frame-image --to rgba8 tiled.avif > image.rgba
+wedeo ffprobe -show_entries stream_group=index,id,type,nb_streams:stream_group_components -of json tiled.avif
+```
+
+The default display path assembles tile grids, clips the edge tiles to the visible image and merges a linked straight-alpha component. `-map 0:g:0` selects the first group's physical member streams. Explicit video mappings retain the original 10- or 12-bit component precision. FFmpeg's alpha filter combines 8-bit components for display. Animation and premultiplied auxiliary-alpha composition remain open.
 
 ### Resize a video
 

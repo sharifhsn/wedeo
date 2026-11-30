@@ -44,10 +44,10 @@ pub use io::{
 };
 pub use media::{
     AacGapless, Attachment, AudioExtent, AudioGapless, Chapter, CodecId, ContainerHeader,
-    DataStreamParams, EditSegment, MasteringDisplayMeta, MediaType, MediaUnit, Metadata, Packet,
-    PacketFlags, PositionedPlane, ReplayGain, SeekTarget, SideData, StreamParams, SubtitleEvent,
-    SubtitleFormat, SubtitlePayload, SubtitleStreamParams, TimedData, TrackDescriptor,
-    TrackDisposition, TrackId,
+    DataStreamParams, EditSegment, ImageGrid, ImagePresentation, MasteringDisplayMeta, MediaType,
+    MediaUnit, Metadata, Packet, PacketFlags, PositionedPlane, ReplayGain, SeekTarget, SideData,
+    StreamParams, SubtitleEvent, SubtitleFormat, SubtitlePayload, SubtitleStreamParams, TimedData,
+    TrackDescriptor, TrackDisposition, TrackId,
 };
 pub use registry::Registry;
 pub use sync_plane::{

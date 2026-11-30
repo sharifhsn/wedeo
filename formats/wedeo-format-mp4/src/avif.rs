@@ -21,8 +21,7 @@ impl MuxerFactory for Factory {
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
         Ok(Box::new(Writer {
             sink,
-            track: None,
-            picture: None,
+            tracks: Vec::new(),
         }))
     }
 }
@@ -118,20 +117,7 @@ fn orientation(matrix: [i32; 9]) -> Result<Vec<(&'static [u8; 4], Vec<u8>)>> {
     Err(Error::unsupported("avif", "non-orthogonal image matrix"))
 }
 
-fn metadata(v: &VideoStreamParams, pic: &Picture, offset: u32) -> Result<Vec<u8>> {
-    let mut handler = vec![0; 4];
-    handler.extend_from_slice(b"pict");
-    handler.extend_from_slice(&[0; 12]);
-    handler.extend_from_slice(b"PictureHandler\0");
-    let mut meta = full_box(b"hdlr", 0, 0, &handler);
-    meta.extend(full_box(b"pitm", 0, 0, &1u16.to_be_bytes()));
-    let mut loc = vec![0x44, 0, 0, 1, 0, 1, 0, 0, 0, 1];
-    loc.extend(offset.to_be_bytes());
-    loc.extend((pic.bytes.len() as u32).to_be_bytes());
-    meta.extend(full_box(b"iloc", 0, 0, &loc));
-    let mut info = 1u16.to_be_bytes().to_vec();
-    info.extend(full_box(b"infe", 2, 0, b"\x00\x01\x00\x00av01Color\x00"));
-    meta.extend(full_box(b"iinf", 0, 0, &info));
+fn properties(v: &VideoStreamParams, pic: &Picture, alpha: bool) -> Result<Vec<Vec<u8>>> {
     let mut dims = v.width.to_be_bytes().to_vec();
     dims.extend(v.height.to_be_bytes());
     let s = &pic.sequence;
@@ -142,11 +128,20 @@ fn metadata(v: &VideoStreamParams, pic: &Picture, offset: u32) -> Result<Vec<u8>
         full_box(b"ispe", 0, 0, &dims),
         full_box(b"pixi", 0, 0, &precision),
         mp4_box(b"av1C", &pic.config),
-        write_colr(if v.color == ColorDesc::UNSPECIFIED {
-            s.color
+        if alpha {
+            full_box(
+                b"auxC",
+                0,
+                0,
+                b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0",
+            )
         } else {
-            v.color
-        }),
+            write_colr(if v.color == ColorDesc::UNSPECIFIED {
+                s.color
+            } else {
+                v.color
+            })
+        },
     ];
     if v.crop != CropRect::ZERO {
         props.push(write_clap(v.width, v.height, v.crop));
@@ -159,73 +154,154 @@ fn metadata(v: &VideoStreamParams, pic: &Picture, offset: u32) -> Result<Vec<u8>
             props.push(mp4_box(tag, &data));
         }
     }
-    let mut assoc = vec![0, 0, 0, 1, 0, 1, props.len() as u8];
-    assoc.extend((1..=props.len() as u8).map(|i| if i == 3 { i | 0x80 } else { i }));
-    let mut group = mp4_box(b"ipco", &props.concat());
-    group.extend(full_box(b"ipma", 0, 0, &assoc));
+    Ok(props)
+}
+
+fn metadata(items: &[(&VideoStreamParams, &Picture)], mut offset: u32) -> Result<Vec<u8>> {
+    let mut handler = vec![0; 4];
+    handler.extend(b"pict");
+    handler.extend([0; 12]);
+    handler.extend(b"PictureHandler\0");
+    let mut meta = full_box(b"hdlr", 0, 0, &handler);
+    meta.extend(full_box(b"pitm", 0, 0, &1u16.to_be_bytes()));
+    let count = items.len() as u16;
+    let mut loc = vec![0x44, 0];
+    loc.extend(count.to_be_bytes());
+    let mut info = count.to_be_bytes().to_vec();
+    let mut associations = u32::from(count).to_be_bytes().to_vec();
+    let mut all_properties = Vec::new();
+    let mut index = 1u8;
+    for (i, (v, pic)) in items.iter().enumerate() {
+        let id = (i as u16 + 1).to_be_bytes();
+        let alpha = i == 1;
+        loc.extend(id);
+        loc.extend([0, 0, 0, 1]);
+        loc.extend(offset.to_be_bytes());
+        loc.extend((pic.bytes.len() as u32).to_be_bytes());
+        offset = offset
+            .checked_add(pic.bytes.len() as u32)
+            .ok_or_else(|| bad("image extent overflow"))?;
+        let mut infe = id.to_vec();
+        infe.extend([0; 2]);
+        infe.extend(b"av01");
+        infe.extend(if alpha { b"Alpha\0" } else { b"Color\0" });
+        info.extend(full_box(b"infe", 2, u32::from(alpha), &infe));
+        let props = properties(v, pic, alpha)?;
+        associations.extend(id);
+        associations.push(props.len() as u8);
+        for (k, prop) in props.into_iter().enumerate() {
+            all_properties.extend(prop);
+            associations.push(if k == 2 { index | 0x80 } else { index });
+            index += 1;
+        }
+    }
+    meta.extend(full_box(b"iloc", 0, 0, &loc));
+    meta.extend(full_box(b"iinf", 0, 0, &info));
+    if count == 2 {
+        meta.extend(full_box(
+            b"iref",
+            0,
+            0,
+            &mp4_box(b"auxl", &[0, 2, 0, 1, 0, 1]),
+        ));
+    }
+    let mut group = mp4_box(b"ipco", &all_properties);
+    group.extend(full_box(b"ipma", 0, 0, &associations));
     meta.extend(mp4_box(b"iprp", &group));
     Ok(full_box(b"meta", 0, 0, &meta))
 }
 
-struct Writer {
-    sink: Box<dyn ByteSink>,
-    track: Option<(TrackId, VideoStreamParams)>,
+struct OutputItem {
+    id: TrackId,
+    video: VideoStreamParams,
     picture: Option<Picture>,
 }
+struct Writer {
+    sink: Box<dyn ByteSink>,
+    tracks: Vec<OutputItem>,
+}
 impl Muxer for Writer {
-    fn write_header(&mut self, header: &ContainerHeader) -> Result<()> {
-        let [t] = header.tracks.as_slice() else {
-            return Err(bad("still AVIF requires one color track"));
-        };
-        let v = t
-            .params
-            .video()
-            .filter(|_| t.codec_id == CodecId::Av1)
-            .ok_or_else(|| bad("requires AV1 video"))?;
-        self.track = Some((t.id, v.clone()));
+    fn write_header(&mut self, h: &ContainerHeader) -> Result<()> {
+        if !(1..=2).contains(&h.tracks.len()) {
+            return Err(bad(
+                "still AVIF requires color and optional monochrome alpha",
+            ));
+        }
+        for t in &h.tracks {
+            let v = t
+                .params
+                .video()
+                .filter(|_| t.codec_id == CodecId::Av1)
+                .ok_or_else(|| bad("requires AV1 video"))?;
+            self.tracks.push(OutputItem {
+                id: t.id,
+                video: v.clone(),
+                picture: None,
+            });
+        }
         Ok(())
     }
     fn write_packet(&mut self, p: &Packet) -> Result<()> {
-        if self.picture.is_some() {
+        let t = self
+            .tracks
+            .iter_mut()
+            .find(|t| t.id == p.track_id)
+            .ok_or_else(|| bad("unexpected image track"))?;
+        if t.picture.is_some() {
             return Err(Error::unsupported(
                 "avif",
                 "multiple pictures require an animated AVIF writer",
             ));
         }
-        let (id, video) = self
-            .track
-            .as_ref()
-            .ok_or_else(|| bad("missing output header"))?;
-        if *id != p.track_id {
-            return Err(bad("unexpected image track"));
-        }
-        self.picture = Some(Picture::parse(p, video)?);
+        t.picture = Some(Picture::parse(p, &t.video)?);
         Ok(())
     }
     fn finalize(mut self: Box<Self>) -> Result<()> {
-        let (_, v) = self.track.take().ok_or_else(|| bad("missing header"))?;
-        let pic = self.picture.take().ok_or_else(|| bad("missing image"))?;
+        let items = self
+            .tracks
+            .iter()
+            .map(|t| {
+                Ok((
+                    &t.video,
+                    t.picture.as_ref().ok_or_else(|| bad("missing image"))?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let &(v, pic) = items.first().ok_or_else(|| bad("missing header"))?;
+        if let Some((a, aux)) = items.get(1)
+            && (!aux.sequence.monochrome
+                || (v.width, v.height, pic.sequence.bit_depth)
+                    != (a.width, a.height, aux.sequence.bit_depth))
+        {
+            return Err(bad(
+                "alpha must be monochrome with the color image dimensions and bit depth",
+            ));
+        }
         let mut brands = b"avif\0\0\0\0avifmif1miaf".to_vec();
         if pic.sequence.bit_depth <= 10 {
-            if pic.sequence.monochrome
-                || (!pic.sequence.subsampling_x && !pic.sequence.subsampling_y)
-            {
-                brands.extend(b"MA1A");
-            } else {
-                brands.extend(b"MA1B");
-            }
+            brands.extend(
+                if pic.sequence.monochrome
+                    || (!pic.sequence.subsampling_x && !pic.sequence.subsampling_y)
+                {
+                    b"MA1A"
+                } else {
+                    b"MA1B"
+                },
+            );
         }
         let ftyp = mp4_box(b"ftyp", &brands);
-        let start = ftyp.len() + metadata(&v, &pic, 0)?.len() + 8;
-        let meta = metadata(&v, &pic, start as u32)?;
-        for b in [
-            &ftyp[..],
-            &meta,
-            &(pic.bytes.len() as u32 + 8).to_be_bytes(),
-            b"mdat",
-            &pic.bytes,
-        ] {
-            self.sink.write_all(b).map_err(|e| Error::io("avif", &e))?;
+        let start = ftyp.len() + metadata(&items, 0)?.len() + 8;
+        let meta = metadata(&items, start as u32)?;
+        let mdat = 8 + items.iter().map(|(_, p)| p.bytes.len() as u32).sum::<u32>();
+        for data in [&ftyp[..], &meta, &mdat.to_be_bytes(), b"mdat"] {
+            self.sink
+                .write_all(data)
+                .map_err(|e| Error::io("avif", &e))?;
+        }
+        for (_, p) in items {
+            self.sink
+                .write_all(&p.bytes)
+                .map_err(|e| Error::io("avif", &e))?;
         }
         self.sink.flush().map_err(|e| Error::io("avif", &e))
     }

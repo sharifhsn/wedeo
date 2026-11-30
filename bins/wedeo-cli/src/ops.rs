@@ -2352,6 +2352,7 @@ fn build_transcode_graph(
                 })
                 .unwrap_or_default(),
         )?;
+        demuxer = prepare_image_input(reg, demuxer, req, req.stream_maps.is_empty(), &out_fmt)?;
         demuxer = crate::input_clock::hevc::transcode_input(
             demuxer,
             req,
@@ -4790,6 +4791,29 @@ pub(crate) fn packet_contract_from_track(t: &TrackDescriptor) -> PacketContract 
         _ => PacketFraming::Raw,
     };
     PacketContract::new(t.codec_id, framing).with_extradata(extradata)
+}
+
+pub(crate) fn prepare_image_input(
+    reg: &Registry,
+    demuxer: Box<dyn Demuxer>,
+    req: &TranscodeReq,
+    automatic: bool,
+    out_fmt: &str,
+) -> Result<Box<dyn Demuxer>> {
+    if !automatic
+        || req.no_video
+        || !muxer_supports_media(out_fmt, MediaType::Video)
+        || demuxer.header().image_presentation.is_none()
+    {
+        return Ok(demuxer);
+    }
+    if req.video_codec.as_deref() == Some("copy") {
+        return Err(Error::unsupported(
+            "heif",
+            "composited images require encoding; map a coded track for packet copy",
+        ));
+    }
+    wedeo::still_group::present(reg, demuxer, req.pixel_layout)
 }
 
 fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {

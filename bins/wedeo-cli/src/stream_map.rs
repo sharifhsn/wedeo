@@ -101,6 +101,7 @@ pub(crate) fn best_audio<'a>(
 #[derive(Debug, Clone)]
 pub(crate) struct Rule {
     input: usize,
+    group: Option<usize>,
     kind: Option<MediaType>,
     exclude_art: bool,
     index: Option<usize>,
@@ -137,6 +138,12 @@ impl Rule {
         };
         let mut parts = body.split(':').peekable();
         let input = parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?;
+        let group = if parts.peek().copied() == Some("g") {
+            parts.next();
+            Some(parts.next().ok_or_else(bad)?.parse().map_err(|_| bad())?)
+        } else {
+            None
+        };
         let exclude_art = parts.peek().copied() == Some("V");
         let kind = match parts.peek().copied() {
             Some("a") => Some(MediaType::Audio),
@@ -169,6 +176,7 @@ impl Rule {
         }
         Ok(Self {
             input,
+            group,
             kind,
             exclude_art,
             index,
@@ -180,13 +188,33 @@ impl Rule {
     }
     pub(crate) fn matching_ports<'a>(
         &'a self,
-        tracks: &'a [TrackDescriptor],
+        header: &'a ContainerHeader,
+        visible: usize,
     ) -> impl Iterator<Item = usize> + 'a {
         let (skip, count) = self.index.map_or((0, usize::MAX), |index| (index, 1));
-        tracks
+        header
+            .tracks
             .iter()
+            .take(visible)
             .enumerate()
-            .filter(|(_, track)| self.matches(track))
+            .filter(move |(_, track)| {
+                self.matches(track)
+                    && self.group.is_none_or(|index| {
+                        if let Some(grid) = header.image_grids.get(index) {
+                            return grid.tiles.contains(&track.id);
+                        }
+                        if index != header.image_grids.len() {
+                            return false;
+                        }
+                        header.image_presentation.as_ref().is_some_and(|p| {
+                            p.alpha.as_ref().is_some_and(|a| {
+                                [&p.color, a]
+                                    .into_iter()
+                                    .any(|g| !g.tiled && g.tiles.contains(&track.id))
+                            })
+                        })
+                    })
+            })
             .map(|(port, _)| port)
             .skip(skip)
             .take(count)
@@ -243,7 +271,7 @@ pub(crate) fn ordered_enabled<'a>(
             Error::invalid_argument("ffmpeg", format!("invalid input index {}", rule.input))
         })?;
         let mut selection: Vec<_> = rule
-            .matching_ports(&header.tracks)
+            .matching_ports(header, header.tracks.len())
             .map(|port| (rule.input, port))
             .collect();
         if rule.remove {

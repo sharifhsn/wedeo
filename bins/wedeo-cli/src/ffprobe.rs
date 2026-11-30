@@ -4,6 +4,7 @@ use crate::ffmpeg_compat::{ffmpeg_bsfs_text, ffmpeg_version_text, next_arg, stri
 use crate::input_clock::{RawInput, stdin_source};
 use crate::json::JsonValue;
 use crate::ops::{InspectReport, InspectReq, inspect_open};
+mod groups;
 mod metadata;
 mod packet;
 mod writer;
@@ -95,7 +96,17 @@ impl Sections {
         self.0.insert(name.into(), None);
         for child in match name {
             "packet" => &["packet_side_data", "packet_tags"][..],
-            "stream" => &["stream_tags"][..],
+            "stream" => &["stream_tags", "stream_side_data"][..],
+            "stream_group" => &[
+                "stream_group_components",
+                "stream_group_stream",
+                "stream_group_disposition",
+                "stream_group_stream_tags",
+                "stream_group_tags",
+                "stream_group_side_data",
+                "stream_group_stream_disposition",
+                "stream_group_stream_side_data_list",
+            ][..],
             "chapter" => &["chapter_tags"][..],
             "format" => &["format_tags"][..],
             _ => &[],
@@ -115,6 +126,16 @@ impl Sections {
                     | "packet_tags"
                     | "stream"
                     | "stream_tags"
+                    | "stream_side_data"
+                    | "stream_group"
+                    | "stream_group_components"
+                    | "stream_group_stream"
+                    | "stream_group_disposition"
+                    | "stream_group_stream_tags"
+                    | "stream_group_tags"
+                    | "stream_group_side_data"
+                    | "stream_group_stream_disposition"
+                    | "stream_group_stream_side_data_list"
                     | "chapter"
                     | "chapter_tags"
                     | "format"
@@ -141,7 +162,8 @@ impl Sections {
     }
     fn active(&self, section: &str) -> bool {
         self.0.iter().any(|(k, v)| {
-            (k == section || k.strip_prefix(section).is_some_and(|s| s.starts_with('_')))
+            !(section == "stream" && k.starts_with("stream_group"))
+                && (k == section || k.strip_prefix(section).is_some_and(|s| s.starts_with('_')))
                 && v.as_ref().is_none_or(|s| !s.is_empty())
         })
     }
@@ -150,11 +172,51 @@ impl Sections {
             return;
         };
         fields.retain_mut(|(key, value)| {
+            if name == "stream_group_stream" && key == "disposition" {
+                if !self.active("stream_group_stream_disposition") {
+                    return false;
+                }
+                self.fields("stream_group_stream_disposition", value, json);
+                return true;
+            }
+            if name == "stream_group" {
+                match (key.as_str(), &mut *value) {
+                    ("components", JsonValue::Arr(_)) => {
+                        return self.active("stream_group_components");
+                    }
+                    ("streams", JsonValue::Arr(rows)) => {
+                        for row in rows {
+                            self.fields("stream_group_stream", row, json);
+                        }
+                        return true;
+                    }
+                    ("stream_groups", JsonValue::Arr(rows)) => {
+                        for row in rows {
+                            self.fields("stream_group", row, json);
+                        }
+                        return true;
+                    }
+                    ("disposition", obj) => {
+                        if !self.active("stream_group_disposition") {
+                            return false;
+                        }
+                        self.fields("stream_group_disposition", obj, json);
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
             if key == "side_data_list"
                 && let JsonValue::Arr(rows) = value
             {
                 for row in rows {
-                    self.fields("packet_side_data", row, json);
+                    let child = match name {
+                        "stream" => "stream_side_data",
+                        "stream_group" => "stream_group_side_data",
+                        "stream_group_stream" => "stream_group_stream_side_data_list",
+                        _ => "packet_side_data",
+                    };
+                    self.fields(child, row, json);
                 }
                 return true;
             }
@@ -176,7 +238,7 @@ fn io(e: std::io::Error) -> Error {
 }
 
 pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Result<()> {
-    const USAGE: &str = "Usage: ffprobe [-show_packets] [-show_streams] [-show_format] [-show_entries sections] [-of json] <input>";
+    const USAGE: &str = "Usage: ffprobe [-show_packets] [-show_streams] [-show_stream_groups] [-show_format] [-show_entries sections] [-of json] <input>";
     if args.is_empty() {
         return writeln!(out, "{USAGE}").map_err(io);
     }
@@ -267,6 +329,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
             }
             "-show_packets" => sections.enable("packet"),
             "-show_streams" => sections.enable("stream"),
+            "-show_stream_groups" => sections.enable("stream_group"),
             "-show_format" => sections.enable("format"),
             "-show_chapters" => sections.enable("chapter"),
             "-show_entries" => sections.entries(&next_arg(args, &mut i, arg)?)?,
@@ -498,18 +561,31 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
                 Some(rescale_q(ticks, clock.output, TIME_BASE_Q) as f64 / 1_000_000.0);
         }
     }
+    let show_groups = sections.active("stream_group");
     let meta = metadata_json(
         &rep,
-        streams,
+        streams || show_groups,
         show_format,
         chapters,
         &selected,
         &clocks,
         (count || packets).then_some(&counts),
     );
-    let JsonValue::Obj(groups) = meta else {
+    let JsonValue::Obj(mut groups) = meta else {
         unreachable!()
     };
+    if show_groups {
+        let all = groups
+            .iter()
+            .find(|(k, _)| k == "streams")
+            .and_then(|(_, v)| v.as_arr())
+            .unwrap_or(&[]);
+        let value = groups::report(&header, all);
+        if !streams {
+            groups.retain(|(k, _)| k != "streams");
+        }
+        groups.insert(0, ("stream_groups".into(), value));
+    }
     let mut first_group = !packets;
     for (group, value) in groups {
         let name = group.trim_end_matches('s');

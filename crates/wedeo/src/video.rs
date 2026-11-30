@@ -33,7 +33,7 @@ impl VideoReader {
         let path_ref = path.as_ref();
         let ext = path_ref.extension().and_then(|e| e.to_str());
         let src = FileSource::open(path_ref)?;
-        Self::from_source_with_ext(reg, Box::new(src), ext, policy)
+        Self::from_source_with_ext(reg, Box::new(src), ext, policy, None)
     }
 
     /// Open a video stream from any [`ByteSource`].
@@ -42,7 +42,17 @@ impl VideoReader {
         source: Box<dyn ByteSource>,
         policy: ErrorPolicy,
     ) -> Result<Self> {
-        Self::from_source_with_ext(reg, source, None, policy)
+        Self::from_source_with_ext(reg, source, None, policy, None)
+    }
+
+    /// Select an alpha-merge format when rendering grouped still images.
+    pub fn from_source_for_output(
+        reg: &Registry,
+        source: Box<dyn ByteSource>,
+        policy: ErrorPolicy,
+        output: Option<wedeo_core::PixelLayout>,
+    ) -> Result<Self> {
+        Self::from_source_with_ext(reg, source, None, policy, output)
     }
 
     fn from_source_with_ext(
@@ -50,8 +60,9 @@ impl VideoReader {
         source: Box<dyn ByteSource>,
         ext: Option<&str>,
         policy: ErrorPolicy,
+        output: Option<wedeo_core::PixelLayout>,
     ) -> Result<Self> {
-        let (inner, track) = TrackReader::open(reg, source, ext, MediaType::Video, policy)?;
+        let (inner, track) = TrackReader::open(reg, source, ext, MediaType::Video, policy, output)?;
         let StreamParams::Video(params) = track.params else {
             return Err(Error::internal(
                 "wedeo::video::VideoReader",

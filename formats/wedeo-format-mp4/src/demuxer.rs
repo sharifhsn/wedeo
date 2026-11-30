@@ -440,6 +440,7 @@ impl Mp4Demuxer {
         let mut is_fragmented = false;
         let mut found_moov = false;
         let mut still_brand = false;
+        let mut image_index = None;
         let mut has_movie_header = false;
         let mut parsed_metadata = Metadata::new();
         let mut parsed_chapters: Vec<Chapter> = Vec::new();
@@ -472,7 +473,9 @@ impl Mp4Demuxer {
                     return Err(Error::invalid_data("heif", "oversized item metadata"));
                 }
                 let data = boxes::read_bytes_vec(&mut io, len as usize)?;
-                track_states = heif::tracks(&data, start, file_limit)?;
+                let index = heif::tracks(&data, start, file_limit, &mut io)?;
+                track_states = index.tracks;
+                image_index = Some((index.grids, index.presentation));
                 break;
             }
             if &hdr.box_type == b"moov" {
@@ -515,6 +518,10 @@ impl Mp4Demuxer {
         }
 
         let mut header = ContainerHeader::new("mp4");
+        if let Some((grids, presentation)) = image_index {
+            header.image_grids = grids;
+            header.image_presentation = presentation;
+        }
         let mut tracks = Vec::new();
 
         for (idx, tps) in track_states.iter().enumerate() {

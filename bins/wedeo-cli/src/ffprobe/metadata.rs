@@ -1,5 +1,19 @@
 use super::{InspectReport, JsonValue, ProbeClock, file_size, seconds};
 
+pub(super) fn matrix_data(m: [i32; 9]) -> JsonValue {
+    use std::fmt::Write;
+    let mut text = String::from("\n");
+    for (i, row) in m.as_chunks::<3>().0.iter().enumerate() {
+        writeln!(text, "{i:08}: {:12}{:12}{:12}", row[0], row[1], row[2])
+            .expect("writing to String");
+    }
+    let rotation = -(f64::from(m[1]).atan2(f64::from(m[0])).to_degrees().round() as i64);
+    JsonValue::Arr(vec![JsonValue::obj(vec![
+        ("side_data_type", JsonValue::Str("Display Matrix".into())),
+        ("displaymatrix", JsonValue::Str(text)),
+        ("rotation", JsonValue::Int(rotation)),
+    ])])
+}
 pub(super) fn metadata_json(
     rep: &InspectReport,
     show_streams: bool,
@@ -31,6 +45,9 @@ pub(super) fn metadata_json(
                 ("codec_type".into(), JsonValue::Str(t.media_type.clone())),
                 ("time_base".into(), JsonValue::Str(clock.output.to_string())),
             ];
+            if let Some(matrix) = clock.display_matrix {
+                obj.push(("side_data_list".into(), matrix_data(matrix)));
+            }
             if let Some(id) = clock.container_id {
                 obj.push(("id".into(), JsonValue::Str(format!("0x{id:x}"))));
             }

@@ -134,6 +134,12 @@ pub fn open_demuxer_with_options(
                 {
                     break;
                 }
+                #[cfg(feature = "mp4")]
+                if !source.is_seekable()
+                    && wedeo_format_mp4::demuxer::is_heif_still(&head[..filled])
+                {
+                    break;
+                }
                 // A GIF signature and logical-screen descriptor are conclusive.
                 // A pipe can now deliver one complete image without closing.
                 #[cfg(feature = "gif")]
@@ -231,8 +237,22 @@ impl TrackReader {
         ext: Option<&str>,
         media_type: MediaType,
         policy: ErrorPolicy,
+        _output: Option<wedeo_core::PixelLayout>,
     ) -> Result<(Self, TrackDescriptor)> {
         let demuxer = open_demuxer(reg, source, ext, policy)?;
+        #[cfg(not(feature = "video-ops"))]
+        if media_type == MediaType::Video && demuxer.header().image_presentation.is_some() {
+            return Err(Error::unsupported(
+                "heif",
+                "grouped image rendering requires video operations",
+            ));
+        }
+        #[cfg(feature = "video-ops")]
+        let demuxer = if media_type == MediaType::Video {
+            crate::still_group::present(reg, demuxer, _output)?
+        } else {
+            demuxer
+        };
         let track = demuxer
             .header()
             .tracks

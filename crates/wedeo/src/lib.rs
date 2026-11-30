@@ -41,6 +41,8 @@ mod prores;
 pub use prores::prores_output_format;
 pub mod raw_video;
 mod reader;
+#[cfg(feature = "video-ops")]
+pub mod still_group;
 #[cfg(any(
     feature = "mjpeg-encode",
     feature = "prores",

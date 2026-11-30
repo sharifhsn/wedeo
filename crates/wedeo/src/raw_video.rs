@@ -300,6 +300,48 @@ pub fn open(
         Rational::new(fps.num, fps.den),
         Rational::new(1, 1),
     );
+    make_demux(source, video, geometry.size, tb)
+}
+
+#[cfg(feature = "video-ops")]
+pub(crate) fn from_still(frame: VideoFrame, matrix: Option<[i32; 9]>) -> Result<Box<dyn Demuxer>> {
+    let g = Geometry::new(frame.width, frame.height, frame.layout)?;
+    let mut data = Vec::with_capacity(g.size);
+    let planes = frame
+        .planes()
+        .ok_or_else(|| bad("missing presentation planes"))?;
+    for (i, &(bytes, rows)) in g.planes.iter().enumerate() {
+        let p = planes
+            .get(i)
+            .ok_or_else(|| bad("missing presentation plane"))?;
+        for y in 0..rows {
+            data.extend_from_slice(
+                p.row(y)
+                    .and_then(|r| r.get(..bytes))
+                    .ok_or_else(|| bad("short presentation row"))?,
+            );
+        }
+    }
+    let mut video = VideoStreamParams::new(frame.width, frame.height, frame.layout);
+    video.crop = frame.crop;
+    video.display_matrix = matrix;
+    video.color = frame.color;
+    video.sar = frame.sar;
+    video.avg_frame_rate = Rational::new(1, 1);
+    make_demux(
+        Box::new(MemorySource::new(data)),
+        video,
+        g.size,
+        Rational::new(1, 1),
+    )
+}
+
+fn make_demux(
+    source: Box<dyn ByteSource>,
+    video: VideoStreamParams,
+    size: usize,
+    tb: Rational,
+) -> Result<Box<dyn Demuxer>> {
     let mut track = TrackDescriptor::new(
         TrackId(0),
         CodecId::Rawvideo,
@@ -310,7 +352,7 @@ pub fn open(
     let mut header = ContainerHeader::new("rawvideo");
     header.start_time = Timestamp::new(0);
     if let Some(n) = source.size_hint() {
-        track.duration = (n / geometry.size as u64) as i64;
+        track.duration = (n / size as u64) as i64;
         track.packet_presence = Some(n != 0);
         header.duration = Some(rescale_q(track.duration, tb, TIME_BASE_Q));
     }
@@ -318,7 +360,7 @@ pub fn open(
     Ok(Box::new(Demux {
         src: BufByteSource::new(source),
         header,
-        size: geometry.size,
+        size,
         tb,
         health: StreamHealth::new(),
     }))

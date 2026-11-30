@@ -51,7 +51,7 @@ impl AudioReader {
         ext: Option<&str>,
         policy: ErrorPolicy,
     ) -> Result<Self> {
-        let (inner, track) = TrackReader::open(reg, source, ext, MediaType::Audio, policy)?;
+        let (inner, track) = TrackReader::open(reg, source, ext, MediaType::Audio, policy, None)?;
         let StreamParams::Audio(params) = track.params else {
             return Err(Error::internal(
                 "wedeo::audio::AudioReader",

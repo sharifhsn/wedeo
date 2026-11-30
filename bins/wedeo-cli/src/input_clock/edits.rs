@@ -26,7 +26,7 @@ impl SourceAudio {
         };
         if let Some(clock) = clock.filter(|c| !c.opus_phase_options.is_empty()) {
             for (rule, value) in &clock.opus_phase_options {
-                let matches = rule.matching_ports(&header.tracks[..visible]);
+                let matches = rule.matching_ports(header, visible);
                 let mut used = false;
                 for port in matches {
                     if header.tracks[port].codec_id == CodecId::Opus {

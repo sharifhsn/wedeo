@@ -393,6 +393,7 @@ pub fn build(
         .is_none()
         .then(|| crate::stream_map::selection_probe(out_fmt, &spec.physical))
         .flatten();
+    let automatic = spec.graph.is_none() && spec.physical.is_empty() && spec.mapped.is_empty();
     for spec in &spec.inputs {
         if matches!(spec.path.as_str(), "-" | "pipe:0" | "pipe:")
             && std::mem::replace(&mut stdin, true)
@@ -408,6 +409,7 @@ pub fn build(
             req.input_purpose(Some(&spec.clock)),
             spec.clock.demux_options.with_probe(auto_probe),
         )?;
+        let demux = crate::ops::prepare_image_input(reg, demux, req, automatic, out_fmt)?;
         let demux =
             crate::input_clock::hevc::transcode_input(demux, req, spec.clock.demux_options.probe)?;
         let mut header = demux.header().clone();

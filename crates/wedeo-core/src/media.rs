@@ -983,11 +983,36 @@ impl TrackDescriptor {
     }
 }
 
+/// Coded tile tracks, in row-major order, for one displayed HEIF image component.
+#[derive(Debug, Clone)]
+pub struct ImageGrid {
+    pub title: Option<String>,
+    pub item_id: u32,
+    pub tiled: bool,
+    pub width: u32,
+    pub height: u32,
+    pub columns: usize,
+    pub tiles: Vec<TrackId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImagePresentation {
+    pub alpha_crop: crate::video::CropRect,
+    pub alpha_matrix: Option<[i32; 9]>,
+    pub crop: crate::video::CropRect,
+    pub display_matrix: Option<[i32; 9]>,
+    pub sar: Rational,
+    pub color: ImageGrid,
+    pub alpha: Option<ImageGrid>,
+}
+
 /// Top-level container metadata, tracks, chapters, and attachments.
 #[derive(Debug, Clone)]
 pub struct ContainerHeader {
     /// Primary coded still image when the file contains multiple items.
     pub primary_image: Option<TrackId>,
+    pub image_presentation: Option<ImagePresentation>,
+    pub image_grids: Vec<ImageGrid>,
     pub format_name: &'static str,
     pub tracks: Vec<TrackDescriptor>,
     pub chapters: Vec<Chapter>,
@@ -1024,6 +1049,8 @@ impl ContainerHeader {
         Self {
             format_name,
             primary_image: None,
+            image_presentation: None,
+            image_grids: Vec::new(),
             tracks: Vec::new(),
             chapters: Vec::new(),
             attachments: Vec::new(),
