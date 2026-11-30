@@ -2781,7 +2781,7 @@ fn build_transcode_graph(
 
                 let mut out_vp = VideoStreamParams::new(dst_w, dst_h, dst_layout);
                 out_vp.color = dst_color;
-                out_vp.sar = steps.last().map_or(vp.sar, |step| step.sar);
+                out_vp.sar = crate::scale::frame_sar(&steps, vp.sar);
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
                 out_vp.bit_rate = if matches!(
                     out_codec_id,

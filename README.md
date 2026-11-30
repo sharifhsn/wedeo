@@ -225,6 +225,15 @@ wedeo transcode -i input.mkv --size 640x360 --video ffv1 -o resized.mkv
 
 The CPU scaler filters planar YUV and gray samples at native precision. It supports point (`neighbor`), bilinear, bicubic, Lanczos, area, Gaussian, sinc, spline, bicublin and experimental kernels. To select the output sample format, use `-pix_fmt` or follow the scale filter with `format=yuv420p`. The scale filter preserves display aspect ratio by adjusting sample aspect ratio. Use `reset_sar=1` for square pixels.
 
+### Crop, flip and rotate
+
+```sh
+wedeo ffmpeg -i input.mkv -vf "crop=iw/2:ih/2,hflip,transpose=clock" -c:v ffv1 edited.mkv
+wedeo ffmpeg -i input.mkv -vf "crop=w=320:h=240:x=mod(n*2\\,iw-ow+1):y=(ih-oh)/2" -c:v ffv1 panning.mkv
+```
+
+Crop width and height are evaluated against each input geometry. Its offsets can follow the displayed frame number `n` or presentation time in seconds `t`. Subsampled formats align the rectangle to the chroma grid by default. Use `exact=1` to request the given luma coordinates. Transpose accepts `clock`, `cclock`, `clock_flip` and `cclock_flip` and the optional `passthrough=portrait` or `passthrough=landscape`. Each operation runs in filter order, including when combined with `scale` and `format`.
+
 ### Pipe raw RGB, YUV and alpha planes
 
 The raw video muxer writes tightly packed visible rows in frame order. The raw demuxer takes geometry, pixel layout and frame rate before the input. It accepts a file or stdin and rejects a partial final picture. A raw file carries no headers or timestamps of its own.

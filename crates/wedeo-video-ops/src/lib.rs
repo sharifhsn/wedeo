@@ -8,6 +8,8 @@ pub mod cpu;
 pub mod mpeg_idct;
 pub mod ops;
 pub mod optimizer;
+mod orientation;
+pub use orientation::oriented_plane;
 
 pub use cpu::{
     CompiledSws, CompiledWgsl, CpuCompiledSws, CpuSwsBackend, SwsBackend, TILE_H, TILE_W,

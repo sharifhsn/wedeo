@@ -1,5 +1,7 @@
 //! FFmpeg output scaling. Evaluate dimensions against each selected video stream.
 mod expression;
+mod geometry;
+mod packed422;
 use wedeo::core::*;
 use wedeo::graph::{GraphBuilder, NodeId};
 use wedeo::video_ops::planar::rgb;
@@ -67,10 +69,11 @@ impl Flags {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Step {
     interl: i8,
     field: Option<FieldMode>,
+    geometry: Option<geometry::Filter>,
     pub size: (u32, u32),
     pub layout: PixelLayout,
     flags: Flags,
@@ -81,6 +84,54 @@ pub(crate) struct Step {
     pub output_range: ColorRange,
     input_matrix: MatrixCoefficients,
     pub output_matrix: MatrixCoefficients,
+}
+
+pub(crate) fn frame_sar(steps: &[Step], initial: Rational) -> Rational {
+    steps.iter().fold(initial, |sar, step| {
+        if let Some(g) = &step.geometry {
+            g.frame_sar(sar)
+        } else if step.field.is_some() {
+            sar
+        } else {
+            step.sar
+        }
+    })
+}
+
+fn filter_name(text: &str) -> &str {
+    text.trim()
+        .split_once('=')
+        .map_or(text.trim(), |(name, _)| name)
+}
+fn layout_chain<'a>(filters: &'a [&'a str]) -> &'a [&'a str] {
+    let n = filters
+        .iter()
+        .take_while(|f| {
+            matches!(
+                filter_name(f),
+                "crop" | "hflip" | "vflip" | "transpose" | "null" | "setfield"
+            )
+        })
+        .count();
+    &filters[..n]
+}
+
+fn split_filters(expr: &str) -> Vec<&str> {
+    // Commas inside expression functions belong to their argument list.
+    let mut depth = 0i32;
+    expr.split(|ch| match ch {
+        '(' => {
+            depth += 1;
+            false
+        }
+        ')' => {
+            depth -= 1;
+            false
+        }
+        ',' => depth == 0,
+        _ => false,
+    })
+    .collect()
 }
 
 pub(crate) fn steps(
@@ -108,8 +159,19 @@ pub(crate) fn steps(
         }
     };
     let mut loc = video.color.chroma_location;
-    let active =
-        expr.is_some() || size.is_some() || requested.is_some() || requested_range.is_some();
+    let chain_text = expr.unwrap_or("").replace("\\,", ",");
+    let filters = if expr.is_some() {
+        split_filters(&chain_text)
+    } else {
+        Vec::new()
+    };
+    let geometry_only = !filters.is_empty()
+        && layout_chain(&filters).len() == filters.len()
+        && size.is_none()
+        && requested.is_none_or(|l| l == current)
+        && requested_range.is_none();
+    let active = !geometry_only
+        && (expr.is_some() || size.is_some() || requested.is_some() || requested_range.is_some());
     let source_range = if active && video.color.range == ColorRange::Unspecified {
         if video.layout.model == ColorModel::Ycbcr {
             ColorRange::Limited
@@ -130,6 +192,7 @@ pub(crate) fn steps(
             steps.push(Step {
                 interl: 0,
                 field: None,
+                geometry: None,
                 size: geometry,
                 layout: current,
                 flags: defaults,
@@ -143,24 +206,7 @@ pub(crate) fn steps(
             });
         }
     }
-    if let Some(expr) = expr {
-        // Commas inside function arguments belong to the dimension expression.
-        let expr = expr.replace("\\,", ",");
-        let mut depth = 0i32;
-        let filters = expr
-            .split(|ch| match ch {
-                '(' => {
-                    depth += 1;
-                    false
-                }
-                ')' => {
-                    depth -= 1;
-                    false
-                }
-                ',' => depth == 0,
-                _ => false,
-            })
-            .collect::<Vec<_>>();
+    if !filters.is_empty() {
         for (index, item) in filters.iter().enumerate() {
             let item = item.trim();
             if matches!(item, "null" | "scale") {
@@ -178,6 +224,7 @@ pub(crate) fn steps(
                 steps.push(Step {
                     interl: 0,
                     field: Some(field),
+                    geometry: None,
                     size: geometry,
                     layout: current,
                     flags: defaults,
@@ -189,6 +236,77 @@ pub(crate) fn steps(
                     input_matrix: current_matrix,
                     output_matrix: current_matrix,
                 });
+                continue;
+            }
+            let (name, args) = item
+                .split_once('=')
+                .map_or((item, None), |(k, v)| (k, Some(v)));
+            if matches!(name, "crop" | "hflip" | "vflip" | "transpose") {
+                let mut template = Step {
+                    interl: 0,
+                    field: None,
+                    geometry: None,
+                    size: geometry,
+                    layout: current,
+                    flags: defaults,
+                    sar,
+                    input_location: loc,
+                    output_location: loc,
+                    input_range: current_range,
+                    output_range: current_range,
+                    input_matrix: current_matrix,
+                    output_matrix: current_matrix,
+                };
+                if steps.iter().all(|s| s.field.is_some()) && video.crop != CropRect::ZERO {
+                    steps.push(template.clone());
+                }
+                if !geometry::accepted_layout(name, current) {
+                    let chain = layout_chain(&filters[index..]);
+                    let accepted = |l| {
+                        chain
+                            .iter()
+                            .all(|f| geometry::accepted_layout(filter_name(f), l))
+                    };
+                    let next = filters
+                        .get(index + chain.len())
+                        .and_then(|f| f.trim().strip_prefix("format="))
+                        .map(|f| select_format(f, current, requested))
+                        .transpose()?
+                        .or(requested);
+                    let mut fallback = current;
+                    fallback.packing = PlanePacking::Planar;
+                    fallback.subsampling = if chain.iter().any(|f| filter_name(f) == "transpose") {
+                        Subsampling::Cs444
+                    } else {
+                        current.subsampling
+                    };
+                    fallback.order = CompOrder::Yuv;
+                    let target = next.filter(|&l| accepted(l)).unwrap_or(fallback);
+                    let color = rgb::output_color(
+                        current,
+                        target,
+                        ColorDesc {
+                            matrix: current_matrix,
+                            ..video.color
+                        },
+                    );
+                    current_range = range_for(current, target, current_range);
+                    template.layout = target;
+                    template.output_range = current_range;
+                    template.output_matrix = color.matrix;
+                    steps.push(template.clone());
+                    current = target;
+                    current_matrix = color.matrix;
+                    template.input_matrix = current_matrix;
+                    template.input_range = current_range;
+                }
+                let filter = geometry::Filter::parse(name, args, geometry, current, sar)?;
+                geometry = filter.size;
+                sar = filter.sar;
+                template.size = geometry;
+                template.sar = sar;
+                template.geometry = Some(filter);
+                steps.push(template);
                 continue;
             }
             if let Some(list) = item.strip_prefix("format=") {
@@ -212,6 +330,7 @@ pub(crate) fn steps(
                     steps.push(Step {
                         interl: 0,
                         field: None,
+                        geometry: None,
                         size: geometry,
                         layout: selected,
                         input_matrix: current_matrix,
@@ -329,16 +448,26 @@ pub(crate) fn steps(
                     _ => return Err(bad("parameters unsupported for this scale kernel")),
                 };
             }
-            let layout = if let Some(list) = filters
-                .get(index + 1)
-                .and_then(|s| s.trim().strip_prefix("format="))
-            {
-                select_format(list, current, requested)?
-            } else if index + 1 == filters.len() && size.is_none() {
-                requested.unwrap_or(current)
-            } else {
-                current
-            };
+            // FFmpeg can negotiate the scaler output through following filters
+            // that keep their input layout, before those filters touch pixels.
+            let tail = &filters[index + 1..];
+            let chain = layout_chain(tail);
+            let n = chain.len();
+            let candidate =
+                if let Some(list) = tail.get(n).and_then(|s| s.trim().strip_prefix("format=")) {
+                    Some(select_format(list, current, requested)?)
+                } else if n == tail.len() && size.is_none() {
+                    requested
+                } else {
+                    None
+                };
+            let layout = candidate
+                .filter(|&l| {
+                    chain
+                        .iter()
+                        .all(|s| geometry::accepted_layout(filter_name(s), l))
+                })
+                .unwrap_or(current);
             let dims = spec.resolve(geometry, sar, current, layout)?;
             let input_range = in_range.unwrap_or(current_range);
             let last_range = if index + 1 == filters.len() && size.is_none() {
@@ -386,6 +515,7 @@ pub(crate) fn steps(
             steps.push(Step {
                 interl,
                 field: None,
+                geometry: None,
                 size: dims,
                 input_matrix,
                 output_matrix,
@@ -403,7 +533,10 @@ pub(crate) fn steps(
     let output = requested.unwrap_or(current);
     if size.is_some()
         || (output != current
-            && (PlanarResize::can_convert(current, output) || rgb::supports(current, output)))
+            && (PlanarResize::can_convert(current, output)
+                || rgb::supports(current, output)
+                || packed422::packed(output)
+                || packed422::packed(current)))
     {
         let size = size.unwrap_or(geometry);
         let size = validate(i64::from(size.0), i64::from(size.1))?;
@@ -422,6 +555,7 @@ pub(crate) fn steps(
         steps.push(Step {
             interl: 0,
             field: None,
+            geometry: None,
             size,
             input_matrix,
             output_matrix: current_matrix,
@@ -443,6 +577,7 @@ pub(crate) fn steps(
         steps.push(Step {
             interl: 0,
             field: None,
+            geometry: None,
             size: dims,
             input_matrix: current_matrix,
             output_matrix: current_matrix,
@@ -698,7 +833,12 @@ type Operation = (
     Option<Box<dyn wedeo::video_ops::SwsBackend>>,
 );
 
-fn operation(src: &VideoContract, s: &Step, gpu: bool) -> Result<Option<Operation>> {
+fn operation(
+    src: &VideoContract,
+    s: &Step,
+    gpu: bool,
+    packed: Option<PixelLayout>,
+) -> Result<Option<Operation>> {
     let layout = s.layout;
     let mut color = src.color;
     color.chroma_location = s.output_location;
@@ -759,7 +899,11 @@ fn operation(src: &VideoContract, s: &Step, gpu: bool) -> Result<Option<Operatio
             accurate: s.flags.accurate,
             bitexact: s.flags.bitexact,
         };
-        if s.interl == 0 {
+        if let Some(target) = packed.filter(|_| s.interl == 0) {
+            Some(Box::new(wedeo::video_ops::planar::Packed422Backend(
+                backend, target,
+            )))
+        } else if s.interl == 0 {
             Some(Box::new(backend))
         } else {
             Some(Box::new(wedeo::video_ops::planar::FieldBackend {
@@ -801,9 +945,15 @@ pub(crate) fn attach(
         return Ok(next);
     }
     for s in steps {
-        let next = if let Some(mode) = s.field {
+        let next = if let Some(mut filter) = s.geometry.clone() {
+            use wedeo::graph::VideoFilter;
+            let output = filter.negotiate(&src)?;
+            let next = builder.add_video_filter("video_geometry", src.clone(), filter)?;
+            src = output;
+            next
+        } else if let Some(mode) = s.field {
             builder.add_video_filter("setfield", src.clone(), mode)?
-        } else if let Some((dst, ops, _)) = operation(&src, s, true)? {
+        } else if let Some((dst, ops, _)) = operation(&src, s, true, None)? {
             src = dst;
             builder.add_sws(ops)?
         } else {

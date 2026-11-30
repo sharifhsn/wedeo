@@ -15,6 +15,8 @@ pub(crate) struct Request {
 }
 
 enum Stage {
+    Repack(PixelLayout),
+    Geometry(super::geometry::Filter),
     Field(FieldMode),
     Scale(Box<dyn CompiledSws>),
 }
@@ -28,14 +30,39 @@ struct Program {
 impl Program {
     fn append(&mut self, mut input: VideoContract, sequence: &[Step]) -> Result<VideoContract> {
         for step in sequence {
-            if let Some(field) = step.field {
+            if let Some(mut geometry) = step.geometry.clone() {
+                input = geometry.negotiate(&input)?;
+                self.stages.push(Stage::Geometry(geometry));
+            } else if let Some(field) = step.field {
                 self.stages.push(Stage::Field(field));
-            } else if let Some((output, ops, backend)) = operation(&input, step, false)? {
-                let default = CpuSwsBackend::new();
-                let compiled = backend.as_deref().unwrap_or(&default).compile(&ops)?;
-                self.stages.push(Stage::Scale(compiled));
-                self.ops.push(ops);
-                input = output;
+            } else {
+                let mut unpacked = step.clone();
+                let packed_output = super::packed422::packed(step.layout);
+                if super::packed422::packed(input.layout)
+                    && (step.layout != input.layout || step.size != (input.width, input.height))
+                {
+                    self.stages.push(Stage::Repack(PixelLayout::YUV422P));
+                    input.layout = PixelLayout::YUV422P;
+                }
+                if packed_output && input.layout != step.layout {
+                    unpacked.layout = PixelLayout::YUV422P;
+                }
+                if let Some((output, ops, backend)) = operation(
+                    &input,
+                    &unpacked,
+                    false,
+                    packed_output.then_some(step.layout),
+                )? {
+                    let default = CpuSwsBackend::new();
+                    let compiled = backend.as_deref().unwrap_or(&default).compile(&ops)?;
+                    self.stages.push(Stage::Scale(compiled));
+                    self.ops.push(ops);
+                    input = output;
+                }
+                if packed_output && input.layout != step.layout {
+                    self.stages.push(Stage::Repack(step.layout));
+                    input.layout = step.layout;
+                }
             }
         }
         Ok(input)
@@ -141,6 +168,8 @@ impl VideoFilter for CpuChain {
         }
         for stage in &mut self.stages {
             match stage {
+                Stage::Repack(target) => frame = super::packed422::convert(frame, *target)?,
+                Stage::Geometry(filter) => frame = filter.apply(frame, Some(&self.pool))?,
                 Stage::Field(mode) => mode.apply(&mut frame),
                 Stage::Scale(scale) => {
                     frame = scale.execute(&frame, &self.pool)?;
