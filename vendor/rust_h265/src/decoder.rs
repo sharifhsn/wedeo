@@ -28,7 +28,9 @@ use crate::dpb::{
 use crate::error::DecodeError;
 use crate::nal::{NalUnit, NalUnitType};
 use crate::pixel::{Pixel, PixelData};
-use crate::pps::{Pps, parse_pps};
+#[cfg(test)]
+use crate::pps::parse_pps;
+use crate::pps::{Pps, StoredPps};
 use crate::shared::SharedTable;
 use crate::slice::{SliceHeader, SliceType, parse_slice_segment_header};
 use crate::sps::{ShortTermRps, Sps, parse_sps};
@@ -854,7 +856,7 @@ pub struct Decoder {
     /// tool) is kept as its error, so slices using that ID report it
     /// instead of decoding with an older set of the same ID.
     sps_table: Vec<Option<Result<Sps, DecodeError>>>,
-    pps_table: Vec<Option<Result<Pps, DecodeError>>>,
+    pps_table: Vec<Option<Result<StoredPps, DecodeError>>>,
     /// IDs of the active SPS / PPS, and whether a parameter set arrived
     /// since they were activated.
     active_sps_id: Option<u32>,
@@ -1449,16 +1451,20 @@ impl Decoder {
                 err.map_or(Ok(None), Err)
             }
             NalUnitType::Pps => {
-                let parsed = if self.cap_skip_limit {
-                    crate::pps::parse_pps_with_skip_limit(&nal.rbsp, true)
-                } else {
-                    parse_pps(&nal.rbsp)
-                };
+                let parsed = StoredPps::parse(&nal.rbsp, self.cap_skip_limit);
                 let id = match &parsed {
-                    Ok(pps) => Some(pps.pps_pic_parameter_set_id),
+                    Ok(pps) => Some(pps.base.pps_pic_parameter_set_id),
                     Err(_) => crate::pps::peek_pps_id(&nal.rbsp),
                 };
-                let err = parsed.as_ref().err().cloned();
+                let err = match &parsed {
+                    Ok(pps) => self
+                        .sps_table
+                        .get(pps.base.pps_seq_parameter_set_id as usize)
+                        .and_then(Option::as_ref)
+                        .and_then(|s| s.as_ref().ok())
+                        .and_then(|s| pps.for_sequence(s).err()),
+                    Err(e) => Some(e.clone()),
+                };
                 let id = match id {
                     Some(id) if id <= 63 => id as usize,
                     _ => {
@@ -2525,16 +2531,17 @@ impl Decoder {
             return Ok(());
         }
         let pps = match self.pps_table.get(pps_id as usize).and_then(Option::as_ref) {
-            Some(Ok(pps)) => pps.clone(),
+            Some(Ok(pps)) => pps,
             Some(Err(e)) => return Err(e.clone()),
             None => return Err(DecodeError::InvalidSyntax("slice refers to a missing PPS")),
         };
-        let sps_id = pps.pps_seq_parameter_set_id;
+        let sps_id = pps.base.pps_seq_parameter_set_id;
         let sps = match self.sps_table.get(sps_id as usize).and_then(Option::as_ref) {
             Some(Ok(sps)) => sps.clone(),
             Some(Err(e)) => return Err(e.clone()),
             None => return Err(DecodeError::InvalidSyntax("PPS refers to a missing SPS")),
         };
+        let pps = pps.for_sequence(&sps)?.clone();
         // A change of picture format or geometry invalidates every picture
         // in the DPB (as FFmpeg clears its references on an SPS change; in
         // a conforming stream a new SPS starts a CVS anyway). References

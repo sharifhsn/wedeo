@@ -214,13 +214,43 @@ pub fn peek_pps_id(rbsp: &[u8]) -> Option<u32> {
 }
 
 pub fn parse_pps(rbsp: &[u8]) -> Result<Pps, DecodeError> {
-    parse_pps_with_skip_limit(rbsp, false)
+    parse_pps_fields(rbsp, false, true).map(|(pps, _)| pps)
 }
 
-pub(crate) fn parse_pps_with_skip_limit(
+/// The PPS can precede its SPS, or the SPS with this ID may be replaced.
+/// Retain both interpretations until a slice names its active parameter sets.
+#[derive(Debug, Clone)]
+pub(crate) struct StoredPps {
+    pub base: Pps,
+    extensions: Option<Result<Box<Pps>, DecodeError>>,
+}
+impl StoredPps {
+    pub fn parse(rbsp: &[u8], cap_skip_limit: bool) -> Result<Self, DecodeError> {
+        let (base, extended) = parse_pps_fields(rbsp, false, false)?;
+        let extensions = extended
+            .then(|| parse_pps_fields(rbsp, cap_skip_limit, true).map(|(pps, _)| Box::new(pps)));
+        Ok(Self { base, extensions })
+    }
+    pub fn for_sequence(&self, sps: &Sps) -> Result<&Pps, DecodeError> {
+        let ptl = &sps.profile_tier_level;
+        // First-edition Main, Main 10 and Main Still Picture decode the base
+        // PPS. The bits following pps_extension_flag are opaque to these profiles.
+        if ptl.general_profile_space == 0 && (1..=3).contains(&ptl.general_profile_idc) {
+            return Ok(&self.base);
+        }
+        match &self.extensions {
+            Some(Ok(pps)) => Ok(pps),
+            Some(Err(e)) => Err(e.clone()),
+            None => Ok(&self.base),
+        }
+    }
+}
+
+fn parse_pps_fields(
     rbsp: &[u8],
     cap_skip_limit: bool,
-) -> Result<Pps, DecodeError> {
+    read_extensions: bool,
+) -> Result<(Pps, bool), DecodeError> {
     let mut r = BitstreamReader::new(rbsp);
 
     let pps_pic_parameter_set_id = r.read_ue()?;
@@ -360,7 +390,8 @@ pub(crate) fn parse_pps_with_skip_limit(
     let mut cb_qp_offset_list = [0i32; 6];
     let mut cr_qp_offset_list = [0i32; 6];
     let (mut log2_sao_offset_scale_luma, mut log2_sao_offset_scale_chroma) = (0u8, 0u8);
-    if r.read_bit()? == 1 {
+    let extended = r.read_bit()? == 1;
+    if extended && read_extensions {
         let range = r.read_bit()? == 1;
         let _multilayer = r.read_bit()?;
         let _3d = r.read_bit()?;
@@ -417,7 +448,7 @@ pub(crate) fn parse_pps_with_skip_limit(
         }
     }
 
-    Ok(Pps {
+    let pps = Pps {
         pps_pic_parameter_set_id,
         pps_seq_parameter_set_id,
         dependent_slice_segments_enabled_flag,
@@ -468,7 +499,8 @@ pub(crate) fn parse_pps_with_skip_limit(
         cross_component_prediction_enabled_flag,
         log2_sao_offset_scale_luma,
         log2_sao_offset_scale_chroma,
-    })
+    };
+    Ok((pps, extended))
 }
 
 #[cfg(test)]
