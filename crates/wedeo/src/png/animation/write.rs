@@ -137,7 +137,7 @@ impl Encoder for EncoderState {
                 .and_then(|r| r.get(x * bpp..(x + w) * bpp))
                 .ok_or_else(|| invalid("short APNG input row"))?;
             if wide {
-                for pair in r.chunks_exact(2) {
+                for pair in r.as_chunks::<2>().0 {
                     pixels.extend_from_slice(&[pair[1], pair[0]]);
                 }
             } else {

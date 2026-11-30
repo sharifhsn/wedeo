@@ -129,8 +129,13 @@ fn yuv_image(
                 let input = planes[k]
                     .row(y)
                     .ok_or_else(|| invalid("short converted row"))?;
-                for (dst, s) in row.chunks_exact_mut(4).zip(input.chunks_exact(2)) {
-                    dst[channel] = u16::from_le_bytes([s[0], s[1]]);
+                for (dst, s) in row
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(input.as_chunks::<2>().0)
+                {
+                    dst[channel] = u16::from_le_bytes(*s);
                 }
             }
         }
