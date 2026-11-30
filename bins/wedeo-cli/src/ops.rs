@@ -2777,7 +2777,7 @@ fn build_transcode_graph(
                 out_vp.color = dst_color;
                 out_vp.sar = steps.last().map_or(vp.sar, |step| step.sar);
                 out_vp.avg_frame_rate = vp.avg_frame_rate;
-                out_vp.bit_rate = if out_codec_id == CodecId::Ffv1 {
+                out_vp.bit_rate = if matches!(out_codec_id, CodecId::Ffv1 | CodecId::WebpAnim) {
                     if req.video_bitrate.is_some() {
                         return Err(Error::unsupported(
                             "lossless video encoder",
@@ -2844,6 +2844,7 @@ fn build_transcode_graph(
                         "crf",
                         "preset",
                     ],
+                    CodecId::WebpAnim => &["lossless", "crf", "qp", "quality"],
                     CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 => &[
                         "g",
                         "qp",
@@ -4351,6 +4352,8 @@ fn configured_muxer(
             })
             .transpose()?;
         wedeo::formats::avi::muxer::create(sink, limit)
+    } else if out_fmt == "webp" {
+        wedeo::create_webp_muxer(sink, options)
     } else if out_fmt == "apng" {
         wedeo::create_apng_muxer(sink, options, ffmpeg)
     } else if out_fmt == "mpegts" {
@@ -4787,6 +4790,9 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
+    if codec == CodecId::WebpAnim {
+        return PixelLayout::RGBA8;
+    }
     if codec == CodecId::Apng {
         return if src.depth.bits() > 8 {
             PixelLayout::RGBA64LE

@@ -1,7 +1,7 @@
 //! APNG muxing keeps a single pending packet to derive VFR delays and patches
 //! the animation count at EOS. For stdout the seekable staging file is private.
 use super::{Factory, SIGNATURE, chunk, chunks, invalid, io, u32be};
-use std::fs::File;
+use crate::animation::{Output, changed_rectangle};
 use std::io::{Seek, SeekFrom, Write};
 use wedeo_core::*;
 
@@ -52,49 +52,6 @@ struct EncoderState {
     extra: Vec<u8>,
     ready: Option<Packet>,
     drained: bool,
-}
-fn visible_row(plane: &BorderedPlane, y: usize, bytes: usize) -> Result<&[u8]> {
-    plane
-        .row(y)
-        .and_then(|r| r.get(..bytes))
-        .ok_or_else(|| invalid("short APNG reference row"))
-}
-/// Keep the full presentation timeline while compressing only changed pixels.
-/// Invisible RGB is part of the comparison for straight-alpha rasters.
-fn changed_rectangle(
-    current: &BorderedPlane,
-    previous: Option<&BorderedPlane>,
-    width: usize,
-    height: usize,
-    bpp: usize,
-) -> Result<(usize, usize, usize, usize)> {
-    let Some(previous) = previous else {
-        return Ok((0, 0, width, height));
-    };
-    let (mut left, mut right, mut top, mut bottom) = (width, 0, height, 0);
-    for y in 0..height {
-        let a = visible_row(current, y, width * bpp)?;
-        let b = visible_row(previous, y, width * bpp)?;
-        if a == b {
-            continue;
-        }
-        let mut changed = a
-            .chunks_exact(bpp)
-            .zip(b.chunks_exact(bpp))
-            .enumerate()
-            .filter(|(_, (x, y))| x != y);
-        if let Some((first, _)) = changed.next() {
-            left = left.min(first);
-            right = right.max(changed.next_back().map_or(first, |(i, _)| i) + 1);
-            top = top.min(y);
-            bottom = y + 1;
-        }
-    }
-    if bottom == 0 {
-        Ok((0, 0, 1, 1))
-    } else {
-        Ok((left, top, right - left, bottom - top))
-    }
 }
 impl Encoder for EncoderState {
     fn extradata(&self) -> &[u8] {
@@ -246,14 +203,8 @@ pub fn create_apng_muxer(
             _ => {}
         }
     }
-    let spool = if sink.is_seekable() {
-        None
-    } else {
-        Some(super::spool()?)
-    };
     Ok(Box::new(Mux {
-        sink,
-        spool,
+        output: Output::new(sink)?,
         id: None,
         patch: 0,
         count: 0,
@@ -271,8 +222,7 @@ pub fn create_apng_muxer(
 }
 
 struct Mux {
-    sink: Box<dyn ByteSink>,
-    spool: Option<File>,
+    output: Output,
     id: Option<TrackId>,
     patch: u64,
     count: u32,
@@ -289,20 +239,7 @@ struct Mux {
 }
 impl Mux {
     fn put(&mut self, b: &[u8]) -> Result<()> {
-        if let Some(f) = &mut self.spool {
-            f.write_all(b)
-        } else {
-            self.sink.write_all(b)
-        }
-        .map_err(io)
-    }
-    fn seek(&mut self, pos: SeekFrom) -> Result<u64> {
-        if let Some(f) = &mut self.spool {
-            f.seek(pos)
-        } else {
-            self.sink.seek(pos)
-        }
-        .map_err(io)
+        self.output.write_all(b).map_err(io)
     }
     fn actl(&mut self) -> Result<()> {
         let mut data = self.count.to_be_bytes().to_vec();
@@ -491,14 +428,8 @@ impl Muxer for Mux {
         let mut end = Vec::new();
         chunk(&mut end, b"IEND", &[]);
         self.put(&end)?;
-        self.seek(SeekFrom::Start(self.patch))?;
+        self.output.seek(SeekFrom::Start(self.patch)).map_err(io)?;
         self.actl()?;
-        if let Some(mut f) = self.spool.take() {
-            f.rewind().map_err(io)?;
-            std::io::copy(&mut f, &mut self.sink).map_err(io)?;
-        } else {
-            self.seek(SeekFrom::End(0))?;
-        }
-        self.sink.flush().map_err(io)
+        self.output.finish().map_err(io)
     }
 }

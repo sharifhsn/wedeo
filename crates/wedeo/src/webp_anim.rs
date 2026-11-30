@@ -1,8 +1,10 @@
 //! Animated WebP ANMF packets and their millisecond presentation timeline.
 mod picture;
+mod write;
 use std::io::{Read, SeekFrom};
 use std::sync::Arc;
 use wedeo_core::*;
+pub use write::create_webp_muxer;
 
 const CLOCK: Rational = Rational::new(1, 1000);
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
@@ -28,6 +30,8 @@ fn signature(b: &[u8]) -> bool {
 }
 struct Factory;
 pub(crate) fn register(reg: &mut Registry) {
+    reg.register_muxer(Arc::new(Factory));
+    reg.register_encoder(Arc::new(Factory));
     reg.register_decoder(Arc::new(Factory));
     reg.register_demuxer(Arc::new(Factory));
 }
@@ -44,7 +48,18 @@ impl DemuxerFactory for Factory {
         if signature(b) { 100 } else { 0 }
     }
     fn open(&self, input: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        Ok(Box::new(Movie::open(input)?))
+        Ok(Box::new(Movie::open(input, DemuxOptions::default())?))
+    }
+    fn open_with_options(
+        &self,
+        input: Box<dyn ByteSource>,
+        _: ErrorPolicy,
+        _: DemuxPurpose,
+        options: DemuxOptions,
+    ) -> Result<Box<dyn Demuxer>> {
+        options.check_non_movie_options()?;
+        options.check_animation_format("webp_anim")?;
+        Ok(Box::new(Movie::open(input, options)?))
     }
 }
 
@@ -123,6 +138,13 @@ impl<'a> Subframe<'a> {
         })
     }
 }
+#[derive(Clone, Copy)]
+struct Chunk {
+    kind: [u8; 4],
+    size: usize,
+    start: u64,
+}
+
 struct Movie {
     input: Box<dyn ByteSource>,
     header: ContainerHeader,
@@ -132,10 +154,24 @@ struct Movie {
     pts: i64,
     first: bool,
     pending: Option<Packet>,
+    next: Option<Chunk>,
+    prefix: Buffer,
+    options: WebpOptions,
+    repeat: bool,
+    plays: u16,
+    pass: u64,
     health: StreamHealth,
 }
 impl Movie {
-    fn open(mut input: Box<dyn ByteSource>) -> Result<Self> {
+    fn open(input: Box<dyn ByteSource>, options: DemuxOptions) -> Result<Self> {
+        let repeat = options.ignore_animation_loop == Some(false);
+        let mut input: Box<dyn ByteSource> = if repeat && !input.is_seekable() {
+            let mut replay = BufByteSource::new(input);
+            replay.retain_for_replay(crate::animation::spool()?);
+            Box::new(replay)
+        } else {
+            input
+        };
         let mut b = [0; 30];
         input.read_exact(&mut b).map_err(io)?;
         if !signature(&b) {
@@ -147,8 +183,7 @@ impl Movie {
         if w as u64 * h as u64 > MAX_PIXELS || end < 30 {
             return Err(bad("invalid canvas or RIFF length"));
         }
-        let mut v = VideoStreamParams::new(w as u32, h as u32, PixelLayout::ARGB8);
-        v.color = ColorDesc::UNSPECIFIED;
+        let v = VideoStreamParams::new(w as u32, h as u32, PixelLayout::ARGB8);
         let mut header = ContainerHeader::new("webp_anim");
         header.time_base = CLOCK;
         let mut track =
@@ -164,8 +199,48 @@ impl Movie {
             pts: 0,
             first: true,
             pending: None,
+            next: None,
+            prefix: Buffer::new(0),
+            options: options.webp.unwrap_or_default(),
+            repeat,
+            plays: 1,
+            pass: 1,
             health: StreamHealth::new(),
         };
+        let mut prefix = b.to_vec();
+        let mut anim = false;
+        loop {
+            let c = m.chunk_header()?.ok_or_else(|| bad("missing ANMF"))?;
+            if &c.kind == b"ANMF" {
+                if !anim {
+                    return Err(bad("ANMF before ANIM"));
+                }
+                m.start = c.start;
+                m.next = Some(c);
+                break;
+            }
+            if &c.kind == b"VP8X" || &c.kind == b"ANIM" && (anim || c.size != 6) {
+                return Err(bad("invalid WebP control chunk"));
+            }
+            let at = prefix.len() + 8;
+            m.append_chunk(c, &mut prefix)?;
+            if &c.kind == b"ANIM" {
+                anim = true;
+                let ctl = &prefix[at..at + 6];
+                m.plays = u16::from_le_bytes([ctl[4], ctl[5]]);
+                m.header.metadata.set("plays", m.plays.to_string());
+                m.header.metadata.set(
+                    "background_bgra",
+                    format!("{:08x}", u32::from_be_bytes(ctl[..4].try_into().unwrap())),
+                );
+                if m.options.use_background
+                    && let StreamParams::Video(v) = &mut m.header.tracks[0].params
+                {
+                    v.extradata = ctl[..4].to_vec();
+                }
+            }
+        }
+        m.prefix = Buffer::from_slice(&prefix);
         let first = m.packet()?.ok_or_else(|| bad("missing ANMF"))?;
         let sub = Subframe::parse(&first.data.data()[16..])?;
         if !sub.lossless
@@ -177,82 +252,118 @@ impl Movie {
         m.pending = Some(first);
         Ok(m)
     }
-    fn packet(&mut self) -> Result<Option<Packet>> {
-        while self.pos < self.end {
-            if self.end - self.pos < 8 {
-                return Err(bad("truncated RIFF chunk header"));
-            }
-            let mut head = [0; 8];
-            self.input.read_exact(&mut head).map_err(io)?;
-            let n = le32(&head[4..]);
-            let padded = n
-                .checked_add(n & 1)
-                .ok_or_else(|| bad("WebP chunk overflow"))?;
-            if padded as u64 > self.end - self.pos - 8 {
-                return Err(bad("WebP chunk exceeds RIFF length"));
-            }
-            let start = self.pos;
-            self.pos += 8 + padded as u64;
-            match &head[..4] {
-                b"ANIM"
-                    if self.start == 0 && self.header.metadata.get("plays").is_none() && n == 6 =>
-                {
-                    let mut b = [0; 6];
-                    self.input.read_exact(&mut b).map_err(io)?;
-                    self.header
-                        .metadata
-                        .set("plays", u16::from_le_bytes([b[4], b[5]]).to_string());
-                    self.header.metadata.set(
-                        "background_bgra",
-                        format!("{:08x}", u32::from_be_bytes(b[..4].try_into().unwrap())),
-                    );
-                }
-                b"ANMF" => {
-                    if self.header.metadata.get("plays").is_none() || n > MAX_CHUNK {
-                        return Err(bad("missing ANIM header or oversized ANMF"));
-                    }
-                    let mut b = Vec::new();
-                    let got = self
-                        .input
-                        .by_ref()
-                        .take(padded as u64)
-                        .read_to_end(&mut b)
-                        .map_err(io)?;
-                    if got != padded {
-                        return Err(bad("truncated ANMF"));
-                    }
-                    let v = self.header.tracks[0].params.video().unwrap();
-                    let r = Rectangle::parse(&b[..n], v.width as usize, v.height as usize)?;
-                    let mut p = Packet::new(Buffer::from_slice(&b), TrackId(0), CLOCK);
-                    p.pos = Some(start + 8);
-                    p.duration = if r.delay <= 10 { 100 } else { r.delay };
-                    p.dts = Timestamp::new(self.pts);
-                    p.pts = p.dts;
-                    self.pts = self
-                        .pts
-                        .checked_add(p.duration)
-                        .ok_or_else(|| bad("WebP clock overflow"))?;
-                    if self.first {
-                        self.start = start;
-                        p.flags.insert(PacketFlags::KEY);
-                        self.first = false;
-                    }
-                    return Ok(Some(p));
-                }
-                b"VP8X" | b"ANIM" => return Err(bad("invalid repeated WebP control chunk")),
-                _ => {
-                    let got = std::io::copy(
-                        &mut self.input.by_ref().take(padded as u64),
-                        &mut std::io::sink(),
-                    )
-                    .map_err(io)?;
-                    if got != padded as u64 {
-                        return Err(bad("truncated WebP ancillary chunk"));
-                    }
-                }
-            }
+    fn chunk_header(&mut self) -> Result<Option<Chunk>> {
+        if let Some(c) = self.next.take() {
+            return Ok(Some(c));
         }
-        Ok(None)
+        if self.pos == self.end {
+            return Ok(None);
+        }
+        if self.end - self.pos < 8 {
+            return Err(bad("truncated RIFF chunk header"));
+        }
+        let start = self.pos;
+        let mut h = [0; 8];
+        self.input.read_exact(&mut h).map_err(io)?;
+        self.pos += 8;
+        let size = le32(&h[4..]);
+        if size as u64 + (size & 1) as u64 > self.end - self.pos {
+            return Err(bad("chunk exceeds RIFF length"));
+        }
+        Ok(Some(Chunk {
+            kind: h[..4].try_into().unwrap(),
+            size,
+            start,
+        }))
+    }
+    fn payload(&mut self, c: Chunk, out: &mut Vec<u8>) -> Result<()> {
+        let n = c
+            .size
+            .checked_add(c.size & 1)
+            .ok_or_else(|| bad("chunk length overflow"))?;
+        if n > MAX_CHUNK.saturating_sub(out.len()) {
+            return Err(bad("WebP chunk group exceeds size limit"));
+        }
+        let got = self
+            .input
+            .by_ref()
+            .take(n as u64)
+            .read_to_end(out)
+            .map_err(io)?;
+        if got != n {
+            return Err(bad("truncated WebP chunk"));
+        }
+        self.pos += n as u64;
+        Ok(())
+    }
+    fn append_chunk(&mut self, c: Chunk, out: &mut Vec<u8>) -> Result<()> {
+        out.extend_from_slice(&c.kind);
+        out.extend_from_slice(&(c.size as u32).to_le_bytes());
+        self.payload(c, out)
+    }
+    fn packet(&mut self) -> Result<Option<Packet>> {
+        let c = match self.chunk_header()? {
+            Some(c) => c,
+            None if self.repeat && (self.plays == 0 || self.pass < u64::from(self.plays)) => {
+                self.rewind()?;
+                self.pass += 1;
+                self.chunk_header()?
+                    .ok_or_else(|| bad("missing replay frame"))?
+            }
+            None => return Ok(None),
+        };
+        if &c.kind != b"ANMF" {
+            return Err(bad("expected WebP picture"));
+        }
+        let mut b = Vec::new();
+        self.payload(c, &mut b)?;
+        let v = self.header.tracks[0].params.video().unwrap();
+        let r = Rectangle::parse(&b[..c.size], v.width as usize, v.height as usize)?;
+        let mut following = Vec::new();
+        while let Some(h) = self.chunk_header()? {
+            if &h.kind == b"ANMF" {
+                self.next = Some(h);
+                break;
+            }
+            if matches!(&h.kind, b"VP8X" | b"ANIM") {
+                return Err(bad("unexpected WebP control after first frame"));
+            }
+            self.append_chunk(h, &mut following)?;
+        }
+        let mut p = Packet::new(Buffer::from_slice(&b), TrackId(0), CLOCK);
+        p.pos = Some(c.start + 8);
+        let ms = if r.delay <= i64::from(self.options.min_delay) {
+            i64::from(self.options.default_delay)
+        } else {
+            r.delay
+        };
+        p.duration = ms.min(i64::from(self.options.max_delay));
+        p.pts = Timestamp::new(self.pts);
+        p.dts = p.pts;
+        self.pts = self
+            .pts
+            .checked_add(p.duration)
+            .ok_or_else(|| bad("WebP clock overflow"))?;
+        p.side_data.push(SideData::WebpRiffLayout {
+            prefix: self.prefix.clone(),
+            following: Buffer::from_slice(&following),
+        });
+        if self.first {
+            p.flags.insert(PacketFlags::KEY);
+            self.first = false;
+        }
+        Ok(Some(p))
+    }
+    fn rewind(&mut self) -> Result<()> {
+        if !self.input.is_seekable() {
+            return Err(Error::not_seekable("webp_anim", "forward-only input"));
+        }
+        self.input.seek(SeekFrom::Start(self.start)).map_err(io)?;
+        self.pos = self.start;
+        self.first = true;
+        self.next = None;
+        self.pending = None;
+        Ok(())
     }
 }
 impl Demuxer for Movie {
@@ -272,14 +383,9 @@ impl Demuxer for Movie {
         })
     }
     fn seek(&mut self, _: SeekTarget) -> Result<()> {
-        if !self.input.is_seekable() {
-            return Err(Error::not_seekable("webp_anim", "forward-only input"));
-        }
-        self.input.seek(SeekFrom::Start(self.start)).map_err(io)?;
-        self.pos = self.start;
+        self.rewind()?;
         self.pts = 0;
-        self.first = true;
-        self.pending = None;
+        self.pass = 1;
         Ok(())
     }
 }

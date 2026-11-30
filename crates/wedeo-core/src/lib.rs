@@ -61,7 +61,7 @@ pub use traits::{
     ApngOptions, CodecContext, Decoder, DecoderDescriptor, DecoderFactory, DemuxItem, DemuxOptions,
     DemuxPurpose, Demuxer, DemuxerDescriptor, DemuxerFactory, EmptyOggLink, EncodeHint, Encoder,
     EncoderDescriptor, EncoderFactory, Muxer, MuxerDescriptor, MuxerFactory, OptionKind,
-    OptionSchema, PassMode, ProbeLimits, parse_bool_option,
+    OptionSchema, PassMode, ProbeLimits, WebpOptions, parse_bool_option,
 };
 pub use video::{
     AlphaMode, ChromaLocation, ColorDesc, ColorModel, ColorPrimaries, ColorRange, CompOrder,

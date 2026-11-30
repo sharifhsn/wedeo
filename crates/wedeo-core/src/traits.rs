@@ -163,14 +163,58 @@ impl Default for ApngOptions {
     }
 }
 
+/// Millisecond timing policy for the animated WebP demuxer.
+#[derive(Clone, Copy, Debug)]
+pub struct WebpOptions {
+    pub min_delay: u32,
+    pub default_delay: u32,
+    pub max_delay: u32,
+    pub use_background: bool,
+}
+impl Default for WebpOptions {
+    fn default() -> Self {
+        Self {
+            min_delay: 10,
+            default_delay: 100,
+            max_delay: 0x00ff_ffff,
+            use_background: false,
+        }
+    }
+}
 /// Options scoped to one demuxer instance.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DemuxOptions {
     pub apng: Option<ApngOptions>,
+    pub webp: Option<WebpOptions>,
+    pub ignore_animation_loop: Option<bool>,
     pub probe: Option<ProbeLimits>,
     pub ignore_editlist: Option<bool>,
 }
 impl DemuxOptions {
+    pub fn check_animation_format(self, format: &str) -> Result<()> {
+        let png = matches!(format, "png" | "apng");
+        if self.apng.is_some() && !png
+            || self.webp.is_some() && format != "webp_anim"
+            || self.ignore_animation_loop.is_some() && !png && format != "webp_anim"
+        {
+            return Err(crate::Error::invalid_argument(
+                "demux",
+                "animation input options do not apply to this format",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn png_options(self) -> Option<ApngOptions> {
+        if let Some(ignore_loop) = self.ignore_animation_loop {
+            Some(ApngOptions {
+                ignore_loop,
+                ..self.apng.unwrap_or_default()
+            })
+        } else {
+            self.apng
+        }
+    }
     pub fn with_probe(mut self, fallback: Option<ProbeLimits>) -> Self {
         self.probe = self.probe.or(fallback);
         self

@@ -9,17 +9,6 @@ const CLOCK: Rational = Rational::new(1, 100_000);
 fn io(e: std::io::Error) -> Error {
     Error::io("apng", &e)
 }
-#[cfg(not(target_arch = "wasm32"))]
-pub(super) fn spool() -> Result<std::fs::File> {
-    tempfile::tempfile().map_err(io)
-}
-#[cfg(target_arch = "wasm32")]
-pub(super) fn spool() -> Result<std::fs::File> {
-    Err(Error::not_seekable(
-        "apng",
-        "rewinding a pipe requires temporary-file storage",
-    ))
-}
 fn u32be(data: &[u8]) -> u32 {
     u32::from_be_bytes(data[..4].try_into().unwrap())
 }

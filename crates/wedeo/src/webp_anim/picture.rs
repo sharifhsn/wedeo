@@ -85,6 +85,29 @@ fn alpha(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>> {
     Ok(samples)
 }
 
+#[derive(Clone, Copy)]
+struct Background {
+    argb: [u8; 4],
+    yuva: [u8; 4],
+}
+impl Background {
+    fn new(bgra: &[u8]) -> Result<Self> {
+        let [b, g, r, a] = match bgra {
+            [] => [0; 4],
+            v => v
+                .try_into()
+                .map_err(|_| bad("invalid WebP background color"))?,
+        };
+        let (red, green, blue) = (i32::from(r), i32::from(g), i32::from(b));
+        let y = (263 * red + 516 * green + 100 * blue + 512 + (16 << 10)) >> 10;
+        let u = ((-152 * red - 298 * green + 450 * blue + 511) >> 10) + 128;
+        let v = ((450 * red - 377 * green - 73 * blue + 511) >> 10) + 128;
+        Ok(Self {
+            argb: [a, r, g, b],
+            yuva: [y as u8, u as u8, v as u8, a],
+        })
+    }
+}
 struct Raster {
     w: usize,
     h: usize,
@@ -92,16 +115,15 @@ struct Raster {
     planes: Vec<Vec<u8>>,
 }
 impl Raster {
-    fn blank(w: usize, h: usize, layout: PixelLayout) -> Self {
+    fn blank(w: usize, h: usize, layout: PixelLayout, bg: Background) -> Self {
         let planes = (0..layout.plane_count())
             .map(|i| {
                 let (stride, rows) = layout.plane_dims(w as u32, h as u32, i).unwrap();
-                let value = if layout == PixelLayout::ARGB8 {
-                    0
+                if layout == PixelLayout::ARGB8 {
+                    bg.argb.repeat(w * h)
                 } else {
-                    [16, 128, 128, 0][i]
-                };
-                vec![value; stride * rows]
+                    vec![bg.yuva[i]; stride * rows]
+                }
             })
             .collect();
         Self {
@@ -178,21 +200,25 @@ impl Raster {
             planes: vec![pixels],
         }
     }
-    fn clear(&mut self, r: Rectangle) {
-        for (i, plane) in self.planes.iter_mut().enumerate() {
-            let (sx, bpp, value) = if self.layout == PixelLayout::ARGB8 {
-                (1, 4, 0)
-            } else {
-                (
-                    if i == 1 || i == 2 { 2 } else { 1 },
-                    1,
-                    [16, 128, 128, 0][i],
-                )
-            };
-            let stride = self.w.div_ceil(sx) * bpp;
-            for y in r.y / sx..r.y / sx + r.h.div_ceil(sx) {
-                let at = y * stride + r.x / sx * bpp;
-                plane[at..at + r.w.div_ceil(sx) * bpp].fill(value);
+    fn clear(&mut self, r: Rectangle, bg: Background) {
+        if self.layout == PixelLayout::ARGB8 {
+            for y in r.y..r.y + r.h {
+                let start = (y * self.w + r.x) * 4;
+                for px in self.planes[0][start..start + 4 * r.w]
+                    .as_chunks_mut::<4>()
+                    .0
+                {
+                    *px = bg.argb;
+                }
+            }
+        } else {
+            for (i, plane) in self.planes.iter_mut().enumerate() {
+                let sub = if i == 1 || i == 2 { 2 } else { 1 };
+                let stride = self.w.div_ceil(sub);
+                for y in r.y / sub..r.y / sub + r.h.div_ceil(sub) {
+                    let at = y * stride + r.x / sub;
+                    plane[at..at + r.w.div_ceil(sub)].fill(bg.yuva[i]);
+                }
             }
         }
     }
@@ -283,7 +309,7 @@ struct Blend {
 impl Blend {
     fn new(fg: u8, bg: u8) -> Self {
         let fg = u32::from(fg);
-        let bg = u32::from(bg) * (256 - fg) >> 8;
+        let bg = (u32::from(bg) * (256 - fg)) >> 8;
         let a = fg + bg;
         Self {
             fg,
@@ -293,11 +319,12 @@ impl Blend {
         }
     }
     fn sample(&self, f: u8, b: u8) -> u8 {
-        ((u32::from(f) * self.fg + u32::from(b) * self.bg) * self.scale >> 24) as u8
+        (((u32::from(f) * self.fg + u32::from(b) * self.bg) * self.scale) >> 24) as u8
     }
 }
 
 struct Pictures {
+    bg: Background,
     w: usize,
     h: usize,
     canvas: Option<Raster>,
@@ -325,6 +352,7 @@ impl DecoderFactory for Factory {
             return Err(bad("invalid WebP canvas"));
         }
         Ok(Box::new(Pictures {
+            bg: Background::new(&v.extradata)?,
             w: v.width as usize,
             h: v.height as usize,
             canvas: None,
@@ -352,12 +380,12 @@ impl Pictures {
                 *c = c.to_argb();
             }
             if let Some(prev) = self.previous.filter(|v| v.flags & 1 != 0) {
-                c.clear(prev);
+                c.clear(prev, self.bg);
             }
             c
         } else {
             self.canvas
-                .insert(Raster::blank(self.w, self.h, tile.layout))
+                .insert(Raster::blank(self.w, self.h, tile.layout, self.bg))
         };
         if canvas.layout == PixelLayout::ARGB8 && tile.layout != canvas.layout {
             canvas.draw(r, &tile.to_argb(), replace);

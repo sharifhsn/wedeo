@@ -237,7 +237,7 @@ impl CodecId {
             "mjpeg" => Self::Mjpeg,
             "jpeg2000" => Self::Jpeg2000,
             "png" => Self::Png,
-            "webp_anim" => Self::WebpAnim,
+            "webp_anim" | "libwebp_anim" => Self::WebpAnim,
             "apng" => Self::Apng,
             "gif" => Self::Gif,
             "h264" | "avc" | "libx264" => Self::H264,
@@ -450,6 +450,11 @@ pub enum SideData {
     /// Original ADTS transport frame for lossless packet copy. The coded AAC
     /// payload is also available separately in Packet::data.
     OriginalAdtsFrame(Buffer),
+    /// Original animated WebP control chunks and the ancillary chunks after this ANMF.
+    WebpRiffLayout {
+        prefix: Buffer,
+        following: Buffer,
+    },
     /// Raw data blocks declared by the AAC transport or emitted by the encoder.
     AacRawBlocks(u8),
     /// PES stream id for an access unit carried in MPEG-TS.

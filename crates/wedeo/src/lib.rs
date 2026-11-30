@@ -8,6 +8,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(any(feature = "png", feature = "webp-animation"))]
+mod animation;
 pub mod audio;
 #[cfg(feature = "gif")]
 mod gif_movie;
@@ -19,6 +21,8 @@ mod png;
 mod webp_anim;
 #[cfg(feature = "png")]
 pub use png::{create_apng_muxer, write_rgba8_png};
+#[cfg(feature = "webp-animation")]
+pub use webp_anim::create_webp_muxer;
 #[cfg(feature = "ffv1-decode")]
 mod ffv1_decode;
 #[cfg(feature = "hevc-decode")]

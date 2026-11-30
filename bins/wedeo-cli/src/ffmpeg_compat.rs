@@ -85,6 +85,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut probe = None;
     let mut ignore_editlist = None;
     let mut apng = None;
+    let mut webp = None;
+    let mut ignore_animation_loop = None;
     let mut dts_delta_threshold_us = None;
     let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
@@ -180,7 +182,19 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
                     })?;
             }
-            "-ignore_loop" | "-default_fps" | "-max_fps" => {
+            "-ignore_loop" => {
+                ignore_animation_loop = Some(crate::ffmpeg_compat::animation_bool(&next_arg(
+                    args, &mut i, arg,
+                )?)?)
+            }
+            "-min_delay" | "-max_webp_delay" | "-default_delay" | "-usebgcolor" => {
+                crate::ffmpeg_compat::webp_input_option(
+                    &mut webp,
+                    arg,
+                    &next_arg(args, &mut i, arg)?,
+                )?;
+            }
+            "-default_fps" | "-max_fps" => {
                 let value = next_arg(args, &mut i, arg)?;
                 crate::ffmpeg_compat::apng_input_option(&mut apng, arg, &value)?;
             }
@@ -311,6 +325,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 };
                 let demux_options = wedeo::core::DemuxOptions {
                     apng: apng.take(),
+                    webp: webp.take(),
+                    ignore_animation_loop: ignore_animation_loop.take(),
                     probe: probe.take(),
                     ignore_editlist: ignore_editlist.take(),
                 };
@@ -576,10 +592,10 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
-    if apng.is_some() {
+    if apng.is_some() || webp.is_some() || ignore_animation_loop.is_some() {
         return Err(Error::invalid_argument(
             "ffmpeg",
-            "APNG input options belong before an input",
+            "animation input options belong before an input",
         ));
     }
     if ignore_editlist.is_some() {
@@ -1074,24 +1090,50 @@ pub(crate) fn apng_input_option(
             .ok_or_else(|| Error::invalid_argument("apng", format!("invalid {key} value")))
     };
     match key {
-        "-ignore_loop" => {
-            opt.ignore_loop = match value {
-                "1" | "true" | "yes" => true,
-                "0" | "false" | "no" => false,
-                _ => {
-                    return Err(Error::invalid_argument(
-                        "apng",
-                        "expected a boolean loop policy",
-                    ));
-                }
-            }
-        }
         "-default_fps" => opt.default_fps = rate()?,
         "-max_fps" => opt.max_fps = rate()?,
         _ => {
             return Err(Error::invalid_argument(
                 "apng",
                 "unknown animation input option",
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn animation_bool(value: &str) -> Result<bool> {
+    match value {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => Err(Error::invalid_argument(
+            "animation",
+            "expected boolean input option",
+        )),
+    }
+}
+pub(crate) fn webp_input_option(
+    options: &mut Option<wedeo::core::WebpOptions>,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let o = options.get_or_insert_with(Default::default);
+    let ms = |max| {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|&x| x <= max)
+            .ok_or_else(|| Error::invalid_argument("webp_anim", format!("invalid {key}")))
+    };
+    match key {
+        "-usebgcolor" => o.use_background = animation_bool(value)?,
+        "-min_delay" => o.min_delay = ms(60000)?,
+        "-max_webp_delay" => o.max_delay = ms(0xffffff)?,
+        "-default_delay" => o.default_delay = ms(60000)?,
+        _ => {
+            return Err(Error::invalid_argument(
+                "webp_anim",
+                "unknown WebP timing option",
             ));
         }
     }

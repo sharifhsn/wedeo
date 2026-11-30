@@ -208,12 +208,7 @@ pub fn open_demuxer_with_options(
         })
     };
 
-    if options.apng.is_some() && !matches!(factory.descriptor().name, "png" | "apng") {
-        return Err(Error::invalid_argument(
-            "demux",
-            "APNG input options require animated PNG",
-        ));
-    }
+    options.check_animation_format(factory.descriptor().name)?;
     factory.open_with_options(rewound, policy, purpose, options)
 }
 

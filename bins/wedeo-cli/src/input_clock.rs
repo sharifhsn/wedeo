@@ -93,6 +93,7 @@ impl RawInput {
         layout: Option<&ChannelLayout>,
     ) -> Option<Self> {
         let format = match name {
+            Some("webp_anim") => return Some(Self::Elementary("webp_anim")),
             Some("apng") => return Some(Self::Elementary("apng")),
             Some("mpegts") => return Some(Self::Elementary("mpegts")),
             Some("loas") => return Some(Self::Elementary("loas")),
@@ -246,22 +247,18 @@ pub(crate) fn open_input(
 ) -> Result<Box<dyn Demuxer>> {
     if let Some(raw) = raw {
         options.check_non_movie_options()?;
-        if matches!(raw, RawInput::Elementary("apng")) {
+        if let RawInput::Elementary(name @ ("apng" | "webp_anim")) = raw {
+            options.check_animation_format(name)?;
             let input = match source {
                 Some(s) => s,
                 None => Box::new(FileSource::open(path)?),
             };
             return reg
-                .find_demuxer_by_name("apng")
-                .ok_or_else(|| Error::not_found("input", "missing APNG demuxer"))?
+                .find_demuxer_by_name(name)
+                .ok_or_else(|| Error::not_found("input", "missing animated image demuxer"))?
                 .open_with_options(input, policy, purpose, options);
         }
-        if options.apng.is_some() {
-            return Err(Error::invalid_argument(
-                "input",
-                "APNG options require animated PNG",
-            ));
-        }
+        options.check_animation_format("raw")?;
         raw.open(reg, path, source, policy, purpose)
     } else if let Some(input) = source {
         wedeo::open_demuxer_with_options(reg, input, None, policy, purpose, options)

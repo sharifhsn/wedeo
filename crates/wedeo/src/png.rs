@@ -152,7 +152,8 @@ impl DemuxerFactory for Factory {
         options: DemuxOptions,
     ) -> Result<Box<dyn Demuxer>> {
         options.check_non_movie_options()?;
-        open_image(input, options.apng)
+        options.check_animation_format("png")?;
+        open_image(input, options.png_options())
     }
 }
 
@@ -162,7 +163,7 @@ fn open_image(
 ) -> Result<Box<dyn Demuxer>> {
     if options.is_some_and(|o| !o.ignore_loop) && !input.is_seekable() {
         let mut buffered = BufByteSource::new(input);
-        buffered.retain_for_replay(animation::spool()?);
+        buffered.retain_for_replay(crate::animation::spool()?);
         input = Box::new(buffered);
     }
     let mut prefix = [0; 33];
