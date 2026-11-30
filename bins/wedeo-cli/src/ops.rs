@@ -2729,7 +2729,7 @@ fn build_transcode_graph(
                     )
                 };
                 let requested_layout = req.pixel_layout.or_else(|| {
-                    (out_codec_id == CodecId::Mjpeg)
+                    matches!(out_codec_id, CodecId::Mjpeg | CodecId::Av1)
                         .then(|| compatible_video_encoder_layout(out_codec_id, vp.layout))
                 });
                 let mut steps = plan_scale(requested_layout)?;
@@ -2796,6 +2796,7 @@ fn build_transcode_graph(
                 } else if matches!(
                     out_codec_id,
                     CodecId::Jpeg2000
+                        | CodecId::Av1
                         | CodecId::Mjpeg
                         | CodecId::Prores
                         | CodecId::Hevc
@@ -2852,6 +2853,7 @@ fn build_transcode_graph(
                         "crf",
                         "preset",
                     ],
+                    CodecId::Av1 => &["qp", "speed", "g", "still-picture", "lossless", "crf"],
                     CodecId::Webp | CodecId::WebpAnim => &["lossless", "crf", "qp", "quality"],
                     CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9 => &[
                         "g",
@@ -2868,10 +2870,16 @@ fn build_transcode_graph(
                     ],
                     _ => &[],
                 };
-                let options: Vec<_> = option_keys
+                let mut options: Vec<_> = option_keys
                     .iter()
                     .filter_map(|&key| output_option(key).map(|value| (key, value)))
                     .collect();
+                if out_fmt == "avif"
+                    && out_codec_id == CodecId::Av1
+                    && !options.iter().any(|(k, _)| *k == "still-picture")
+                {
+                    options.push(("still-picture", "1"));
+                }
                 let encoder = enc_factory.open_with_options(
                     &out_track,
                     enc_ctx,
@@ -4788,7 +4796,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
-        "rawvideo" | "ivf" | "hevc" | "image2pipe" => mt == MediaType::Video,
+        "rawvideo" | "ivf" | "hevc" | "avif" | "image2pipe" => mt == MediaType::Video,
         "mp4" | "mov" | "mpegts" | "avi" | "mxf" | "mxf_opatom" => {
             matches!(mt, MediaType::Video | MediaType::Audio)
         }
@@ -4803,6 +4811,27 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
+    use wedeo::core::{AlphaMode, PlanePacking, SampleDepth, Subsampling};
+    if codec == CodecId::Av1 {
+        let mut layout = src;
+        if src.packing != PlanePacking::Planar
+            || src.alpha != AlphaMode::None
+            || !matches!(
+                src.subsampling,
+                Subsampling::Cs400 | Subsampling::Cs420 | Subsampling::Cs422 | Subsampling::Cs444
+            )
+        {
+            layout = PixelLayout::YUV444P;
+            layout.depth = src.depth;
+        }
+        if !matches!(
+            layout.depth,
+            SampleDepth::U8 | SampleDepth::U10 | SampleDepth::U12
+        ) {
+            layout.depth = SampleDepth::U12;
+        }
+        return layout;
+    }
     if matches!(codec, CodecId::Webp | CodecId::WebpAnim) {
         return PixelLayout::RGBA8;
     }

@@ -11,17 +11,17 @@ fn unsupported(s: &'static str) -> Error {
 }
 
 pub(super) fn still_brand(ftyp: &[u8]) -> bool {
-    let brands = ftyp
-        .chunks_exact(4)
+    let mut brands = ftyp
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(i, _)| *i != 1)
         .map(|(_, b)| b);
     !brands
         .clone()
         .any(|b| matches!(b, b"avis" | b"msf1" | b"hevs" | b"hevm"))
-        && brands
-            .into_iter()
-            .any(|b| matches!(b, b"avif" | b"heic" | b"heix" | b"mif1"))
+        && brands.any(|b| matches!(b, b"avif" | b"heic" | b"heix" | b"mif1"))
 }
 
 struct Reader<'a>(&'a [u8]);

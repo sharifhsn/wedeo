@@ -12,4 +12,4 @@ workspace = true
 
 [dependencies]
 wedeo-core.workspace = true
-wedeo-syntax = { workspace = true, default-features = false, features = ["vp9"] }
+wedeo-syntax = { workspace = true, default-features = false, features = ["vp9", "av1"] }

@@ -365,18 +365,24 @@ impl IvfDemuxer {
         };
 
         let mut video_params = VideoStreamParams::new(width, height, PixelLayout::YUV420P);
-        if matches!(codec_id, CodecId::Vp8 | CodecId::Vp9) {
+        if matches!(codec_id, CodecId::Vp8 | CodecId::Vp9 | CodecId::Av1) {
             // IVF only carries a FourCC. Read the first coded header without consuming the packet.
             let prefix = io
                 .peek_prefix(IVF_FRAME_HEADER_LEN)
                 .map_err(|e| Error::io("ivf/probe", &e))?;
             if let Some(size) = prefix.get(..4).and_then(|b| <[u8; 4]>::try_from(b).ok()) {
-                let n = (u32::from_le_bytes(size) as usize).min(64);
+                let limit = if codec_id == CodecId::Av1 { 4096 } else { 64 };
+                let n = (u32::from_le_bytes(size) as usize).min(limit);
                 let prefix = io
                     .peek_prefix(IVF_FRAME_HEADER_LEN + n)
                     .map_err(|e| Error::io("ivf/probe", &e))?;
                 if let Some(frame) = prefix.get(IVF_FRAME_HEADER_LEN..) {
-                    if codec_id == CodecId::Vp8 {
+                    if codec_id == CodecId::Av1 {
+                        if let Some(seq) = wedeo_syntax::av1::packet_sequence(frame) {
+                            video_params.layout = seq.pixel_layout();
+                            video_params.color = seq.color;
+                        }
+                    } else if codec_id == CodecId::Vp8 {
                         wedeo_syntax::vp8::refine_video_params(&mut video_params, frame);
                     } else {
                         wedeo_syntax::vp9::refine_video_params(&mut video_params, frame);

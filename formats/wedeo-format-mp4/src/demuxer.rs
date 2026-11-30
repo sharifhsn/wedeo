@@ -609,6 +609,17 @@ impl Mp4Demuxer {
                     },
                 );
                 vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
+                if codec_id == CodecId::Av1
+                    && let Ok(config) = wedeo_syntax::av1::parse_av1c(&stsd.extradata)
+                {
+                    vp.layout = config.pixel_layout(vp.color.matrix);
+                    if let Some(seq) = wedeo_syntax::av1::packet_sequence(&config.config_obus) {
+                        vp.layout = seq.pixel_layout();
+                        if vp.color == ColorDesc::UNSPECIFIED {
+                            vp.color = seq.color;
+                        }
+                    }
+                }
                 if codec_id == CodecId::H264
                     && let Ok(config) = wedeo_syntax::h264::parse_avcc(&stsd.extradata)
                     && let Some(raw) = config.sps.first()
@@ -2074,19 +2085,14 @@ fn map_video_codec(fourcc: &[u8; 4], object_type: Option<u8>) -> Option<CodecId>
 // both Layer II and III. The access unit carries the actual layer and layout.
 fn refine_coded_params(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
     if let StreamParams::Video(v) = &mut desc.params {
-        if desc.codec_id == CodecId::Av1 {
-            for obu in wedeo_syntax::av1::iter_obus(data) {
-                let Ok(obu) = obu else { break };
-                if obu.header.obu_type == wedeo_syntax::av1::ObuType::SequenceHeader {
-                    let seq = wedeo_syntax::av1::parse_sequence_header(obu.payload)?;
-                    v.layout = seq.pixel_layout();
-                    if v.color == ColorDesc::UNSPECIFIED {
-                        v.color = seq.color;
-                    } else {
-                        v.color.chroma_location = seq.color.chroma_location;
-                    }
-                    break;
-                }
+        if desc.codec_id == CodecId::Av1
+            && let Some(seq) = wedeo_syntax::av1::packet_sequence(data)
+        {
+            v.layout = seq.pixel_layout();
+            if v.color == ColorDesc::UNSPECIFIED {
+                v.color = seq.color;
+            } else {
+                v.color.chroma_location = seq.color.chroma_location;
             }
         }
         if desc.codec_id == CodecId::Jpeg2000 {

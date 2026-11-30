@@ -937,14 +937,7 @@ pub(super) fn apply_video_property(
             entry.extradata = read_bytes_vec(io, sub_payload as usize)?;
         }
         b"av1C" => {
-            let raw_av1c = read_bytes_vec(io, sub_payload as usize)?;
-            // Extract configOBUs if non-empty (so rav1d receives raw OBUs directly),
-            // otherwise keep the 4-byte av1C record so remuxing preserves config.
-            if raw_av1c.len() > 4 {
-                entry.extradata = raw_av1c[4..].to_vec();
-            } else {
-                entry.extradata = raw_av1c;
-            }
+            entry.extradata = read_bytes_vec(io, sub_payload as usize)?;
         }
         b"esds" => {
             let (asc, avg_br, obj_type) = parse_esds_full(io, sub_payload)?;

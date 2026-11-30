@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod atoms;
+mod avif;
 pub mod boxes;
 mod chnl;
 pub mod demuxer;
@@ -20,4 +21,5 @@ pub fn register_mp4(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(demuxer::Mp4DemuxerFactory));
     reg.register_muxer(Arc::new(muxer::Mp4MuxerFactory));
     reg.register_muxer(Arc::new(muxer::MovMuxerFactory));
+    reg.register_muxer(Arc::new(avif::Factory));
 }

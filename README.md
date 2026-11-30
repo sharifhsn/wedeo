@@ -196,6 +196,17 @@ VP9 defaults to lossless 8-bit YUV420P. Pass a positive `-crf` or `-lossless 0` 
 
 `--picture-hash` requests the decoded proof and adds `picture_sha256` to each decoded video track. It hashes native visible rows in frame, plane and row order through EOS, excluding padding. The ordinary decoded proof still omits video hashing.
 
+### Read or export an AVIF still
+
+```sh
+wedeo ffmpeg -i photo.heic -frames:v 1 -c:v librav1e -qp 40 photo.avif
+wedeo frame-image --to png photo.avif > photo.png
+wedeo ffmpeg -i photo.avif -c:v copy preserved.mp4
+wedeo ffmpeg -i sequence.ivf -frames:v 1 -c:v copy -f avif pipe:1 > first.avif
+```
+
+Direct AVIF and HEIC input accepts contiguous coded image items from files and stdin, including multiple images, clean apertures, mirroring and quarter-turn rotations. The default image is the primary item. Select another with `-map 0:v:1`. The AVIF writer accepts one independent AV1 picture. Compressed copy preserves its coded data. Fresh encoding uses rav1e with 8-, 10- or 12-bit planar samples. A lower `-qp` within 1–255 requests higher quality. The single-image writer currently exports color only. Tiled and auxiliary-alpha presentations need additional group handling.
+
 ### Resize a video
 
 ```sh

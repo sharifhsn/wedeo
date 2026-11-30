@@ -291,53 +291,78 @@ pub struct Av1SequenceHeader {
     pub film_grain_params_present: bool,
 }
 
-impl Av1SequenceHeader {
-    /// Derive the orthogonal [`PixelLayout`] matching FFmpeg `av1_parser.c`.
-    pub const fn pixel_layout(&self) -> PixelLayout {
-        let depth = match self.bit_depth {
-            8 => SampleDepth::U8,
-            10 => SampleDepth::U10,
-            12 => SampleDepth::U12,
-            _ => SampleDepth::U8,
-        };
-        if self.monochrome {
-            return PixelLayout {
-                model: ColorModel::Gray,
-                packing: PlanePacking::Planar,
-                subsampling: Subsampling::Cs400,
-                depth,
-                endian: Endian::Little,
-                alpha: AlphaMode::None,
-                order: CompOrder::Gray,
-            };
-        }
-        if matches!(self.color.matrix, MatrixCoefficients::Identity) {
-            return PixelLayout {
-                model: ColorModel::Rgb,
-                packing: PlanePacking::Planar,
-                subsampling: Subsampling::Cs444,
-                depth,
-                endian: Endian::Little,
-                alpha: AlphaMode::None,
-                order: CompOrder::Gbr,
-            };
-        }
-        let subsampling = match (self.subsampling_x, self.subsampling_y) {
-            (true, true) => Subsampling::Cs420,
-            (true, false) => Subsampling::Cs422,
-            _ => Subsampling::Cs444,
-        };
-        PixelLayout {
-            model: ColorModel::Ycbcr,
+const fn pixel_layout(
+    bit_depth: u8,
+    mono: bool,
+    sub_x: bool,
+    sub_y: bool,
+    matrix: MatrixCoefficients,
+) -> PixelLayout {
+    let depth = match bit_depth {
+        8 => SampleDepth::U8,
+        10 => SampleDepth::U10,
+        12 => SampleDepth::U12,
+        _ => SampleDepth::U8,
+    };
+    if mono {
+        return PixelLayout {
+            model: ColorModel::Gray,
             packing: PlanePacking::Planar,
-            subsampling,
+            subsampling: Subsampling::Cs400,
             depth,
             endian: Endian::Little,
             alpha: AlphaMode::None,
-            order: CompOrder::Yuv,
+            order: CompOrder::Gray,
+        };
+    }
+    if matches!(matrix, MatrixCoefficients::Identity) {
+        return PixelLayout {
+            model: ColorModel::Rgb,
+            packing: PlanePacking::Planar,
+            subsampling: Subsampling::Cs444,
+            depth,
+            endian: Endian::Little,
+            alpha: AlphaMode::None,
+            order: CompOrder::Gbr,
+        };
+    }
+    let subsampling = match (sub_x, sub_y) {
+        (true, true) => Subsampling::Cs420,
+        (true, false) => Subsampling::Cs422,
+        _ => Subsampling::Cs444,
+    };
+    PixelLayout {
+        model: ColorModel::Ycbcr,
+        packing: PlanePacking::Planar,
+        subsampling,
+        depth,
+        endian: Endian::Little,
+        alpha: AlphaMode::None,
+        order: CompOrder::Yuv,
+    }
+}
+
+/// Read the first sequence header from a complete packet or a bounded prefix.
+pub fn packet_sequence(data: &[u8]) -> Option<Av1SequenceHeader> {
+    for item in iter_obus(data) {
+        let obu = item.ok()?;
+        if obu.header.obu_type == ObuType::SequenceHeader {
+            return parse_sequence_header(obu.payload).ok();
         }
     }
+    None
+}
 
+impl Av1SequenceHeader {
+    pub const fn pixel_layout(&self) -> PixelLayout {
+        pixel_layout(
+            self.bit_depth,
+            self.monochrome,
+            self.subsampling_x,
+            self.subsampling_y,
+            self.color.matrix,
+        )
+    }
     /// Convert to [`VideoStreamParams`].
     pub fn to_video_stream_params(&self) -> VideoStreamParams {
         let mut params = VideoStreamParams::new(
@@ -583,7 +608,7 @@ pub fn parse_sequence_header(payload: &[u8]) -> Result<Av1SequenceHeader> {
 }
 
 /// Peek whether an AV1 `Frame` or `FrameHeader` OBU payload is a keyframe (`frame_type == 0`).
-fn is_av1_frame_keyframe(payload: &[u8], reduced_still: bool) -> bool {
+pub fn is_av1_frame_keyframe(payload: &[u8], reduced_still: bool) -> bool {
     if reduced_still {
         return true;
     }
@@ -802,6 +827,15 @@ pub struct Av1CodecConfig {
 }
 
 impl Av1CodecConfig {
+    pub fn pixel_layout(&self, matrix: MatrixCoefficients) -> PixelLayout {
+        pixel_layout(
+            self.bit_depth(),
+            self.monochrome,
+            self.chroma_subsampling_x,
+            self.chroma_subsampling_y,
+            matrix,
+        )
+    }
     pub const fn bit_depth(&self) -> u8 {
         8 + if self.high_bitdepth { 2 } else { 0 } + if self.twelve_bit { 2 } else { 0 }
     }

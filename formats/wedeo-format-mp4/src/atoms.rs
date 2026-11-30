@@ -820,22 +820,7 @@ fn write_visual_entry(track: &TrackState) -> Vec<u8> {
     c.extend_from_slice(&(-1i16).to_be_bytes()); // pre_defined
 
     if track.crop != wedeo_core::CropRect::ZERO {
-        let crop = track.crop;
-        let (width, height) = crop.display_size(track.width, track.height);
-        let mut aperture = Vec::with_capacity(32);
-        for value in [
-            width as i32,
-            1,
-            height as i32,
-            1,
-            crop.left as i32 - crop.right as i32,
-            2,
-            crop.top as i32 - crop.bottom as i32,
-            2,
-        ] {
-            aperture.extend_from_slice(&value.to_be_bytes());
-        }
-        c.extend_from_slice(&mp4_box(b"clap", &aperture));
+        c.extend_from_slice(&write_clap(track.width, track.height, track.crop));
     }
     if track.codec_id == CodecId::Mpeg4
         || matches!(track.codec_id, CodecId::Mjpeg | CodecId::Jpeg2000) && !track.quicktime
@@ -873,7 +858,25 @@ fn write_visual_entry(track: &TrackState) -> Vec<u8> {
     mp4_box(fourcc, &c)
 }
 
-fn write_colr(color: ColorDesc) -> Vec<u8> {
+pub(super) fn write_clap(width: u32, height: u32, crop: wedeo_core::CropRect) -> Vec<u8> {
+    let (width, height) = crop.display_size(width, height);
+    let mut aperture = Vec::with_capacity(32);
+    for value in [
+        width as i32,
+        1,
+        height as i32,
+        1,
+        crop.left as i32 - crop.right as i32,
+        2,
+        crop.top as i32 - crop.bottom as i32,
+        2,
+    ] {
+        aperture.extend_from_slice(&value.to_be_bytes());
+    }
+    mp4_box(b"clap", &aperture)
+}
+
+pub(super) fn write_colr(color: ColorDesc) -> Vec<u8> {
     let mut c = Vec::with_capacity(11);
     c.extend_from_slice(b"nclx");
     c.extend_from_slice(&(color.primaries as u16).to_be_bytes());
@@ -888,7 +891,7 @@ fn write_colr(color: ColorDesc) -> Vec<u8> {
     mp4_box(b"colr", &c)
 }
 
-fn write_pasp(sar: Rational) -> Vec<u8> {
+pub(super) fn write_pasp(sar: Rational) -> Vec<u8> {
     let mut c = Vec::with_capacity(8);
     c.extend_from_slice(&(sar.num.max(1) as u32).to_be_bytes());
     c.extend_from_slice(&(sar.den.max(1) as u32).to_be_bytes());

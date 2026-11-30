@@ -2144,6 +2144,7 @@ fn refine_video_from_extradata(
         CodecId::H264 => refine_h264(extradata, width, height, layout, color),
         CodecId::Av1 => {
             if let Ok(av1c) = wedeo_syntax::av1::parse_av1c(extradata) {
+                *layout = av1c.pixel_layout(color.matrix);
                 for item in wedeo_syntax::av1::iter_obus(&av1c.config_obus) {
                     if let Ok(obu) = item
                         && obu.header.obu_type == wedeo_syntax::av1::ObuType::SequenceHeader

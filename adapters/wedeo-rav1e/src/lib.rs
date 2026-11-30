@@ -39,10 +39,11 @@ struct InputTiming {
 }
 
 /// AV1 encoder wrapper backed by `rav1e`.
-pub struct Rav1eEncoder {
+pub struct Rav1eEncoder<T: rav1e::prelude::Pixel = u8> {
+    layout: PixelLayout,
     enc_cfg: EncoderConfig,
     threads: usize,
-    ctx: Context<u8>,
+    ctx: Context<T>,
     extradata: Vec<u8>,
     track_id: TrackId,
     default_time_base: Rational,
@@ -129,13 +130,25 @@ fn map_color_desc(color: ColorDesc) -> Option<ColorDescription> {
 }
 
 fn map_chroma_sampling(layout: PixelLayout) -> Result<ChromaSampling> {
-    if layout.depth != SampleDepth::U8 {
+    if layout.depth != SampleDepth::U8 && layout.endian != wedeo_core::Endian::Little {
         return Err(Error::unsupported(
             COMPONENT,
-            format!(
-                "rav1e 8-bit adapter does not support depth {:?}",
-                layout.depth
-            ),
+            "rav1e requires little-endian high-depth input",
+        ));
+    }
+    if !matches!(
+        layout.depth,
+        SampleDepth::U8 | SampleDepth::U10 | SampleDepth::U12
+    ) || layout.packing != wedeo_core::PlanePacking::Planar
+        || layout.alpha != wedeo_core::AlphaMode::None
+        || !matches!(
+            layout.order,
+            wedeo_core::CompOrder::Yuv | wedeo_core::CompOrder::Gray | wedeo_core::CompOrder::Gbr
+        )
+    {
+        return Err(Error::unsupported(
+            COMPONENT,
+            format!("unsupported rav1e sample layout {layout:?}"),
         ));
     }
     match layout.subsampling {
@@ -150,8 +163,13 @@ fn map_chroma_sampling(layout: PixelLayout) -> Result<ChromaSampling> {
     }
 }
 
-impl Rav1eEncoder {
-    fn open(track: &TrackDescriptor, codec_ctx: CodecContext, pass: PassMode) -> Result<Self> {
+impl<T: rav1e::prelude::Pixel> Rav1eEncoder<T> {
+    fn open(
+        track: &TrackDescriptor,
+        codec_ctx: CodecContext,
+        pass: PassMode,
+        options: &[(&str, &str)],
+    ) -> Result<Self> {
         if !matches!(pass, PassMode::Single) {
             return Err(Error::unsupported(
                 COMPONENT,
@@ -171,22 +189,57 @@ impl Rav1eEncoder {
 
         let chroma_sampling = map_chroma_sampling(video.layout)?;
 
-        let mut enc = EncoderConfig::with_speed_preset(6);
+        let mut speed = 6;
+        let mut quantizer = None;
+        let mut still = false;
+        let mut interval = None;
+        for &(key, value) in options {
+            let parsed = value
+                .parse::<i64>()
+                .map_err(|_| Error::invalid_argument(COMPONENT, format!("invalid {key} value")))?;
+            match (key, parsed) {
+                ("speed", -1) | ("qp", -1) => {}
+                ("qp", 1..=255) => quantizer = Some(parsed as usize),
+                ("qp", 0) => {
+                    return Err(Error::unsupported(
+                        COMPONENT,
+                        "lossless rav1e encoding is unavailable",
+                    ));
+                }
+                ("speed", 0..=10) => speed = parsed as u8,
+                ("still-picture", 0 | 1) => still = parsed == 1,
+                ("g", 1..) => interval = Some(parsed as u64),
+                _ => {
+                    return Err(Error::unsupported(
+                        COMPONENT,
+                        format!("unsupported {key}={value}"),
+                    ));
+                }
+            }
+        }
+        let mut enc = EncoderConfig::with_speed_preset(speed);
         enc.width = video.width as usize;
         enc.height = video.height as usize;
         enc.chroma_sampling = chroma_sampling;
-        enc.bit_depth = 8;
-
-        if track.time_base.is_valid() {
-            enc.time_base =
-                Rav1eRational::new(track.time_base.num as u64, track.time_base.den as u64);
-        } else {
-            enc.time_base = Rav1eRational::new(1, 1_000_000);
+        enc.bit_depth = usize::from(video.layout.depth.bits());
+        enc.still_picture = still;
+        if let Some(n) = interval {
+            enc.set_key_frame_interval(1, n);
         }
-
+        // The codec time base measures one nominal picture. A container packet
+        // time base can instead be 90 kHz, microseconds, or unknown.
+        let rate = video.avg_frame_rate;
+        enc.time_base = if rate.num > 0 && rate.den > 0 {
+            Rav1eRational::new(rate.den as u64, rate.num as u64)
+        } else {
+            Rav1eRational::new(1, 25)
+        };
         if video.bit_rate > 0 {
             enc.bitrate = video.bit_rate.min(i64::from(i32::MAX)) as i32;
-        } else {
+        }
+        if let Some(q) = quantizer {
+            enc.quantizer = q;
+        } else if video.bit_rate <= 0 {
             enc.quantizer = 100;
         }
 
@@ -210,13 +263,14 @@ impl Rav1eEncoder {
             .with_encoder_config(enc.clone())
             .with_threads(codec_ctx.threads);
 
-        let ctx: Context<u8> = cfg
+        let ctx: Context<T> = cfg
             .new_context()
             .map_err(|e| Error::invalid_argument(COMPONENT, format!("rav1e open failed: {e}")))?;
 
         let extradata = ctx.container_sequence_header();
 
         Ok(Self {
+            layout: video.layout,
             enc_cfg: enc,
             threads: codec_ctx.threads,
             ctx,
@@ -234,7 +288,16 @@ impl Rav1eEncoder {
         })
     }
 
-    fn convert_frame(&self, video: &VideoFrame) -> Result<rav1e::prelude::Frame<u8>> {
+    fn convert_frame(&self, video: &VideoFrame) -> Result<rav1e::prelude::Frame<T>> {
+        if video.layout != self.layout
+            || video.width as usize != self.enc_cfg.width
+            || video.height as usize != self.enc_cfg.height
+        {
+            return Err(Error::invalid_argument(
+                COMPONENT,
+                "input picture differs from configured geometry or precision",
+            ));
+        }
         let planes = video.planes().ok_or_else(|| {
             Error::unsupported(COMPONENT, "rav1e requires CPU-resident video frames")
         })?;
@@ -256,22 +319,48 @@ impl Rav1eEncoder {
             let dst_stride = dst_plane.cfg.stride;
             let dst_origin = dst_plane.cfg.yorigin * dst_stride + dst_plane.cfg.xorigin;
             let dst_slice = &mut dst_plane.data[dst_origin..];
-            let copy_w = src_plane.width_bytes.min(dst_plane.cfg.width);
-            let copy_h = src_plane.height.min(dst_plane.cfg.height);
+            let (bytes, copy_h) = video
+                .layout
+                .plane_dims(video.width, video.height, idx)
+                .ok_or_else(|| Error::invalid_argument(COMPONENT, "missing plane geometry"))?;
+            let copy_w = bytes / video.layout.depth.bytes_per_sample();
+            if src_plane.width_bytes < bytes
+                || src_plane.height < copy_h
+                || copy_w > dst_plane.cfg.width
+                || copy_h > dst_plane.cfg.height
+            {
+                return Err(Error::invalid_argument(COMPONENT, "incomplete input plane"));
+            }
 
             for y in 0..copy_h {
                 let src_row = src_plane.row(y).ok_or_else(|| {
                     Error::invalid_argument(COMPONENT, format!("plane {idx} row {y} out of bounds"))
                 })?;
                 let dst_start = y * dst_stride;
-                dst_slice[dst_start..dst_start + copy_w].copy_from_slice(&src_row[..copy_w]);
+                let dest = &mut dst_slice[dst_start..dst_start + copy_w];
+                if video.layout.depth == SampleDepth::U8 {
+                    for (sample, &v) in dest.iter_mut().zip(src_row) {
+                        *sample = T::cast_from(v);
+                    }
+                } else {
+                    for (sample, v) in dest.iter_mut().zip(src_row.as_chunks::<2>().0.iter()) {
+                        let n = u16::from_le_bytes(*v);
+                        if n >= 1 << self.enc_cfg.bit_depth {
+                            return Err(Error::invalid_data(
+                                COMPONENT,
+                                "sample exceeds declared precision",
+                            ));
+                        }
+                        *sample = T::cast_from(n);
+                    }
+                }
             }
         }
 
         Ok(enc_frame)
     }
 
-    fn build_packet(&mut self, pkt: rav1e::prelude::Packet<u8>) -> Packet {
+    fn build_packet(&mut self, pkt: rav1e::prelude::Packet<T>) -> Packet {
         let timing = self
             .timing_map
             .remove(&pkt.input_frameno)
@@ -318,7 +407,7 @@ impl Rav1eEncoder {
     }
 }
 
-impl Encoder for Rav1eEncoder {
+impl<T: rav1e::prelude::Pixel> Encoder for Rav1eEncoder<T> {
     fn extradata(&self) -> &[u8] {
         &self.extradata
     }
@@ -328,6 +417,12 @@ impl Encoder for Rav1eEncoder {
             Some(unit) => {
                 if self.draining {
                     return Ok(SendStatus::Full);
+                }
+                if self.enc_cfg.still_picture && self.next_input_frameno != 0 {
+                    return Err(Error::unsupported(
+                        COMPONENT,
+                        "still-picture mode accepts one picture; use -frames:v 1 to select it",
+                    ));
                 }
                 let video = unit.as_video().ok_or_else(|| {
                     Error::invalid_argument(COMPONENT, "rav1e encoder only accepts video frames")
@@ -425,7 +520,28 @@ impl EncoderFactory for Rav1eAv1EncoderFactory {
         ctx: CodecContext,
         pass: PassMode,
     ) -> Result<Box<dyn Encoder>> {
-        Ok(Box::new(Rav1eEncoder::open(track, ctx, pass)?))
+        self.open_with_options(track, ctx, pass, &[])
+    }
+    fn open_with_options(
+        &self,
+        track: &TrackDescriptor,
+        ctx: CodecContext,
+        pass: PassMode,
+        options: &[(&str, &str)],
+    ) -> Result<Box<dyn Encoder>> {
+        if track
+            .params
+            .video()
+            .is_some_and(|v| v.layout.depth != SampleDepth::U8)
+        {
+            Ok(Box::new(Rav1eEncoder::<u16>::open(
+                track, ctx, pass, options,
+            )?))
+        } else {
+            Ok(Box::new(Rav1eEncoder::<u8>::open(
+                track, ctx, pass, options,
+            )?))
+        }
     }
 }
 
