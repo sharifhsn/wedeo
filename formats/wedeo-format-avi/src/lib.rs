@@ -350,7 +350,7 @@ impl Movie {
                                     v.layout = s.pixel_layout();
                                     v.color = s.vui.color;
                                     if !self.packet_report {
-                                        if s.is_8bit_420() && !s.qpprime_y_zero_transform_bypass {
+                                        if !s.decoder_applies_crop() {
                                             v.width = s.coded_width();
                                             v.height = s.coded_height();
                                             v.crop = s.crop;

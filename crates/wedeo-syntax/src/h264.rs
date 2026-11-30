@@ -747,6 +747,12 @@ impl Sps {
         self.chroma_format_idc == 1 && self.bit_depth_luma == 8 && self.bit_depth_chroma == 8
     }
 
+    /// The field, deep and transform-bypass decoders hand out the cropped
+    /// display rectangle. The original progressive decoder uses coded planes.
+    pub const fn decoder_applies_crop(&self) -> bool {
+        !self.is_8bit_420() || self.qpprime_y_zero_transform_bypass || !self.frame_mbs_only_flag
+    }
+
     /// Derive the orthogonal [`PixelLayout`] matching FFmpeg's H.264 pixel-format selection.
     pub const fn pixel_layout(&self) -> PixelLayout {
         let depth = match self.bit_depth_luma {
@@ -823,7 +829,7 @@ impl Sps {
         );
         params.color = self.vui.color;
         // Extended profiles are emitted in their already-cropped display window.
-        params.crop = if !self.is_8bit_420() || self.qpprime_y_zero_transform_bypass {
+        params.crop = if self.decoder_applies_crop() {
             CropRect::ZERO
         } else {
             self.crop

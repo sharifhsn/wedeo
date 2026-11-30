@@ -324,6 +324,7 @@ impl TrackParseState {
 
 #[derive(Clone)]
 struct Mp4TrackState {
+    discard_video_preroll: bool,
     vorbis: Option<wedeo_syntax::vorbis::PacketClock>,
     sequence: Option<std::sync::Arc<AudioSequence>>,
     present_sequence: bool,
@@ -569,6 +570,7 @@ impl Mp4Demuxer {
                 (idx + 1) as u32
             };
 
+            let mut extended_avc = false;
             let (codec_id, params) = if tps.is_video() {
                 let Some(codec_id) = map_video_codec(&stsd.fourcc, stsd.esds_object_type) else {
                     continue;
@@ -588,8 +590,9 @@ impl Mp4Demuxer {
                     && let Ok(config) = wedeo_syntax::h264::parse_avcc(&stsd.extradata)
                     && let Some(raw) = config.sps.first()
                     && let Ok(s) = wedeo_syntax::h264::Sps::parse_nal(raw)
-                    && (!s.is_8bit_420() || s.qpprime_y_zero_transform_bypass)
+                    && s.decoder_applies_crop()
                 {
+                    extended_avc = true;
                     let c = s.vui.color;
                     if vp.color.chroma_location == ChromaLocation::Unspecified {
                         vp.color.chroma_location = c.chroma_location;
@@ -618,12 +621,15 @@ impl Mp4Demuxer {
                 vp.display_matrix = tps.display_matrix;
                 vp.bit_rate = stsd.avg_bitrate;
                 vp.extradata = stsd.extradata.clone();
-                if let Some(n) = nb_frames
-                    && tps.duration > 0
+                // mov_read_stts derives the average sample rate before applying edits.
+                // The movie or media duration may already exclude leading pictures.
+                if let Some(last) = samples.last()
+                    && let Some(ticks) = last.dts.checked_add(i64::from(last.duration))
+                    && ticks > 0
                 {
                     let (num, den, _) = reduce(
-                        (n as i64).saturating_mul(i64::from(timescale)),
-                        tps.duration as i64,
+                        (samples.len() as i64).saturating_mul(i64::from(timescale)),
+                        ticks,
                         i32::MAX as i64,
                     );
                     if den > 0 {
@@ -881,6 +887,7 @@ impl Mp4Demuxer {
             };
             header.tracks.push(desc);
             tracks.push(Mp4TrackState {
+                discard_video_preroll: codec_id == CodecId::Hevc || extended_avc,
                 vorbis,
                 sequence: sequence.map(std::sync::Arc::new),
                 present_sequence,
@@ -1609,7 +1616,7 @@ impl Mp4Demuxer {
             // mov_fix_index marks preroll entries DISCARD only in the
             // classic sample table. Fragment packets carry skip side data.
             if !self.is_fragmented
-                && (self.probe_order || desc.codec_id == CodecId::Hevc)
+                && (self.probe_order || track.discard_video_preroll)
                 && let Some((_, edit)) = desc.single_media_edit()
             {
                 let start = edit.media_time.raw();

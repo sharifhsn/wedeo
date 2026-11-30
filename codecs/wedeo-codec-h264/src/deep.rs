@@ -37,7 +37,7 @@ fn select(s: &Sps) -> Result<Option<Profile>> {
     Ok(
         if s.chroma_format_idc == 3 || s.qpprime_y_zero_transform_bypass {
             Some(Profile::Predictive)
-        } else if !s.is_8bit_420() {
+        } else if s.decoder_applies_crop() {
             Some(Profile::High)
         } else {
             None
