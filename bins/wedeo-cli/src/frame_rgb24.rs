@@ -23,18 +23,56 @@ fn image_error(err: image::ImageError) -> Error {
 
 /// Decode only the first displayed picture. PNG's strict single-picture RGBA
 /// contract remains available separately through frame-rgba8.
-fn still_picture(path: &str) -> Result<Option<DynamicImage>> {
+fn still_picture(path: &str, hint: Option<ImageFormat>) -> Result<Option<DynamicImage>> {
     let file = File::open(path).map_err(|e| Error::io(NAME, &e))?;
     let length = file.metadata().map_err(|e| Error::io(NAME, &e))?.len();
-    decode_still(file, length)
+    let from_name = || {
+        std::path::Path::new(path)
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.eq_ignore_ascii_case("tga"))
+            .map(|_| ImageFormat::Tga)
+    };
+    decode_still(file, length, hint, from_name())
 }
 
 const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
 
-fn decode_still(mut file: impl Read + Seek, length: u64) -> Result<Option<DynamicImage>> {
-    let reader = ImageReader::new(BufReader::new(&mut file))
+const TGA_SIGNATURE: &[u8; 18] = b"TRUEVISION-XFILE.\0";
+
+fn decode_still(
+    mut file: impl Read + Seek,
+    length: u64,
+    forced: Option<ImageFormat>,
+    hint: Option<ImageFormat>,
+) -> Result<Option<DynamicImage>> {
+    let mut reader = ImageReader::new(BufReader::new(&mut file))
         .with_guessed_format()
         .map_err(|e| Error::io(NAME, &e))?;
+    if let Some(format) = forced {
+        reader.set_format(format);
+    }
+    if reader.format().is_none() {
+        // Targa 1.0 carries no magic. A file extension or an explicit input
+        // hint covers that case. The 2.0 footer also identifies anonymous pipes.
+        let mut input = reader.into_inner();
+        let mut signature = [0u8; 18];
+        let signed = length >= 26 && {
+            input
+                .seek(SeekFrom::End(-18))
+                .map_err(|e| Error::io(NAME, &e))?;
+            input
+                .read_exact(&mut signature)
+                .map_err(|e| Error::io(NAME, &e))?;
+            &signature == TGA_SIGNATURE
+        };
+        input.rewind().map_err(|e| Error::io(NAME, &e))?;
+        if signed || hint == Some(ImageFormat::Tga) {
+            reader = ImageReader::with_format(input, ImageFormat::Tga);
+        } else {
+            return Ok(None);
+        }
+    }
     if !matches!(
         reader.format(),
         Some(
@@ -45,6 +83,8 @@ fn decode_still(mut file: impl Read + Seek, length: u64) -> Result<Option<Dynami
                 | ImageFormat::Pnm
                 | ImageFormat::Tiff
                 | ImageFormat::WebP
+                | ImageFormat::Tga
+                | ImageFormat::Qoi
         )
     ) {
         return Ok(None);
@@ -52,17 +92,53 @@ fn decode_still(mut file: impl Read + Seek, length: u64) -> Result<Option<Dynami
     if length > MAX_ENCODED_BYTES {
         return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
     }
-    let bmp = reader.format() == Some(ImageFormat::Bmp);
+    let format = reader.format();
     let mut decoder = reader.into_decoder().map_err(image_error)?;
     let (width, height) = decoder.dimensions();
     dimensions(width, height)?;
     let orientation = decoder.orientation().map_err(image_error)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
-    if bmp {
+    if format == Some(ImageFormat::Tga) {
+        file.seek(SeekFrom::Start(17))
+            .map_err(|e| Error::io(NAME, &e))?;
+        let mut flags = [0];
+        file.read_exact(&mut flags)
+            .map_err(|e| Error::io(NAME, &e))?;
+        image = tga_scanlines(image, flags[0])?;
+    }
+    if format == Some(ImageFormat::Bmp) {
         image = bmp_alpha(&mut file, image).map_err(|e| Error::io(NAME, &e))?;
     }
     image.apply_orientation(orientation);
     Ok(Some(image))
+}
+
+// image has already normalized both origin flags. Interleaved TGA stores
+// every second or fourth scanline together; undo that permutation in display order.
+fn tga_scanlines(image: DynamicImage, flags: u8) -> Result<DynamicImage> {
+    let step = match flags >> 6 {
+        0 => return Ok(image),
+        1 => 2,
+        2 => 4,
+        _ => {
+            return Err(Error::invalid_data(
+                NAME,
+                "reserved TGA scanline interleaving",
+            ));
+        }
+    };
+    let pixels = image.into_rgba8();
+    let (w, h) = pixels.dimensions();
+    let stride = w as usize * 4;
+    let mut output = image::RgbaImage::new(w, h);
+    let order = |row: u32| if flags & 32 != 0 { row } else { h - 1 - row };
+    let rows = (0..step).flat_map(|phase| (phase..h).step_by(step as usize));
+    for (stored, logical) in rows.enumerate() {
+        let src = order(stored as u32) as usize * stride;
+        let dst = order(logical) as usize * stride;
+        output.as_mut()[dst..dst + stride].copy_from_slice(&pixels.as_raw()[src..src + stride]);
+    }
+    Ok(DynamicImage::ImageRgba8(output))
 }
 
 // FFmpeg reads the reserved fourth byte of 32-bit BI_RGB as alpha whenever
@@ -111,11 +187,17 @@ fn bmp_alpha(file: &mut (impl Read + Seek), image: DynamicImage) -> io::Result<D
 }
 
 pub(crate) fn convert(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: wedeo frame-image --to <bmp|gif|jpeg|pam|png|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. PNG, TIFF and PAM preserve 16-bit integer samples.";
+    const USAGE: &str = "Usage: wedeo frame-image [--from tga] --to <bmp|gif|jpeg|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. PNG, TIFF and PAM preserve 16-bit integer samples.";
     if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
         return Ok(());
     }
+    let (hint, args) = match args {
+        [from, value, rest @ ..] if from == "--from" && value == "tga" => {
+            (Some(ImageFormat::Tga), rest)
+        }
+        _ => (None, args),
+    };
     let [flag, format, path] = args else {
         return Err(Error::invalid_argument("frame-image", USAGE));
     };
@@ -129,6 +211,8 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         "png" => Some(ImageFormat::Png),
         "pam" => Some(ImageFormat::Pnm),
         "tiff" => Some(ImageFormat::Tiff),
+        "qoi" => Some(ImageFormat::Qoi),
+        "tga" => Some(ImageFormat::Tga),
         "webp" => Some(ImageFormat::WebP),
         "rgba8" | "rgba64le" => None,
         _ => return Err(Error::invalid_argument("frame-image", USAGE)),
@@ -141,9 +225,9 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
             .read_to_end(&mut bytes)
             .map_err(|e| Error::io("frame-image", &e))?;
         let len = bytes.len() as u64;
-        decode_still(io::Cursor::new(bytes), len)?
+        decode_still(io::Cursor::new(bytes), len, hint, None)?
     } else {
-        still_picture(path)?
+        still_picture(path, hint)?
     }
     .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
     let Some(target) = target else {
@@ -206,6 +290,12 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         }
     } else {
         output.write_to(&mut bytes, target).map_err(image_error)?;
+        if target == ImageFormat::Tga {
+            // image writes a 1.0 raster. A 2.0 footer with no extension or
+            // developer area gives the same pixels and a detectable signature.
+            bytes.get_mut().extend_from_slice(&[0; 8]);
+            bytes.get_mut().extend_from_slice(TGA_SIGNATURE);
+        }
     }
     let mut stdout = io::stdout().lock();
     stdout
@@ -215,7 +305,7 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
 }
 
 fn first_picture(reg: &Registry, path: &str) -> Result<RgbImage> {
-    if let Some(image) = still_picture(path)? {
+    if let Some(image) = still_picture(path, None)? {
         return Ok(image.into_rgb8());
     }
 
