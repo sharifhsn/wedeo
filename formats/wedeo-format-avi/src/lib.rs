@@ -303,6 +303,7 @@ impl Movie {
                     CodecId::H264
                         | CodecId::Hevc
                         | CodecId::Mpeg4
+                        | CodecId::Jpeg2000
                         | CodecId::Prores
                         | CodecId::Vp9
                         | CodecId::Mpeg1video
@@ -386,6 +387,7 @@ impl Movie {
                                 v.extradata.extend_from_slice(&bytes[..end]);
                             }
                         }
+                        CodecId::Jpeg2000 => wedeo_syntax::jpeg2000::refine(v, packet.data.data()),
                         #[cfg(feature = "mjpeg")]
                         CodecId::Mjpeg => wedeo_syntax::mjpeg::refine(v, packet.data.data()),
                         CodecId::Prores => {

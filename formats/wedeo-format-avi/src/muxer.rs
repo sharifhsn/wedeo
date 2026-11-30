@@ -166,6 +166,7 @@ fn parameters(
                 CodecId::Vp8 => *b"VP80",
                 CodecId::Vp9 => *b"VP90",
                 CodecId::Mjpeg => *b"MJPG",
+                CodecId::Jpeg2000 => *b"mjp2",
                 CodecId::Mpeg1video => *b"mpg1",
                 CodecId::Mpeg2video => *b"mpg2",
                 _ => {

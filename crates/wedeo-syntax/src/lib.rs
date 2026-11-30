@@ -19,6 +19,7 @@ pub mod apple_channels;
 pub mod dvd_pcm;
 #[cfg(feature = "flac")]
 pub mod flac;
+pub mod jpeg2000;
 #[cfg(feature = "mjpeg")]
 pub mod mjpeg;
 pub mod mpeg12;

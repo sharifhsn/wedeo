@@ -266,6 +266,11 @@ pub fn parse_pixel_layout(name: &str) -> Option<PixelLayout> {
         "nv12" => Some(PixelLayout::NV12),
         "nv21" => Some(PixelLayout::NV21),
         "p010le" | "p010" => Some(PixelLayout::P010),
+        "rgb48le" => Some(PixelLayout::RGB48LE),
+        "rgba64le" => Some(PixelLayout::RGBA64LE),
+        "ya8" => Some(PixelLayout::YA8),
+        "ya16le" => Some(PixelLayout::YA16LE),
+        "xyz12le" => Some(PixelLayout::XYZ12LE),
         "rgb24" => Some(PixelLayout::RGB24),
         "bgr24" => Some(PixelLayout::BGR24),
         "rgba" | "rgba8" => Some(PixelLayout::RGBA8),
@@ -4893,6 +4898,20 @@ fn copied_track(
 ) -> TrackDescriptor {
     let mut output = input.clone();
     output.id = id;
+    // AVI expresses copied DTS gaps as empty video chunks. Preserve the input
+    // tick, applying avienc.c's 600 Hz fallback above 1,000 ticks per second.
+    if output_format == "avi"
+        && input.time_base.num > 0
+        && input.time_base.den > 0
+        && let StreamParams::Video(v) = &mut output.params
+    {
+        let tb = input.time_base;
+        v.avg_frame_rate = if i64::from(tb.den) > 1000 * i64::from(tb.num) {
+            Rational::new(600, 1)
+        } else {
+            tb.invert()
+        };
+    }
     if input_format == "mp4"
         && output_format == "mpegts"
         && output.language.is_none()

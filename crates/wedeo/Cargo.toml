@@ -26,6 +26,7 @@ hevc-encode = ["syntax", "wedeo-syntax/hevc-sps", "dep:oxideav-core", "dep:oxide
 hevc-decode = ["wedeo-format-avi?/hevc", "syntax", "wedeo-syntax/hevc-sps", "dep:rust_h265", "dep:oxideav-h265"]
 vp9-high-depth = ["vp9", "wedeo-codec-vp9/high-depth"]
 mjpeg-encode = ["dep:oxideav-mjpeg", "oxideav-mjpeg/registry", "dep:oxideav-core"]
+jpeg2000 = ["dep:openjp2","syntax"]
 mjpeg = ["dep:oxideav-mjpeg", "syntax", "wedeo-syntax/mjpeg", "wedeo-format-avi?/mjpeg", "wedeo-format-mkv?/mjpeg", "wedeo-format-mp4?/mjpeg"]
 mpeg4 = ["syntax", "dep:oxideav-mpeg4video"]
 mpeg12 = ["syntax", "dep:veloster-mpeg2v"]
@@ -49,6 +50,7 @@ png = ["dep:png"]
 gif = ["dep:gif"]
 
 [dependencies]
+openjp2 = { version="=0.7.2", default-features=false, optional=true }
 oxideav-mjpeg = { workspace = true, optional = true }
 wedeo-format-avi = { workspace=true, optional=true }
 oxideav-mpeg4video = { version = "=0.1.8", optional = true }

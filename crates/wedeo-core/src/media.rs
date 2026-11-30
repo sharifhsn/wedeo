@@ -43,6 +43,7 @@ pub enum CodecId {
     Mpeg2video,
     Mpeg4,
     Mjpeg,
+    Jpeg2000,
     Png,
     Gif,
     H264,
@@ -163,6 +164,7 @@ impl CodecId {
             Self::Mpeg4 => "mpeg4",
             Self::Msmpeg4v3 => "msmpeg4v3",
             Self::Mjpeg => "mjpeg",
+            Self::Jpeg2000 => "jpeg2000",
             Self::Png => "png",
             Self::Gif => "gif",
             Self::H264 => "h264",
@@ -229,6 +231,7 @@ impl CodecId {
             "mpeg4" => Self::Mpeg4,
             "msmpeg4v3" => Self::Msmpeg4v3,
             "mjpeg" => Self::Mjpeg,
+            "jpeg2000" => Self::Jpeg2000,
             "png" => Self::Png,
             "gif" => Self::Gif,
             "h264" | "avc" | "libx264" => Self::H264,
@@ -299,6 +302,7 @@ impl CodecId {
             | Self::Mpeg4
             | Self::Msmpeg4v3
             | Self::Mjpeg
+            | Self::Jpeg2000
             | Self::Png
             | Self::Gif
             | Self::H264

@@ -201,6 +201,12 @@ impl MkvDemuxer {
             {
                 v.layout = l;
             }
+            if desc.packet_presence != Some(true)
+                && desc.codec_id == CodecId::Jpeg2000
+                && let StreamParams::Video(v) = &mut desc.params
+            {
+                wedeo_syntax::jpeg2000::refine(v, packet.data.data());
+            }
             #[cfg(feature = "mjpeg")]
             if desc.packet_presence != Some(true)
                 && desc.codec_id == CodecId::Mjpeg
@@ -774,14 +780,21 @@ impl MkvDemuxer {
         if track_type == TRACK_TYPE_VIDEO
             && codec_str == "V_MS/VFW/FOURCC"
             && codec_private.len() >= 40
-            && &codec_private[16..20] == b"FFV1"
+            && matches!(
+                &codec_private[16..20],
+                b"FFV1" | b"mjp2" | b"MJ2C" | b"LJ2C" | b"LJ2K" | b"IPJ2" | b"AVj2"
+            )
         {
             let size = u32::from_le_bytes(codec_private[..4].try_into().unwrap()) as usize;
             if size % 2 == 1 && size == codec_private.len() - 1 {
                 codec_private.truncate(size);
             }
+            codec_str = String::from(if &codec_private[16..20] == b"FFV1" {
+                "V_FFV1"
+            } else {
+                "V_JPEG2000"
+            });
             codec_private.drain(..40);
-            codec_str = String::from("V_FFV1");
         }
         let codec_id = acm.as_ref().map_or_else(
             || codec_id_from_matroska(&codec_str, bit_depth),

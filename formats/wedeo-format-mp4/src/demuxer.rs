@@ -806,6 +806,7 @@ impl Mp4Demuxer {
             });
             let probe_coded_params =
                 matches!(desc.codec_id, CodecId::Prores | CodecId::Mp2 | CodecId::Mp3)
+                    || desc.codec_id == CodecId::Jpeg2000
                     || cfg!(feature = "mjpeg") && desc.codec_id == CodecId::Mjpeg
                     || desc.codec_id == CodecId::Aac
                         && desc
@@ -970,11 +971,14 @@ impl Mp4Demuxer {
                 if track.probe_coded_params
                     && let Some(first) = track.samples.first()
                     && (first.size <= 65536
-                        || matches!(desc.codec_id, CodecId::Mjpeg | CodecId::Prores))
+                        || matches!(
+                            desc.codec_id,
+                            CodecId::Jpeg2000 | CodecId::Mjpeg | CodecId::Prores
+                        ))
                 {
                     let bytes = if desc.codec_id == CodecId::Prores {
                         first.size.min(28)
-                    } else if desc.codec_id == CodecId::Mjpeg {
+                    } else if matches!(desc.codec_id, CodecId::Jpeg2000 | CodecId::Mjpeg) {
                         first.size.min(1024 * 1024)
                     } else {
                         first.size
@@ -1987,6 +1991,8 @@ fn map_video_codec(fourcc: &[u8; 4], object_type: Option<u8>) -> Option<CodecId>
         b"av01" => Some(CodecId::Av1),
         b"vp09" => Some(CodecId::Vp9),
         b"vp08" => Some(CodecId::Vp8),
+        b"mjp2" => Some(CodecId::Jpeg2000),
+        b"mp4v" if object_type == Some(0x6e) => Some(CodecId::Jpeg2000),
         b"mp4v" if object_type == Some(0x6c) => Some(CodecId::Mjpeg),
         b"mp4v" => Some(CodecId::Mpeg4),
         b"jpeg" => Some(CodecId::Mjpeg),
@@ -1999,6 +2005,9 @@ fn map_video_codec(fourcc: &[u8; 4], object_type: Option<u8>) -> Option<CodecId>
 // both Layer II and III. The access unit carries the actual layer and layout.
 fn refine_coded_params(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
     if let StreamParams::Video(v) = &mut desc.params {
+        if desc.codec_id == CodecId::Jpeg2000 {
+            wedeo_syntax::jpeg2000::refine(v, data);
+        }
         #[cfg(feature = "mjpeg")]
         if desc.codec_id == CodecId::Mjpeg {
             wedeo_syntax::mjpeg::refine(v, data);

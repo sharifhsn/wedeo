@@ -36,6 +36,7 @@ pub(super) fn video_id(t: &[u8; 4]) -> CodecId {
         b"XVID" | b"DIVX" | b"DX50" | b"FMP4" | b"MP4V" | b"M4S2" | b"MP4S" => CodecId::Mpeg4,
         b"DIV3" | b"MP43" => CodecId::Msmpeg4v3,
         b"FFV1" => CodecId::Ffv1,
+        b"MJP2" | b"MJ2C" | b"LJ2C" | b"LJ2K" | b"IPJ2" | b"AVJ2" => CodecId::Jpeg2000,
         b"MJPG" | b"JPEG" => CodecId::Mjpeg,
         b"H264" | b"AVC1" | b"X264" => CodecId::H264,
         b"HEVC" | b"H265" => CodecId::Hevc,

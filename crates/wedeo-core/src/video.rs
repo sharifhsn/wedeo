@@ -315,6 +315,28 @@ impl PixelLayout {
         order: CompOrder::Rgb,
     };
 
+    pub const RGB48LE: Self = Self {
+        depth: SampleDepth::U16,
+        ..Self::RGB24
+    };
+    pub const RGBA64LE: Self = Self {
+        depth: SampleDepth::U16,
+        ..Self::RGBA8
+    };
+    pub const YA8: Self = Self {
+        packing: PlanePacking::Packed,
+        alpha: AlphaMode::Straight,
+        ..Self::GRAY8
+    };
+    pub const YA16LE: Self = Self {
+        depth: SampleDepth::U16,
+        ..Self::YA8
+    };
+    pub const XYZ12LE: Self = Self {
+        model: ColorModel::Xyz,
+        depth: SampleDepth::U12,
+        ..Self::RGB24
+    };
     pub const BGR24: Self = Self {
         order: CompOrder::Bgr,
         ..Self::RGB24
@@ -435,6 +457,10 @@ impl PixelLayout {
             Self::YUV444P => *b"444P",
             Self::NV12 => *b"NV12",
             Self::NV21 => *b"NV21",
+            Self::RGB48LE => [b'R', b'G', b'B', 48],
+            Self::RGBA64LE => [b'R', b'B', b'A', 64],
+            Self::YA8 => [b'Y', b'2', 0, 8],
+            Self::XYZ12LE => [b'X', b'Y', b'Z', 36],
             Self::RGB24 => *b"RGB\x18",
             Self::BGR24 => *b"BGR\x18",
             Self::RGBA8 => *b"RGBA",
@@ -497,6 +523,10 @@ impl PixelLayout {
             PixelLayout::GRAY12LE,
             PixelLayout::GRAY16LE,
             PixelLayout::RGB24,
+            PixelLayout::RGB48LE,
+            PixelLayout::RGBA64LE,
+            PixelLayout::YA8,
+            PixelLayout::XYZ12LE,
             PixelLayout::BGR24,
             PixelLayout::RGBA8,
             PixelLayout::BGRA8,
@@ -566,7 +596,14 @@ impl PixelLayout {
                     CompOrder::Rgba | CompOrder::Bgra | CompOrder::Argb | CompOrder::Abgr => {
                         w * 4 * bps
                     }
-                    CompOrder::Gray => w * bps,
+                    CompOrder::Gray => {
+                        w * bps
+                            * if matches!(self.alpha, AlphaMode::None) {
+                                1
+                            } else {
+                                2
+                            }
+                    }
                     _ => w * 3 * bps,
                 };
                 Some((row_bytes, h))
@@ -626,6 +663,11 @@ impl PixelLayout {
             Self::NV12 => "nv12",
             Self::NV21 => "nv21",
             Self::P010 => "p010le",
+            Self::RGB48LE => "rgb48le",
+            Self::RGBA64LE => "rgba64le",
+            Self::YA8 => "ya8",
+            Self::YA16LE => "ya16le",
+            Self::XYZ12LE => "xyz12le",
             Self::RGB24 => "rgb24",
             Self::BGR24 => "bgr24",
             Self::RGBA8 => "rgba",

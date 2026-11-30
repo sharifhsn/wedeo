@@ -836,8 +836,8 @@ pub fn parse_stsd(io: &mut BufByteSource, payload_size: u64) -> Result<StsdEntry
         .unwrap_or_else(|| box_end.saturating_sub(io.tell()));
 
     let entry = match &fourcc {
-        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" | b"vp08" | b"jpeg" | b"mp4v"
-        | b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" => {
+        b"avc1" | b"avc3" | b"hvc1" | b"hev1" | b"av01" | b"vp09" | b"vp08" | b"mjp2" | b"jpeg"
+        | b"mp4v" | b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" => {
             parse_visual_sample_entry(io, fourcc, entry_payload)?
         }
         b"ms\x00\x02" | b"ms\x00\x11" | b"mp4a" | b".mp2" | b".mp3" | b"ima4" | b"alac"

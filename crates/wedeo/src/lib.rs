@@ -11,6 +11,8 @@
 pub mod audio;
 #[cfg(feature = "gif")]
 mod gif_movie;
+#[cfg(feature = "jpeg2000")]
+pub mod jpeg2000;
 #[cfg(feature = "png")]
 mod png;
 #[cfg(feature = "png")]
@@ -341,6 +343,8 @@ pub fn native_registry() -> Registry {
     #[cfg(feature = "prores")]
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Prores));
 
+    #[cfg(feature = "jpeg2000")]
+    reg.register_decoder(std::sync::Arc::new(jpeg2000::Factory));
     #[cfg(feature = "mjpeg")]
     reg.register_decoder(std::sync::Arc::new(mjpeg::Factory));
     #[cfg(feature = "mpeg4")]

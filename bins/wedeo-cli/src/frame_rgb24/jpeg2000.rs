@@ -1,6 +1,6 @@
 //! Reversible JPEG 2000 stills using the native Rust port of OpenJPEG.
 use image::DynamicImage;
-use openjp2::{DecodeLimits, Decoder, EncodeParameters, Image, Stream};
+use openjp2::{EncodeParameters, Image};
 use wedeo::{Error, Result};
 
 fn invalid(reason: impl ToString) -> Error {
@@ -11,34 +11,21 @@ pub(super) fn signature(bytes: &[u8]) -> bool {
         || bytes.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
 pub(super) fn decode(bytes: Vec<u8>, reduce: u32) -> Result<DynamicImage> {
-    let format = openjp2::detect_format(&bytes).map_err(invalid)?;
-    let mut decoder = Decoder::new(format).map_err(invalid)?;
-    decoder
-        .apply_settings(&openjp2::DecoderSettings {
-            reduce,
-            ..Default::default()
-        })
-        .map_err(invalid)?;
-    decoder.set_strict(true).map_err(invalid)?;
-    decoder
-        .set_limits(
-            DecodeLimits::new()
-                .max_tile_pixels(32 * 1024 * 1024)
-                .max_mem_alloc(512 * 1024 * 1024)
-                .max_metadata_len(16 * 1024 * 1024),
-        )
-        .map_err(invalid)?;
-    let mut stream = Stream::from_bytes(bytes);
-    let header = decoder.read_header(&mut stream).map_err(invalid)?;
-    super::dimensions(header.width(), header.height())?;
-    if !(1..=4).contains(&header.num_components()) {
+    let signal = wedeo::syntax::jpeg2000::signal(&bytes).ok();
+    let mut core = wedeo::jpeg2000::decode_components(bytes, reduce)?;
+    if let Some(mut signal) = signal
+        && signal.layout.model == wedeo::core::ColorModel::Ycbcr
+    {
+        signal.width = core.comps.iter().map(|c| c.w).max().unwrap_or(0);
+        signal.height = core.comps.iter().map(|c| c.h).max().unwrap_or(0);
+        return yuv_image(signal, core);
+    }
+    if signal.is_some_and(|s| s.layout == wedeo::PixelLayout::XYZ12LE) {
         return Err(Error::unsupported(
             "jpeg2000",
-            "expected one to four image components",
+            "use the native xyz12le video output for digital-cinema XYZ",
         ));
     }
-    let mut core = decoder.decode(&mut stream).map_err(invalid)?;
-    decoder.end_decompress(&mut stream).map_err(invalid)?;
     // image2 infers gray/alpha for two equal planes. Raw J2K lacks a channel
     // definition box, and FFmpeg writes the sYCC enum for YA in boxed JP2.
     if let [gray, alpha] = core.comps.as_mut_slice()
@@ -98,4 +85,65 @@ pub(super) fn encode(image: &DynamicImage, boxed: bool) -> Result<Vec<u8>> {
         input.encode(params)
     }
     .map_err(invalid)
+}
+
+fn yuv_image(
+    signal: wedeo::syntax::jpeg2000::Signal,
+    core: openjp2::CoreImage,
+) -> Result<DynamicImage> {
+    use wedeo::core::*;
+    use wedeo::video_ops::{SwsBackend, SwsOpList, SwsOptions, VideoContract, planar::rgb};
+    let pool = BufferPool::new();
+    let frame = wedeo::jpeg2000::component_frame(signal, core, &pool)?;
+    let (w, h) = (frame.width, frame.height);
+    let src = VideoContract::from_frame(&frame);
+    let deep = src.layout.depth != SampleDepth::U8;
+    let dst_layout = if deep {
+        PixelLayout::GBRAP16LE
+    } else {
+        PixelLayout::RGBA8
+    };
+    let dst = VideoContract::new(w, h, dst_layout)
+        .with_color(rgb::output_color(src.layout, dst_layout, src.color));
+    let mut ops = SwsOpList::build(&src, &dst, SwsOptions::default())?;
+    ops.src = src.clone();
+    ops.dst = dst;
+    let converted = rgb::Backend {
+        kernel: wedeo::video_ops::SwsScaler::Bicubic.into(),
+        accurate: false,
+        bitexact: false,
+        sar: frame.sar,
+        input_range: src.color.range,
+        input_matrix: src.color.matrix,
+        input_location: src.color.chroma_location,
+    }
+    .compile(&ops)?
+    .execute(&frame, &pool)?;
+    let planes = converted
+        .planes()
+        .ok_or_else(|| invalid("missing converted image planes"))?;
+    if deep {
+        let mut out = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::new(w, h);
+        for (y, row) in out.as_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+            for (channel, k) in [2, 0, 1, 3].into_iter().enumerate() {
+                let input = planes[k]
+                    .row(y)
+                    .ok_or_else(|| invalid("short converted row"))?;
+                for (dst, s) in row.chunks_exact_mut(4).zip(input.chunks_exact(2)) {
+                    dst[channel] = u16::from_le_bytes([s[0], s[1]]);
+                }
+            }
+        }
+        Ok(DynamicImage::ImageRgba16(out))
+    } else {
+        let mut out = image::RgbaImage::new(w, h);
+        for (y, row) in out.as_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+            row.copy_from_slice(
+                planes[0]
+                    .row(y)
+                    .ok_or_else(|| invalid("short converted row"))?,
+            );
+        }
+        Ok(DynamicImage::ImageRgba8(out))
+    }
 }
