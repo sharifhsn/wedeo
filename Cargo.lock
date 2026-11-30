@@ -2948,6 +2948,7 @@ dependencies = [
 name = "wedeo"
 version = "0.3.1"
 dependencies = [
+ "bytemuck",
  "crc32fast",
  "gif",
  "image-webp",

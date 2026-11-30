@@ -8,6 +8,17 @@ fn invalid(d: impl ToString) -> Error {
     Error::invalid_data("hevc", d.to_string())
 }
 
+/// Retain the decoder's owned plane until its last downstream reader finishes.
+struct Samples(PixelData);
+impl ExternalCpuBuffer for Samples {
+    fn as_slice(&self) -> &[u8] {
+        match &self.0 {
+            PixelData::U8(v) => v,
+            PixelData::U16(v) => bytemuck::cast_slice(v),
+        }
+    }
+}
+
 struct Movie {
     config: Vec<Vec<u8>>,
     length_size: Option<usize>,
@@ -129,24 +140,22 @@ impl Pictures {
             let (width, height) = layout
                 .plane_dims(f.width, f.height, i)
                 .ok_or_else(|| invalid("invalid decoded plane"))?;
-            let buffer = match samples {
-                PixelData::U8(v) if depth == SampleDepth::U8 && v.len() == width * height => {
-                    Buffer::from_slice(&v)
-                }
-                PixelData::U16(v)
-                    if depth != SampleDepth::U8 && v.len() == (width / 2) * height =>
-                {
-                    let mut buf = Buffer::new(width * height);
-                    let bytes = buf
-                        .try_data_mut()
-                        .ok_or_else(|| invalid("shared picture plane"))?;
-                    for (dst, s) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(v) {
-                        *dst = s.to_le_bytes();
+            if matches!(samples, PixelData::U8(_)) != (depth == SampleDepth::U8)
+                || samples.len() != width / depth.bytes_per_sample() * height
+            {
+                return Err(invalid("decoded plane precision or size differs from SPS"));
+            }
+            #[cfg(target_endian = "big")]
+            let samples = match samples {
+                PixelData::U16(mut v) => {
+                    for value in &mut v {
+                        *value = value.to_le();
                     }
-                    buf
+                    PixelData::U16(v)
                 }
-                _ => return Err(invalid("decoded plane precision or size differs from SPS")),
+                u8_plane => u8_plane,
             };
+            let buffer = Buffer::from_external(Box::new(Samples(samples)));
             planes.push(BorderedPlane::from_buffer(
                 buffer,
                 0,
