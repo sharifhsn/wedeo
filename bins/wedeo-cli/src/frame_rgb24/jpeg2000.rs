@@ -10,9 +10,15 @@ pub(super) fn signature(bytes: &[u8]) -> bool {
     bytes.starts_with(openjp2::JP2_RFC3745_MAGIC)
         || bytes.starts_with(openjp2::J2K_CODESTREAM_MAGIC)
 }
-pub(super) fn decode(bytes: Vec<u8>) -> Result<DynamicImage> {
+pub(super) fn decode(bytes: Vec<u8>, reduce: u32) -> Result<DynamicImage> {
     let format = openjp2::detect_format(&bytes).map_err(invalid)?;
     let mut decoder = Decoder::new(format).map_err(invalid)?;
+    decoder
+        .apply_settings(&openjp2::DecoderSettings {
+            reduce,
+            ..Default::default()
+        })
+        .map_err(invalid)?;
     decoder.set_strict(true).map_err(invalid)?;
     decoder
         .set_limits(
@@ -47,17 +53,37 @@ pub(super) fn decode(bytes: Vec<u8>) -> Result<DynamicImage> {
         alpha.alpha = 1;
         core.color_space = openjp2::ColorSpace::Gray;
     }
-    let image = Image::from_core_image(core);
-    if image
-        .components()
-        .iter()
-        .any(|c| c.sgnd != 0 || !matches!(c.prec, 8 | 16))
-    {
+    let depth = core.comps.iter().map(|c| c.prec).max().unwrap_or(0);
+    if depth == 0 || depth > 16 {
         return Err(Error::unsupported(
             "jpeg2000",
-            "expected unsigned 8-bit or 16-bit components",
+            "expected 1 through 16 significant bits",
         ));
     }
+    let storage = if depth <= 8 { 8 } else { 16 };
+    for component in &mut core.comps {
+        let bits = component.prec;
+        if bits == 0 {
+            return Err(invalid("zero component precision"));
+        }
+        if component.sgnd != 0 || bits != storage {
+            // jpeg2000dec.c write_frame applies the DC level shift, clips to
+            // the component's precision and left-aligns into the output word.
+            let bias = if component.sgnd != 0 {
+                1 << (bits - 1)
+            } else {
+                0
+            };
+            let max = (1 << bits) - 1;
+            for sample in &mut component.data {
+                *sample = (sample.saturating_add(bias).clamp(0, max)) << (storage - bits);
+            }
+            component.prec = storage;
+            component.bpp = storage;
+            component.sgnd = 0;
+        }
+    }
+    let image = Image::from_core_image(core);
     DynamicImage::try_from(&image).map_err(invalid)
 }
 pub(super) fn encode(image: &DynamicImage, boxed: bool) -> Result<Vec<u8>> {

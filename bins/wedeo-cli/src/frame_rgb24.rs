@@ -25,7 +25,11 @@ fn image_error(err: image::ImageError) -> Error {
 
 /// Decode only the first displayed picture. PNG's strict single-picture RGBA
 /// contract remains available separately through frame-rgba8.
-fn still_picture(path: &str, hint: Option<ImageFormat>) -> Result<Option<DynamicImage>> {
+fn still_picture(
+    path: &str,
+    hint: Option<ImageFormat>,
+    reduce: u32,
+) -> Result<Option<DynamicImage>> {
     let file = File::open(path).map_err(|e| Error::io(NAME, &e))?;
     let length = file.metadata().map_err(|e| Error::io(NAME, &e))?.len();
     let from_name = || {
@@ -35,7 +39,7 @@ fn still_picture(path: &str, hint: Option<ImageFormat>) -> Result<Option<Dynamic
             .filter(|s| s.eq_ignore_ascii_case("tga"))
             .map(|_| ImageFormat::Tga)
     };
-    decode_still(file, length, hint, from_name())
+    decode_still(file, length, hint, from_name(), reduce)
 }
 
 const MAX_ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -47,6 +51,7 @@ fn decode_still(
     length: u64,
     forced: Option<ImageFormat>,
     hint: Option<ImageFormat>,
+    reduce: u32,
 ) -> Result<Option<DynamicImage>> {
     let mut input = BufReader::new(&mut file);
     if forced.is_none() && jpeg2000::signature(input.fill_buf().map_err(|e| Error::io(NAME, &e))?) {
@@ -61,7 +66,13 @@ fn decode_still(
         if bytes.len() as u64 > MAX_ENCODED_BYTES {
             return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
         }
-        return jpeg2000::decode(bytes).map(Some);
+        return jpeg2000::decode(bytes, reduce).map(Some);
+    }
+    if reduce != 0 {
+        return Err(Error::invalid_argument(
+            NAME,
+            "--reduce requires JPEG 2000 input",
+        ));
     }
     let mut reader = ImageReader::new(input)
         .with_guessed_format()
@@ -204,16 +215,27 @@ fn bmp_alpha(file: &mut (impl Read + Seek), image: DynamicImage) -> io::Result<D
 }
 
 pub(crate) fn convert(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: wedeo frame-image [--from tga] --to <bmp|gif|jpeg|jp2|j2k|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. JP2, J2K, PNG, TIFF and PAM preserve 16-bit integer samples.";
+    const USAGE: &str = "Usage: wedeo frame-image [--from tga | --reduce LEVELS] --to <bmp|gif|jpeg|jp2|j2k|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. JP2, J2K, PNG, TIFF and PAM preserve 16-bit integer samples.";
     if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
         return Ok(());
     }
-    let (hint, args) = match args {
+    let (hint, reduce, args) = match args {
         [from, value, rest @ ..] if from == "--from" && value == "tga" => {
-            (Some(ImageFormat::Tga), rest)
+            (Some(ImageFormat::Tga), 0, rest)
         }
-        _ => (None, args),
+        [from, value, rest @ ..] if from == "--reduce" => (
+            None,
+            value
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n <= 32)
+                .ok_or_else(|| {
+                    Error::invalid_argument(NAME, "--reduce requires 0 through 32 wavelet levels")
+                })?,
+            rest,
+        ),
+        _ => (None, 0, args),
     };
     let [flag, format, path] = args else {
         return Err(Error::invalid_argument("frame-image", USAGE));
@@ -242,9 +264,9 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
             .read_to_end(&mut bytes)
             .map_err(|e| Error::io("frame-image", &e))?;
         let len = bytes.len() as u64;
-        decode_still(io::Cursor::new(bytes), len, hint, None)?
+        decode_still(io::Cursor::new(bytes), len, hint, None, reduce)?
     } else {
-        still_picture(path, hint)?
+        still_picture(path, hint, reduce)?
     }
     .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
     if matches!(format.as_str(), "jp2" | "j2k") {
@@ -329,7 +351,7 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
 }
 
 fn first_picture(reg: &Registry, path: &str) -> Result<RgbImage> {
-    if let Some(image) = still_picture(path, None)? {
+    if let Some(image) = still_picture(path, None, 0)? {
         return Ok(image.into_rgb8());
     }
 

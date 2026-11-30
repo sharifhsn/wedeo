@@ -93,15 +93,18 @@ def main():
         bare=run([a.wedeo,'frame-image','--to','j2k',src])
         # SIZ width field follows SOC, SIZ, Lsiz and Rsiz.
         big=bytearray(bare);big[8:12]=(1<<27).to_bytes(4,'big')
-        # Unsigned 12-bit is a valid reference input outside this still API's precision contract.
+        # The 12-bit samples occupy the high bits of the 16-bit display plane.
         gray12=struct.pack('<256H',*range(256));deep=tmp/'gray12.jp2'
         run([*ff,'-y','-f','rawvideo','-pix_fmt','gray12le','-s','16x16','-i','pipe:0',
              '-c:v','jpeg2000','-pred','1','-f','image2',deep],gray12)
         assert run([*ff,'-i',deep,'-pix_fmt','gray12le','-f','rawvideo','pipe:1'])==gray12
-        for reason,data in [('unsupported-precision',deep.read_bytes()),('truncated',bare[:len(bare)//2]),('missing-eoc',bare[:-2]),('oversized',big)]:
+        widened=run([a.wedeo,'frame-image','--to','rgba64le',deep])
+        expected16=b''.join(struct.pack('<4H',v<<4,v<<4,v<<4,65535) for v in range(256))
+        assert widened==expected16
+        for reason,data in [('excessive-reduction',deep.read_bytes()),('truncated',bare[:len(bare)//2]),('missing-eoc',bare[:-2]),('oversized',big)]:
             for use_pipe in (False,True):
                 f=tmp/'bad.j2k';f.write_bytes(data)
-                r=call([a.wedeo,'frame-image','--to','rgba64le','pipe:0' if use_pipe else f],data if use_pipe else None)
+                r=call([a.wedeo,'frame-image',*(['--reduce','31'] if reason=='excessive-reduction' else []),'--to','rgba64le','pipe:0' if use_pipe else f],data if use_pipe else None)
                 assert r.returncode and not r.stdout,(reason,use_pipe)
                 negatives.append(dict(reason=reason,pipe=use_pipe,error=r.stderr.decode().strip()))
     a.receipt.write_text(json.dumps(dict(binary_sha256=sha(a.wedeo.read_bytes()),oracle_sha256=sha(a.oracle.read_bytes()),
