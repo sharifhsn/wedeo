@@ -12,7 +12,7 @@ readme = "README.md"
 workspace = true
 
 [features]
-default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "avi", "mpegts", "png", "gif", "symphonia", "rav1e"]
+default = ["audio-ops", "video-ops", "syntax", "graph", "pcm", "wav", "au", "h264", "vp8", "vp9", "mp4", "mkv", "ivf", "avi", "mxf", "mpegts", "png", "gif", "symphonia", "rav1e"]
 audio-ops = ["dep:wedeo-audio-ops"]
 video-ops = ["dep:wedeo-video-ops"]
 syntax = ["dep:wedeo-syntax"]
@@ -40,6 +40,7 @@ vp9 = ["dep:wedeo-codec-vp9", "syntax"]
 mp4 = ["dep:wedeo-format-mp4", "syntax"]
 mkv = ["dep:wedeo-format-mkv", "syntax"]
 avi = ["dep:wedeo-format-avi"]
+mxf = ["dep:wedeo-format-mxf"]
 ivf = ["dep:wedeo-format-ivf"]
 mpegts = ["dep:wedeo-format-ts"]
 symphonia = ["dep:wedeo-symphonia"]
@@ -50,6 +51,7 @@ png = ["dep:png"]
 gif = ["dep:gif"]
 
 [dependencies]
+wedeo-format-mxf = {workspace=true,optional=true}
 openjp2 = { version="=0.7.2", default-features=false, optional=true }
 oxideav-mjpeg = { workspace = true, optional = true }
 wedeo-format-avi = { workspace=true, optional=true }

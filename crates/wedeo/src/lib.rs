@@ -105,6 +105,8 @@ pub mod formats {
     pub use wedeo_format_mkv as mkv;
     #[cfg(feature = "mp4")]
     pub use wedeo_format_mp4 as mp4;
+    #[cfg(feature = "mxf")]
+    pub use wedeo_format_mxf as mxf;
     #[cfg(feature = "mpegts")]
     pub use wedeo_format_ts as ts;
     #[cfg(feature = "wav")]
@@ -312,6 +314,8 @@ pub fn native_registry() -> Registry {
     wedeo_format_mp4::register_mp4(&mut reg);
     #[cfg(feature = "mkv")]
     wedeo_format_mkv::register_mkv(&mut reg);
+    #[cfg(feature = "mxf")]
+    wedeo_format_mxf::register(&mut reg);
     #[cfg(feature = "avi")]
     wedeo_format_avi::register(&mut reg);
     #[cfg(feature = "ivf")]

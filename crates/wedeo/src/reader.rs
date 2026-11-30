@@ -154,6 +154,34 @@ pub fn open_demuxer_with_options(
         reg.choose_demuxer(|f| f.probe_for_report(probe, ext))
     } else {
         reg.probe_demuxer(probe, ext)
+    };
+    // A legal MXF run-in can be longer than the normal probe. Extend only an
+    // otherwise unsuccessful probe, and replay those exact bytes on stdin.
+    let factory = if factory.is_none()
+        && !reached_eof
+        && let Some(mxf) = reg.find_demuxer_by_name("mxf")
+    {
+        let mut matched = mxf.probe(&head, ext) > 0;
+        let max = 65536 + 16;
+        while !matched && head.len() < max {
+            let mut chunk = [0; 4096];
+            let limit = (max - head.len()).min(chunk.len());
+            match source.read(&mut chunk[..limit]) {
+                Ok(0) => {
+                    reached_eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    head.extend_from_slice(&chunk[..n]);
+                    matched = mxf.probe(&head, ext) > 0;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(Error::io("wedeo::open_demuxer", &e)),
+            }
+        }
+        matched.then_some(mxf)
+    } else {
+        factory
     }
     .ok_or_else(|| {
         Error::not_found(

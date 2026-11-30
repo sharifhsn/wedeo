@@ -2866,9 +2866,9 @@ fn build_transcode_graph(
                 let cur_contract = dec_contract;
 
                 if let Some(clip) = trim_clip {
-                    // On AVI input FFmpeg applies -ss in the packet time base
+                    // On AVI and MXF input FFmpeg applies -ss in the packet time base
                     // before trimming the decoded pictures.
-                    let clip = if src.format == "avi"
+                    let clip = if matches!(src.format, "avi" | "mxf")
                         && req
                             .ffmpeg_input_clock
                             .as_ref()

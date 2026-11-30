@@ -1,12 +1,38 @@
 //! MPEG video start codes and sequence geometry (ISO/IEC 11172-2 and H.262).
 use wedeo_core::{BitReader, Error, PixelLayout, Result, VideoStreamParams};
 
+/// Find the earliest Annex B start code (`00 00 01` or `00 00 00 01`) at or after `from`.
+///
+/// Returns `Some((start_code_offset, start_code_len))` where `start_code_len` is `3` or `4`.
+pub fn find_start_code(data: &[u8], from: usize) -> Option<(usize, usize)> {
+    if data.len() < from.saturating_add(3) {
+        return None;
+    }
+    let mut i = from + 2;
+    while i < data.len() {
+        if data[i] == 0x01 && data[i - 1] == 0x00 && data[i - 2] == 0x00 {
+            if i >= from + 3 && data[i - 3] == 0x00 {
+                return Some((i - 3, 4));
+            }
+            return Some((i - 2, 3));
+        }
+        if data[i] > 0x01 {
+            // Skip ahead: neither `data[i]` nor `data[i-1]` can be the two leading zeros
+            // of a start code ending at `i + 1` or `i + 2`.
+            i += 3;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Start-code offset and bytes beginning with the one-byte code; this
 /// iterator never consumes the container packet or strips slice data.
 pub fn units(data: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let mut cursor = 0;
     std::iter::from_fn(move || {
-        let (start, prefix) = crate::startcode::find_start_code(data, cursor)?;
+        let (start, prefix) = find_start_code(data, cursor)?;
         let header = start + prefix;
         if header >= data.len() {
             return None;
