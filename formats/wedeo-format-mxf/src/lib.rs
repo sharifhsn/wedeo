@@ -155,8 +155,19 @@ impl DemuxerFactory for Factory {
                 desc.time_base,
                 TIME_BASE_Q,
             )));
+            let mut sync = Vec::new();
+            if desc.codec_id == CodecId::Mpeg2video {
+                sync.extend(
+                    rows.iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.key)
+                        .map(|(i, r)| (r.pts, i)),
+                );
+                sync.sort_unstable();
+            }
             header.tracks.push(desc);
             tracks.push(Track {
+                sync,
                 rows,
                 cursor: 0,
                 edit: Rational::new(t.edit_rate.den, t.edit_rate.num),
@@ -185,6 +196,7 @@ struct Row {
     frame_klv: bool,
 }
 struct Track {
+    sync: Vec<(i64, usize)>,
     edit: Rational,
     frame_sound: bool,
     rows: Vec<Row>,
@@ -209,7 +221,7 @@ fn track(
     let frame_klv = t.wrapping == mxf::Wrapping::Frame;
     let mut rows = Vec::new();
     let (codec, params, tb, duration) = match t.codec {
-        mxf::Codec::Jpeg2000 | mxf::Codec::ProRes { .. } => {
+        mxf::Codec::Jpeg2000 | mxf::Codec::Mpeg2 | mxf::Codec::ProRes { .. } => {
             let available = (t.samples.len() as i64)
                 .checked_sub(start)
                 .filter(|&n| n >= 0)
@@ -230,6 +242,23 @@ fn track(
                         CodecId::Jpeg2000,
                         VideoStreamParams::new(s.width, s.height, s.layout),
                     )
+                }
+                mxf::Codec::Mpeg2 => {
+                    let d = t
+                        .picture
+                        .as_ref()
+                        .ok_or_else(|| bad("missing MPEG-2 picture descriptor"))?;
+                    let mut v = VideoStreamParams::new(
+                        d.stored_width,
+                        d.frame_height(),
+                        PixelLayout::YUV420P,
+                    );
+                    if wedeo_syntax::mpeg12::coded_codec(prefix.data()) != Some(CodecId::Mpeg2video)
+                    {
+                        return Err(bad("missing MPEG-2 sequence extension at clip start"));
+                    }
+                    wedeo_syntax::mpeg12::SequenceSignal::refine(&mut v, prefix.data());
+                    (CodecId::Mpeg2video, v)
                 }
                 mxf::Codec::ProRes { profile } => {
                     let d = t
@@ -256,6 +285,33 @@ fn track(
                 video.sar = Rational::new(n, den);
             }
             video.avg_frame_rate = edit.invert();
+            let delay = if codec == CodecId::Mpeg2video {
+                if t.needs_reorder {
+                    return Err(Error::unsupported(
+                        "mxf",
+                        "MPEG-2 B pictures without a presentation index",
+                    ));
+                }
+                // FFmpeg's mxfdec inverts the TemporalOffset table and chooses
+                // minus its largest positive offset as the first DTS. MPEG-2
+                // without low_delay also has one reference-picture delay.
+                let low_delay = wedeo_syntax::mpeg12::units(prefix.data())
+                    .find_map(|(_, u)| {
+                        (u.first() == Some(&0xb5) && u.get(1).is_some_and(|b| b >> 4 == 1))
+                            .then(|| u.get(6).map(|b| b & 0x80 != 0))
+                            .flatten()
+                    })
+                    .unwrap_or(false);
+                t.samples
+                    .iter()
+                    .enumerate()
+                    .map(|(i, s)| (i as i64).saturating_sub(s.pts))
+                    .max()
+                    .unwrap_or(0)
+                    .max(i64::from(!low_delay))
+            } else {
+                0
+            };
             for (i, s) in samples.iter().enumerate() {
                 rows.push(Row {
                     offset: s.offset,
@@ -264,7 +320,7 @@ fn track(
                         .pts
                         .checked_sub(start)
                         .ok_or_else(|| bad("invalid picture PTS"))?,
-                    dts: i as i64,
+                    dts: i as i64 - delay,
                     duration: 1,
                     key: s.key,
                     frame_klv,
@@ -420,7 +476,21 @@ impl Demuxer for Movie {
         p.dts = Timestamp::new(row.dts);
         p.duration = row.duration;
         p.pos = Some(pos);
-        if row.key {
+        // An open GOP may have no random-access bit in MXF's index even
+        // though the elementary picture is intra. Keep conservative index
+        // anchors for seeking; attach the coded picture type to the packet.
+        let key = if desc.codec_id == CodecId::Mpeg2video {
+            wedeo_syntax::mpeg12::units(p.data.data())
+                .find_map(|(_, u)| {
+                    (u.first() == Some(&0))
+                        .then(|| u.get(2).map(|b| (b >> 3) & 7 == 1))
+                        .flatten()
+                })
+                .unwrap_or(row.key)
+        } else {
+            row.key
+        };
+        if key {
             p.flags.insert(PacketFlags::KEY);
         }
         self.tracks[i].cursor += 1;
@@ -439,6 +509,10 @@ impl Demuxer for Movie {
             t.cursor = t
                 .rows
                 .partition_point(|r| r.dts.saturating_add(r.duration) <= tick);
+            if !t.sync.is_empty() && tick < desc.duration {
+                let k = t.sync.partition_point(|&(pts, _)| pts <= tick);
+                t.cursor = t.sync[k.saturating_sub(1)].1;
+            }
             if t.frame_sound
                 && t.rows
                     .get(t.cursor + 1)
