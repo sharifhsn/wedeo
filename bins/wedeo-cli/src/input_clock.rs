@@ -81,6 +81,7 @@ pub(crate) enum RawInput {
         layout: ChannelLayout,
     },
     Elementary(&'static str),
+    Jpeg2000(Rational),
 }
 
 impl RawInput {
@@ -132,13 +133,36 @@ impl RawInput {
         let size = size.ok_or_else(|| {
             Error::invalid_argument("rawvideo", "specify input dimensions using -video_size WxH")
         })?;
+        let fps = Self::picture_rate(rate)?;
+        Ok(Self::Video {
+            size,
+            layout: layout.unwrap_or(PixelLayout::YUV420P),
+            fps,
+        })
+    }
+
+    pub fn is_jpeg2000(name: Option<&str>, path: &str, rate: Option<&str>) -> bool {
+        name == Some("j2k_pipe")
+            || (name.is_none()
+                && rate.is_some()
+                && std::path::Path::new(path)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| {
+                        matches!(
+                            s.to_ascii_lowercase().as_str(),
+                            "j2k" | "jp2" | "jpc" | "j2c" | "jph"
+                        )
+                    }))
+    }
+    pub fn picture_rate(rate: Option<&str>) -> Result<Rational> {
         let fps = match rate.unwrap_or("25") {
             "ntsc" => Rational::new(30000, 1001),
             "ntsc-film" => Rational::new(24000, 1001),
             "pal" => Rational::new(25, 1),
             "film" => Rational::new(24, 1),
             v => {
-                let bad = || Error::invalid_argument("rawvideo", "invalid rational frame rate");
+                let bad = || Error::invalid_argument("video", "invalid rational frame rate");
                 let (num, den) = if let Some((n, d)) = v.split_once('/') {
                     (n.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?)
                 } else if let Some((n, f)) = v.split_once('.') {
@@ -170,11 +194,7 @@ impl RawInput {
                 }
             }
         };
-        Ok(Self::Video {
-            size,
-            layout: layout.unwrap_or(PixelLayout::YUV420P),
-            fps,
-        })
+        Ok(fps)
     }
 
     pub fn open(
@@ -190,6 +210,7 @@ impl RawInput {
             None => Box::new(FileSource::open(path)?),
         };
         match self {
+            Self::Jpeg2000(fps) => wedeo::jpeg2000::open_sequence(source, *fps),
             Self::Video { size, layout, fps } => {
                 wedeo::raw_video::open(source, *size, *layout, *fps)
             }

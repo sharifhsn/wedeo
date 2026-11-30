@@ -2766,7 +2766,12 @@ fn build_transcode_graph(
                     0
                 } else if matches!(
                     out_codec_id,
-                    CodecId::Mjpeg | CodecId::Prores | CodecId::Hevc | CodecId::Vp8 | CodecId::Vp9
+                    CodecId::Jpeg2000
+                        | CodecId::Mjpeg
+                        | CodecId::Prores
+                        | CodecId::Hevc
+                        | CodecId::Vp8
+                        | CodecId::Vp9
                 ) {
                     req.video_bitrate.unwrap_or(0)
                 } else {
@@ -2791,6 +2796,19 @@ fn build_transcode_graph(
                 let enc_ctx = CodecContext::new(Arc::clone(&pool));
                 out_track.codec_tag = coded_tag;
                 let option_keys: &[&str] = match out_codec_id {
+                    CodecId::Jpeg2000 => &[
+                        "pred",
+                        "format",
+                        "prog",
+                        "tile_width",
+                        "tile_height",
+                        "layer_rates",
+                        "q",
+                        "crf",
+                        "sop",
+                        "eph",
+                        "profile",
+                    ],
                     CodecId::Mjpeg => &["q", "jpeg_quality", "g", "bf", "crf", "preset", "profile"],
                     CodecId::Prores => &[
                         "q",
@@ -4711,7 +4729,7 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
     match fmt {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
-        "rawvideo" | "ivf" | "hevc" => mt == MediaType::Video,
+        "rawvideo" | "ivf" | "hevc" | "image2pipe" => mt == MediaType::Video,
         "mp4" | "mov" | "mpegts" | "avi" => matches!(mt, MediaType::Video | MediaType::Audio),
         "matroska" | "mkv" | "webm" => {
             matches!(

@@ -344,7 +344,7 @@ pub fn native_registry() -> Registry {
     reg.register_encoder(std::sync::Arc::new(video_encode::Factory::Prores));
 
     #[cfg(feature = "jpeg2000")]
-    reg.register_decoder(std::sync::Arc::new(jpeg2000::Factory));
+    jpeg2000::register(&mut reg);
     #[cfg(feature = "mjpeg")]
     reg.register_decoder(std::sync::Arc::new(mjpeg::Factory));
     #[cfg(feature = "mpeg4")]

@@ -3,6 +3,16 @@ use openjp2::{CoreImage, DecodeLimits, Decoder as J2k, DecoderSettings, Stream};
 use wedeo_core::*;
 use wedeo_syntax::jpeg2000::{Signal, signal};
 
+mod encoder;
+mod sequence;
+pub use sequence::open_sequence;
+pub(crate) fn register(reg: &mut Registry) {
+    reg.register_encoder(std::sync::Arc::new(encoder::Factory));
+    reg.register_muxer(std::sync::Arc::new(sequence::PipeFactory));
+    reg.register_demuxer(std::sync::Arc::new(sequence::SequenceFactory));
+    reg.register_decoder(std::sync::Arc::new(Factory));
+}
+
 fn invalid(reason: impl ToString) -> Error {
     Error::invalid_data("jpeg2000", reason.to_string())
 }

@@ -313,7 +313,11 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     }
     let path =
         input.ok_or_else(|| Error::invalid_argument("ffprobe", "an input file is required"))?;
-    let raw = if RawInput::is_raw_video(format.as_deref(), &path, raw_size) {
+    let raw = if RawInput::is_jpeg2000(format.as_deref(), &path, raw_rate.as_deref()) {
+        Some(RawInput::Jpeg2000(RawInput::picture_rate(
+            raw_rate.as_deref(),
+        )?))
+    } else if RawInput::is_raw_video(format.as_deref(), &path, raw_size) {
         Some(RawInput::video(raw_size, raw_layout, raw_rate.as_deref())?)
     } else {
         RawInput::resolve(

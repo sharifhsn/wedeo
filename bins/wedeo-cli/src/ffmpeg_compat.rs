@@ -271,7 +271,21 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 }
                 codec_options.retain(|(k, _)| !k.starts_with("ar:") && !k.starts_with("ac:"));
                 let input_format = format.take();
-                let raw = if RawInput::is_raw_video(input_format.as_deref(), &path, size) {
+                let forced_j2k = input_format.as_deref() == Some("image2pipe")
+                    && video_codec.as_deref() == Some("jpeg2000");
+                let raw = if forced_j2k
+                    || RawInput::is_jpeg2000(
+                        input_format.as_deref(),
+                        &path,
+                        raw_video_rate.as_deref(),
+                    ) {
+                    if video_codec.as_deref() == Some("jpeg2000") {
+                        video_codec = None;
+                    }
+                    Some(RawInput::Jpeg2000(RawInput::picture_rate(
+                        raw_video_rate.take().as_deref(),
+                    )?))
+                } else if RawInput::is_raw_video(input_format.as_deref(), &path, size) {
                     // Input-side -r overrides the raw clock. Keep unrelated output options scoped.
                     if let Some((_, r)) = codec_options
                         .iter()
