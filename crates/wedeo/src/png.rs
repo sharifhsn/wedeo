@@ -175,6 +175,9 @@ fn open_image(
     loop {
         let chunk = animation::Chunk::header(&mut input)?;
         if chunk.kind == *b"IDAT" {
+            if prefix.len() as u64 + 8 > MAX_BYTES {
+                return Err(invalid("encoded PNG exceeds size limit"));
+            }
             chunk.append_header(&mut prefix);
             break;
         }

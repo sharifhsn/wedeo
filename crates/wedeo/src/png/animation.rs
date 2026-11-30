@@ -462,6 +462,16 @@ impl DecoderFactory for Factory {
         if v.extradata.len() < 25 || &v.extradata[4..8] != b"IHDR" {
             return Err(invalid("missing APNG header"));
         }
+        let width = u32be(&v.extradata[8..]);
+        let height = u32be(&v.extradata[12..]);
+        let layout = if v.extradata[16] == 16 {
+            PixelLayout::RGBA64LE
+        } else {
+            PixelLayout::RGBA8
+        };
+        if (width, height, layout) != (v.width, v.height, v.layout) {
+            return Err(invalid("IHDR disagrees with APNG track parameters"));
+        }
         let mut s = Pictures {
             ihdr: v.extradata[8..21].try_into().unwrap(),
             width: v.width,
