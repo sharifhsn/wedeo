@@ -99,6 +99,8 @@ pub enum Pattern {
 /// Picture essence coding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PictureCoding {
+    /// MPEG-2 profile and level from the sequence extension (ST 381).
+    Mpeg2 { profile: u8, level: u8 },
     /// JPEG 2000 essence, described by its complete SIZ segment (ST 422).
     Jpeg2000(Jpeg2000Siz),
     /// SMPTE VC-3 (DNxHD / DNxHR) with its compression id (e.g. 1272 = DNxHR HQ).
@@ -168,12 +170,24 @@ impl PictureCoding {
     fn intra_only(&self) -> bool {
         match self {
             PictureCoding::Avc { intra, .. } => *intra,
+            PictureCoding::Mpeg2 { .. } => false,
             _ => true,
         }
     }
     /// Picture essence coding label.
     fn coding_label(&self) -> [u8; 16] {
         match *self {
+            PictureCoding::Mpeg2 { profile, level } => {
+                let (family, code) = match (profile, level) {
+                    (4, 8) => (1, 0x11),
+                    (4, 4) => (3, 3),
+                    (4, 6) => (5, 3),
+                    (0, 5) => (2, 3),
+                    (0, 2) => (4, 3),
+                    _ => (0, 0),
+                };
+                [6, 14, 43, 52, 4, 1, 1, 3, 4, 1, 2, 2, 1, family, code, 0]
+            }
             PictureCoding::Jpeg2000(_) => [6, 14, 43, 52, 4, 1, 1, 7, 4, 1, 2, 2, 3, 1, 1, 0],
             PictureCoding::Vc3 { cid } => {
                 let code = if (1235..=1234 + 0x7F).contains(&cid) {
@@ -232,6 +246,9 @@ impl PictureCoding {
     fn container(&self, clip: bool) -> ([u8; 16], u8) {
         let w = if clip { 0x02 } else { 0x01 };
         match self {
+            PictureCoding::Mpeg2 { .. } => {
+                (essence_container(2, 4, 0x60, w), if clip { 6 } else { 5 })
+            }
             PictureCoding::Jpeg2000(_) => (
                 essence_container(7, 0x0c, w, 0),
                 if clip { 0x09 } else { 0x08 },
@@ -293,6 +310,7 @@ impl PictureDesc {
     pub fn new(coding: PictureCoding, width: u32, height: u32) -> Self {
         let g = gcd(width.max(1), height.max(1));
         let (depth, subsampling) = match coding {
+            PictureCoding::Mpeg2 { profile, .. } => (8, if profile == 0 { (2, 1) } else { (2, 2) }),
             PictureCoding::Jpeg2000(s) => (
                 u32::from(s.components[0][0] & 127) + 1,
                 if s.count >= 3 {

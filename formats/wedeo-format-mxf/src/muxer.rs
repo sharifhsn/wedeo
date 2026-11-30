@@ -1,7 +1,7 @@
 //! OP1a content packages and OP-Atom clip wrapping. The first real picture
 //! supplies the codestream descriptor before the dependency writes the header.
 use super::{bad, ioerr};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Seek, SeekFrom, Write};
 use std::sync::{
     Arc,
@@ -41,6 +41,9 @@ impl MuxerFactory for Factory {
     }
     fn create(&self, sink: Box<dyn ByteSink>) -> Result<Box<dyn Muxer>> {
         Ok(Box::new(Writer {
+            next_display: 0,
+            reordered: BTreeSet::new(),
+            decode_origin: None,
             pattern: self.0,
             output: Some(Output::new(sink)?),
             cfg: None,
@@ -123,6 +126,9 @@ struct Sound {
     rate: i32,
 }
 struct Writer {
+    next_display: i64,
+    reordered: BTreeSet<i64>,
+    decode_origin: Option<(Timestamp, Rational)>,
     pattern: mxf::Pattern,
     output: Option<Output>,
     cfg: Option<mxf::WriterConfig>,
@@ -155,6 +161,53 @@ fn rate(track: &TrackDescriptor, v: &VideoStreamParams) -> Result<Rational> {
         }
     }
     Ok(r)
+}
+struct MpegPicture {
+    sequence: Option<(u8, u8)>,
+    field: u8,
+    kind: mxf::CodedKind,
+    random_access: bool,
+}
+impl MpegPicture {
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut sequence = None;
+        let mut field = None;
+        let mut closed = false;
+        let mut start = false;
+        let mut kind = None;
+        for (_, u) in wedeo_syntax::mpeg12::units(bytes) {
+            match u {
+                [0xb3, ..] => start = true,
+                [0xb5, a, b, ..] if a >> 4 == 1 => sequence = Some((a & 7, b >> 4)),
+                [0xb5, a, _, _, c, d, ..] if a >> 4 == 8 => {
+                    field = Some(if d & 128 != 0 {
+                        0
+                    } else if c & 128 != 0 {
+                        1
+                    } else {
+                        2
+                    })
+                }
+                [0xb8, _, _, _, b, ..] => closed = b & 0x40 != 0,
+                [0, _, b, ..] => {
+                    kind = Some(match (b >> 3) & 7 {
+                        1 => mxf::CodedKind::Intra,
+                        2 => mxf::CodedKind::Predicted,
+                        3 => mxf::CodedKind::Bidirectional,
+                        _ => return Err(bad("unsupported MPEG-2 picture type")),
+                    })
+                }
+                [1..=0xaf, ..] => break,
+                _ => (),
+            }
+        }
+        Ok(Self {
+            sequence,
+            field: field.ok_or_else(|| bad("missing MPEG-2 picture coding extension"))?,
+            kind: kind.ok_or_else(|| bad("missing MPEG-2 picture header"))?,
+            random_access: closed && start,
+        })
+    }
 }
 fn prores_fields(bytes: &[u8]) -> Result<u8> {
     if bytes.len() < 28
@@ -243,6 +296,16 @@ impl Writer {
                     self.grid = Some(grid);
                     mxf::PictureCoding::Jpeg2000(grid)
                 }
+                CodecId::Mpeg2video => {
+                    let pic = MpegPicture::parse(bytes)?;
+                    let (profile, level) = pic.sequence.ok_or_else(|| {
+                        bad("MXF MPEG-2 must start with an in-band sequence extension")
+                    })?;
+                    if !matches!((profile, level), (4, 8 | 4 | 6) | (0, 5 | 2)) {
+                        return Err(bad("unsupported MPEG-2 profile or level for MXF"));
+                    }
+                    mxf::PictureCoding::Mpeg2 { profile, level }
+                }
                 CodecId::Prores => {
                     let profile = match &t.codec_tag.to_be_bytes() {
                         b"apco" => 1,
@@ -277,6 +340,9 @@ impl Writer {
                 if desc.field_dominance != 0 && !v.height.is_multiple_of(2) {
                     return Err(bad("odd height in field-coded ProRes track"));
                 }
+            }
+            if t.codec_id == CodecId::Mpeg2video {
+                desc.field_dominance = MpegPicture::parse(bytes)?.field;
             }
             cfg.picture = Some(desc);
         }
@@ -385,7 +451,10 @@ impl Muxer for Writer {
                     if self.picture.is_some() || !sound.is_empty() {
                         return Err(bad("MXF OP1a requires its sole picture track first"));
                     }
-                    if !matches!(t.codec_id, CodecId::Jpeg2000 | CodecId::Prores) {
+                    if !matches!(
+                        t.codec_id,
+                        CodecId::Jpeg2000 | CodecId::Prores | CodecId::Mpeg2video
+                    ) {
                         return Err(Error::unsupported(
                             "mxf",
                             format!("unsupported MXF picture codec {}", t.codec_id.name()),
@@ -467,6 +536,15 @@ impl Muxer for Writer {
             if self.inner.is_none() {
                 self.start(Some(bytes))?;
             }
+            let mpeg = if self
+                .picture
+                .as_ref()
+                .is_some_and(|t| t.codec_id == CodecId::Mpeg2video)
+            {
+                Some(MpegPicture::parse(bytes)?)
+            } else {
+                None
+            };
             let bytes = if let Some(grid) = self.grid {
                 let coded = wedeo_syntax::jpeg2000::essence(bytes)?;
                 if Jpeg2000Siz::parse(wedeo_syntax::jpeg2000::siz_payload(coded)?).map_err(ioerr)?
@@ -485,6 +563,22 @@ impl Muxer for Writer {
                     ));
                 }
                 coded
+            } else if let Some(pic) = &mpeg {
+                let configured = self
+                    .inner
+                    .as_ref()
+                    .and_then(|w| w.config().picture.as_ref())
+                    .ok_or_else(|| bad("missing MXF picture descriptor"))?;
+                if configured.field_dominance != pic.field
+                    || pic.sequence.is_some_and(|(profile, level)| {
+                        configured.coding != mxf::PictureCoding::Mpeg2 { profile, level }
+                    })
+                {
+                    return Err(bad(
+                        "MPEG-2 field order, profile or level changed within MXF track",
+                    ));
+                }
+                bytes
             } else {
                 let picture = self
                     .picture
@@ -511,15 +605,45 @@ impl Muxer for Writer {
             let cfg = self.inner.as_ref().unwrap().config();
             let tb = Rational::new(cfg.edit_rate.den, cfg.edit_rate.num);
             self.origin.get_or_insert((p.pts, p.time_base));
-            if self.clock(p, tb).is_some_and(|v| v != self.pictures) {
-                return Err(bad(
-                    "MXF picture timestamps are not on a constant edit grid",
-                ));
-            }
+            let display = self.clock(p, tb).unwrap_or(self.pictures);
+            let info = if let Some(m) = mpeg {
+                if p.pts.get().is_none()
+                    || display < self.next_display
+                    || display.abs_diff(self.pictures) > 127
+                    || !self.reordered.insert(display)
+                {
+                    return Err(bad("invalid or duplicate MPEG-2 presentation index"));
+                }
+                while self.reordered.remove(&self.next_display) {
+                    self.next_display += 1;
+                }
+                if p.dts.is_known() {
+                    let (origin, base) = *self.decode_origin.get_or_insert((p.dts, p.time_base));
+                    let d = p
+                        .dts
+                        .rescale(p.time_base, tb, Rounding::NearInf)
+                        .raw()
+                        .saturating_sub(origin.rescale(base, tb, Rounding::NearInf).raw());
+                    if d != self.pictures {
+                        return Err(bad("nonconsecutive MPEG-2 decode timestamps"));
+                    }
+                }
+                mxf::FrameInfo {
+                    key: m.random_access
+                        || self.pictures == 0 && matches!(m.kind, mxf::CodedKind::Intra),
+                    kind: m.kind,
+                    display: Some(display),
+                }
+            } else {
+                if display != self.pictures {
+                    return Err(bad("picture is off the constant MXF edit grid"));
+                }
+                mxf::FrameInfo::intra()
+            };
             if let (Some(pts), Some((origin, base))) = (p.pts.get(), self.origin)
                 && let Some(start) = origin.rescale(base, p.time_base, Rounding::NearInf).get()
             {
-                let expected = rescale_q(self.pictures, tb, p.time_base);
+                let expected = rescale_q(display, tb, p.time_base);
                 if pts.saturating_sub(start).abs_diff(expected) > 1
                     || p.duration > 0 && p.duration.abs_diff(rescale_q(1, tb, p.time_base)) > 1
                 {
@@ -537,7 +661,7 @@ impl Muxer for Writer {
             self.inner
                 .as_mut()
                 .unwrap()
-                .push_picture(bytes, mxf::FrameInfo::intra())
+                .push_picture(bytes, info)
                 .map_err(ioerr)?;
             self.pictures += 1;
             for early in std::mem::take(&mut self.early) {
@@ -563,6 +687,9 @@ impl Muxer for Writer {
         Ok(())
     }
     fn finalize(mut self: Box<Self>) -> Result<()> {
+        if !self.reordered.is_empty() {
+            return Err(bad("incomplete MPEG-2 presentation order at EOF"));
+        }
         let w = self
             .inner
             .take()
