@@ -7,6 +7,8 @@ use wedeo::video::VideoReader;
 use wedeo::video_ops::{CpuSwsBackend, SwsBackend, SwsOpList, SwsOptions, VideoContract};
 use wedeo::{BufferPool, ColorDesc, Error, ErrorPolicy, PixelLayout, Registry, Result, SideData};
 
+mod jpeg2000;
+
 const NAME: &str = "frame-rgb24";
 const USAGE: &str = "Usage: wedeo frame-rgb24 <file>\nWrites top-down packed RGB24 to stdout and one JSON object with dimensions to stderr.";
 
@@ -46,7 +48,22 @@ fn decode_still(
     forced: Option<ImageFormat>,
     hint: Option<ImageFormat>,
 ) -> Result<Option<DynamicImage>> {
-    let mut reader = ImageReader::new(BufReader::new(&mut file))
+    let mut input = BufReader::new(&mut file);
+    if forced.is_none() && jpeg2000::signature(input.fill_buf().map_err(|e| Error::io(NAME, &e))?) {
+        if length > MAX_ENCODED_BYTES {
+            return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
+        }
+        let mut bytes = Vec::new();
+        input
+            .take(MAX_ENCODED_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::io(NAME, &e))?;
+        if bytes.len() as u64 > MAX_ENCODED_BYTES {
+            return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
+        }
+        return jpeg2000::decode(bytes).map(Some);
+    }
+    let mut reader = ImageReader::new(input)
         .with_guessed_format()
         .map_err(|e| Error::io(NAME, &e))?;
     if let Some(format) = forced {
@@ -187,7 +204,7 @@ fn bmp_alpha(file: &mut (impl Read + Seek), image: DynamicImage) -> io::Result<D
 }
 
 pub(crate) fn convert(args: &[String]) -> Result<()> {
-    const USAGE: &str = "Usage: wedeo frame-image [--from tga] --to <bmp|gif|jpeg|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. PNG, TIFF and PAM preserve 16-bit integer samples.";
+    const USAGE: &str = "Usage: wedeo frame-image [--from tga] --to <bmp|gif|jpeg|jp2|j2k|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. JP2, J2K, PNG, TIFF and PAM preserve 16-bit integer samples.";
     if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
         return Ok(());
@@ -214,7 +231,7 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         "qoi" => Some(ImageFormat::Qoi),
         "tga" => Some(ImageFormat::Tga),
         "webp" => Some(ImageFormat::WebP),
-        "rgba8" | "rgba64le" => None,
+        "jp2" | "j2k" | "rgba8" | "rgba64le" => None,
         _ => return Err(Error::invalid_argument("frame-image", USAGE)),
     };
     let image = if matches!(path.as_str(), "-" | "pipe:0") {
@@ -230,6 +247,13 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         still_picture(path, hint)?
     }
     .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
+    if matches!(format.as_str(), "jp2" | "j2k") {
+        let encoded = jpeg2000::encode(&image, format == "jp2")?;
+        return io::stdout()
+            .lock()
+            .write_all(&encoded)
+            .map_err(|e| Error::io(NAME, &e));
+    }
     let Some(target) = target else {
         if format == "rgba64le" {
             let mut rgba = image.into_rgba16();
