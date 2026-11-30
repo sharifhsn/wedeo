@@ -543,6 +543,7 @@ impl Dimensions<'_> {
         let subsampling = |layout: PixelLayout| match layout.subsampling {
             Subsampling::Cs420 => (2., 2.),
             Subsampling::Cs422 => (2., 1.),
+            Subsampling::Cs440 => (1., 2.),
             Subsampling::Cs411 => (4., 1.),
             Subsampling::Cs410 => (4., 4.),
             _ => (1., 1.),

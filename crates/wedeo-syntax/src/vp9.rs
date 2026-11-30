@@ -158,9 +158,7 @@ fn vp9_pixel_layout(
         (true, true) => Subsampling::Cs420,
         (true, false) => Subsampling::Cs422,
         (false, false) => Subsampling::Cs444,
-        // VP9 4:4:0 (subsampling_x=0, subsampling_y=1) has no dedicated Subsampling variant in wedeo-core;
-        // callers can inspect `subsampling_x`/`subsampling_y` directly.
-        (false, true) => return None,
+        (false, true) => Subsampling::Cs440,
     };
     Some(PixelLayout {
         model: ColorModel::Ycbcr,

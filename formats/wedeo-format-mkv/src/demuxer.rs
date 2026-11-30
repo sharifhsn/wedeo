@@ -2112,6 +2112,9 @@ impl Demuxer for MkvDemuxer {
 
 fn infer_video_layout(bits_per_channel: u32, chroma_sub_h: u32, chroma_sub_v: u32) -> PixelLayout {
     match (bits_per_channel, chroma_sub_h, chroma_sub_v) {
+        (10, 0, 1) => PixelLayout::YUV440P10LE,
+        (12, 0, 1) => PixelLayout::YUV440P12LE,
+        (8 | 0, 0, 1) => PixelLayout::YUV440P,
         (10, 1, 0) => PixelLayout::YUV422P10LE,
         (10, 0, 0) if chroma_sub_h == 0 && chroma_sub_v == 0 && bits_per_channel == 10 => {
             PixelLayout::YUV420P10LE

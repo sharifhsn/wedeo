@@ -181,7 +181,7 @@ impl OutputMatrix {
             clip((v * self.vr) >> 16),
         ]
     }
-    fn gbr(&self, s: [i64; 3], bits: u8) -> [u16; 3] {
+    fn gbr(&self, s: [i64; 3], bits: u8, bias: i64) -> [u16; 3] {
         // The C kernels accumulate signed 32-bit lanes. In the 16-bit
         // path FFmpeg biases luma before adding chroma in 64-bit precision.
         if bits == 16 {
@@ -205,9 +205,9 @@ impl OutputMatrix {
             ]
         } else {
             let shift = 30 - bits;
-            let y = i64::from((s[0] + 512) as i32 >> 10) - self.offset;
-            let u = i64::from((s[1] + 512 - (128 << 19)) as i32 >> 10);
-            let v = i64::from((s[2] + 512 - (128 << 19)) as i32 >> 10);
+            let y = i64::from((s[0] + bias) as i32 >> 10) - self.offset;
+            let u = i64::from((s[1] + bias - (128 << 19)) as i32 >> 10);
+            let v = i64::from((s[2] + bias - (128 << 19)) as i32 >> 10);
             let y = y * self.y + (1 << (shift - 1));
             let clip = |c: i64| (((y + c) as i32) >> shift).clamp(0, (1 << bits) - 1) as u16;
             [
@@ -277,7 +277,7 @@ impl SwsBackend for Backend {
             && src.layout.model == ColorModel::Ycbcr
             && matches!(
                 src.layout.subsampling,
-                Subsampling::Cs420 | Subsampling::Cs422
+                Subsampling::Cs420 | Subsampling::Cs422 | Subsampling::Cs440
             );
         if half_out {
             output.layout.subsampling = Subsampling::Cs422;
@@ -583,6 +583,12 @@ impl Scaler {
             };
             let single = luma.taps == 1 && (chroma.taps == 1 || pair(chroma.row(y)));
             let two = pair(luma.row(y)) && pair(chroma.row(y));
+            // FFmpeg's one- and two-tap packed RGB writers truncate the vertical sum.
+            let bias = if Packed::for_layout(self.dst.layout).is_some() && (single || two) {
+                0
+            } else {
+                512
+            };
             let fast = self.packed_mmx
                 && y + 2 < self.dst.height as usize
                 && (self.dst.layout != PixelLayout::RGBA8 || (!single && !two && !self.accurate));
@@ -643,7 +649,7 @@ impl Scaler {
                 } else if self.half_out {
                     self.lookup.gbr([read(0), read(1), read(2)])
                 } else {
-                    self.output.gbr([read(0), read(1), read(2)], bits)
+                    self.output.gbr([read(0), read(1), read(2)], bits, bias)
                 };
                 let a = if self.dst.layout.alpha == AlphaMode::None || src.len() < 4 {
                     (1i64 << bits) - 1

@@ -756,7 +756,14 @@ fn sub8x8_chroma_mc_dst(
                 call(0, 0, bw, 4, &mv);
             } else {
                 call(0, 0, bw, 4, &block.mv[0][ri]);
-                call(0, 4, bw, 4, &block.mv[2][ri]);
+                // libvpx issue 993: the 4:2:2 bottom chroma prediction
+                // averages the top and bottom 8x4 luma vectors.
+                let bottom = if ss_h {
+                    rounded_div_mv_x2(block.mv[0][ri], block.mv[2][ri])
+                } else {
+                    block.mv[2][ri]
+                };
+                call(0, 4, bw, 4, &bottom);
             }
         }
         BlockSize::Bs4x8 => {

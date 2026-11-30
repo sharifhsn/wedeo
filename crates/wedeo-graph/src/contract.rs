@@ -323,11 +323,14 @@ pub fn classify_video_conversion_loss(src: &VideoContract, dst: &VideoContract) 
         ));
     }
 
+    // A 4x4 luma block spans whole chroma samples in every supported layout.
+    let (sx, sy) = src.layout.subsampling.chroma_dims(4, 4);
+    let (dx, dy) = dst.layout.subsampling.chroma_dims(4, 4);
     // 5. Color model reduction (Color -> Grayscale)
     if !matches!(src.layout.model, ColorModel::Gray) && matches!(dst.layout.model, ColorModel::Gray)
     {
         reasons.push("color->grayscale luma projection".to_string());
-    } else if subsampling_rank(dst.layout.subsampling) < subsampling_rank(src.layout.subsampling) {
+    } else if dx < sx || dy < sy {
         // 6. Chroma subsampling reduction (e.g. 4:4:4 -> 4:2:0)
         reasons.push(format!(
             "chroma downsampling ({:?} -> {:?})",
@@ -363,17 +366,6 @@ const fn gamut_rank(p: ColorPrimaries) -> u8 {
         | ColorPrimaries::Ebu3213
         | ColorPrimaries::Film => 1,
         ColorPrimaries::Reserved0 | ColorPrimaries::Unspecified | ColorPrimaries::Reserved => 0,
-    }
-}
-
-const fn subsampling_rank(s: wedeo_core::Subsampling) -> u8 {
-    use wedeo_core::Subsampling;
-    match s {
-        Subsampling::Cs444 => 4,
-        Subsampling::Cs422 => 3,
-        Subsampling::Cs420 | Subsampling::Cs411 => 2,
-        Subsampling::Cs410 => 1,
-        Subsampling::Cs400 => 0,
     }
 }
 

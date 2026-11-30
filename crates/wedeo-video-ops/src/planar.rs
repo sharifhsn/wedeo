@@ -354,7 +354,11 @@ impl PlanarResize {
                         c.layout.subsampling,
                         Subsampling::Cs420 | Subsampling::Cs422
                     );
-                let vs = chroma && c.layout.subsampling == Subsampling::Cs420;
+                let vs = chroma
+                    && matches!(
+                        c.layout.subsampling,
+                        Subsampling::Cs420 | Subsampling::Cs440
+                    );
                 let loc = c.color.chroma_location;
                 let x = if hs
                     && matches!(

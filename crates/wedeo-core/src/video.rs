@@ -32,6 +32,7 @@ pub enum PlanePacking {
 pub enum Subsampling {
     Cs444,
     Cs422,
+    Cs440,
     Cs420,
     Cs411,
     Cs410,
@@ -46,6 +47,7 @@ impl Subsampling {
         match self {
             Self::Cs444 => (width, height),
             Self::Cs422 => (width.div_ceil(2), height),
+            Self::Cs440 => (width, height.div_ceil(2)),
             Self::Cs420 => (width.div_ceil(2), height.div_ceil(2)),
             Self::Cs411 => (width.div_ceil(4), height),
             Self::Cs410 => (width.div_ceil(4), height.div_ceil(4)),
@@ -163,6 +165,21 @@ impl PixelLayout {
     pub const YUV420P16LE: Self = Self {
         depth: SampleDepth::U16,
         ..Self::YUV420P
+    };
+
+    pub const YUV440P: Self = Self {
+        subsampling: Subsampling::Cs440,
+        ..Self::YUV420P
+    };
+
+    pub const YUV440P10LE: Self = Self {
+        depth: SampleDepth::U10,
+        ..Self::YUV440P
+    };
+
+    pub const YUV440P12LE: Self = Self {
+        depth: SampleDepth::U12,
+        ..Self::YUV440P
     };
 
     pub const YUV422P: Self = Self {
@@ -454,6 +471,7 @@ impl PixelLayout {
         Some(match self {
             Self::YUV420P => *b"I420",
             Self::YUV422P => *b"Y42B",
+            Self::YUV440P => *b"440P",
             Self::YUV444P => *b"444P",
             Self::NV12 => *b"NV12",
             Self::NV21 => *b"NV21",
@@ -514,7 +532,11 @@ impl PixelLayout {
     }
 
     pub fn from_raw_fourcc(tag: [u8; 4]) -> Option<Self> {
+        if tag == *b"I440" {
+            return Some(Self::YUV440P);
+        }
         const RAW: &[PixelLayout] = &[
+            PixelLayout::YUV440P,
             PixelLayout::YUV420P,
             PixelLayout::YUV422P,
             PixelLayout::YUV444P,
@@ -636,9 +658,12 @@ impl PixelLayout {
             Self::YUV420P10BE => "yuv420p10be",
             Self::YUV420P12LE => "yuv420p12le",
             Self::YUV420P16LE => "yuv420p16le",
+            Self::YUV440P => "yuv440p",
             Self::YUV422P => "yuv422p",
+            Self::YUV440P12LE => "yuv440p12le",
             Self::YUV422P12LE => "yuv422p12le",
             Self::YUV422P16LE => "yuv422p16le",
+            Self::YUV440P10LE => "yuv440p10le",
             Self::YUV422P10LE => "yuv422p10le",
             Self::YUV444P => "yuv444p",
             Self::YUV444P12LE => "yuv444p12le",

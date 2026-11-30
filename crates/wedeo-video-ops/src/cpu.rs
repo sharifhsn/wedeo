@@ -991,6 +991,7 @@ impl CompiledSws for CpuCompiledSws {
             let (sx, sy) = match self.read_layout.subsampling {
                 Subsampling::Cs420 => (2, 2),
                 Subsampling::Cs422 => (2, 1),
+                Subsampling::Cs440 => (1, 2),
                 Subsampling::Cs411 => (4, 1),
                 Subsampling::Cs410 => (4, 4),
                 _ => (1, 1),
@@ -1297,6 +1298,7 @@ pub fn blend_overlays_in_place(
             let (sub_x, sub_y) = match dst_layout.subsampling {
                 Subsampling::Cs444 => (1u32, 1u32),
                 Subsampling::Cs422 => (2, 1),
+                Subsampling::Cs440 => (1, 2),
                 Subsampling::Cs420 => (2, 2),
                 _ => (2, 2),
             };
@@ -1527,7 +1529,7 @@ fn read_pixel_direct(
             let y = read_plane_sample(&planes[0], layout.depth, layout.endian, sx, sy);
             let (cw, ch) = layout.subsampling.chroma_dims(src_w, src_h);
             let sub_x = matches!(layout.subsampling, Subsampling::Cs420 | Subsampling::Cs422);
-            let sub_y = matches!(layout.subsampling, Subsampling::Cs420);
+            let sub_y = matches!(layout.subsampling, Subsampling::Cs420 | Subsampling::Cs440);
             let (xo, yo) = chroma_siting_offsets(chroma_loc, sub_x, sub_y);
             let fx = if sub_x {
                 ((sx as f32 - xo) * 0.5).clamp(0.0, (cw.max(1) - 1) as f32)
@@ -1575,11 +1577,17 @@ fn read_pixel_direct(
                     read_plane_sample(&planes[1], layout.depth, layout.endian, sx, sy),
                     read_plane_sample(&planes[2], layout.depth, layout.endian, sx, sy),
                 ),
-                Subsampling::Cs422 | Subsampling::Cs420 => {
+                Subsampling::Cs422 | Subsampling::Cs420 | Subsampling::Cs440 => {
                     let (cw, ch) = layout.subsampling.chroma_dims(src_w, src_h);
-                    let sub_y = matches!(layout.subsampling, Subsampling::Cs420);
-                    let (xo, yo) = chroma_siting_offsets(chroma_loc, true, sub_y);
-                    let fx = ((sx as f32 - xo) * 0.5).clamp(0.0, (cw.max(1) - 1) as f32);
+                    let sub_y =
+                        matches!(layout.subsampling, Subsampling::Cs420 | Subsampling::Cs440);
+                    let sub_x = layout.subsampling != Subsampling::Cs440;
+                    let (xo, yo) = chroma_siting_offsets(chroma_loc, sub_x, sub_y);
+                    let fx = if sub_x {
+                        ((sx as f32 - xo) * 0.5).clamp(0.0, (cw.max(1) - 1) as f32)
+                    } else {
+                        sx as f32
+                    };
                     let fy = if sub_y {
                         ((sy as f32 - yo) * 0.5).clamp(0.0, (ch.max(1) - 1) as f32)
                     } else {
@@ -2019,6 +2027,24 @@ fn write_tile(
                             let u = (src_row[x0][1] + src_row[x1][1]) * 0.5;
                             let v = (src_row[x0][2] + src_row[x1][2]) * 0.5;
                             write_chroma_sample(planes, layout, cx_base + lx_c, ty + ly, u, v);
+                        }
+                    }
+                }
+                Subsampling::Cs440 => {
+                    for cy in 0..th.div_ceil(2) {
+                        let y0 = 2 * cy;
+                        let y1 = (y0 + 1).min(th - 1);
+                        for x in 0..tw {
+                            let a = tile[y0 * tw + x];
+                            let b = tile[y1 * tw + x];
+                            write_chroma_sample(
+                                planes,
+                                layout,
+                                tx + x,
+                                ty / 2 + cy,
+                                (a[1] + b[1]) * 0.5,
+                                (a[2] + b[2]) * 0.5,
+                            );
                         }
                     }
                 }

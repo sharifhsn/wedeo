@@ -149,6 +149,8 @@ fn parameters(
                         "only 24-bit BI_RGB storage is supported for AVI output",
                     ));
                 }
+                // The RIFF codec table registers the I440 alias for vertical-only chroma.
+                CodecId::Rawvideo if v.layout == PixelLayout::YUV440P => *b"I440",
                 CodecId::Rawvideo => v
                     .layout
                     .raw_fourcc()

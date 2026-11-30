@@ -250,7 +250,7 @@ impl Vp9Decoder {
             header.color_range = self.active_color_range;
         }
 
-        // Reject unsupported >8-bit profiles (Profiles 2/3) or 4:4:0 explicitly.
+        // The fast decoder reconstructs 8-bit pictures.
         let layout = derive_pixel_layout(
             header.bit_depth,
             header.color_space,
@@ -540,10 +540,7 @@ fn derive_pixel_layout(
         (true, true) => Ok(PixelLayout::YUV420P),
         (true, false) => Ok(PixelLayout::YUV422P),
         (false, false) => Ok(PixelLayout::YUV444P),
-        (false, true) => Err(Error::unsupported(
-            "vp9",
-            "VP9 4:4:0 subsampling is not supported by PixelLayout",
-        )),
+        (false, true) => Ok(PixelLayout::YUV440P),
     }
 }
 
@@ -703,7 +700,7 @@ impl Decoder for Vp9Decoder {
                 for range in ranges {
                     let frame = &data[range];
                     #[cfg(feature = "high-depth")]
-                    // Bit 4 is the high profile bit of the MSB-first VP9 frame header.
+                    // The high profile bit selects the full-precision Rust sequence decoder.
                     if self.wide.is_some() || frame.first().is_some_and(|b| b & 0xd0 == 0x90) {
                         let state = self.wide.get_or_insert_with(Default::default);
                         if let Some(picture) = state.decode(

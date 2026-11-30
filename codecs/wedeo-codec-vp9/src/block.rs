@@ -1659,8 +1659,6 @@ fn decode_coeffs(
 
     let ss_h_shift = usize::from(hdr.subsampling_x);
     let ss_v_shift = usize::from(hdr.subsampling_y);
-    let w4_uv = w4_y >> ss_h_shift;
-    let h4_uv = h4_y >> ss_v_shift;
     let end_x_uv = end_x_y >> ss_h_shift;
     let end_y_uv = end_y_y >> ss_v_shift;
 
@@ -1742,8 +1740,8 @@ fn decode_coeffs(
             )?;
             // Update NNZ context.
             let nnz_out = u8::from(ret > 0);
-            splat_val(&mut a_y, x_off, nnz_out, tx_step_y, end_x_y == w4_y);
-            splat_val(&mut l_y, y_off, nnz_out, tx_step_y, end_y_y == h4_y);
+            splat_val(&mut a_y, x_off, nnz_out, tx_step_y);
+            splat_val(&mut l_y, y_off, nnz_out, tx_step_y);
             coefs_y.append(&mut txb);
         }
     }
@@ -1809,20 +1807,8 @@ fn decode_coeffs(
                     e,
                 )?;
                 let nnz_out = u8::from(ret > 0);
-                splat_val(
-                    &mut a_uv,
-                    x_off,
-                    nnz_out,
-                    tx_step_uv.max(1),
-                    end_x_uv == w4_uv,
-                );
-                splat_val(
-                    &mut l_uv,
-                    y_off,
-                    nnz_out,
-                    tx_step_uv.max(1),
-                    end_y_uv == h4_uv,
-                );
+                splat_val(&mut a_uv, x_off, nnz_out, tx_step_uv.max(1));
+                splat_val(&mut l_uv, y_off, nnz_out, tx_step_uv.max(1));
                 plane_coefs.append(&mut txb);
             }
         }
@@ -2121,51 +2107,26 @@ fn decode_coeffs_block(
 
 /// Merge NNZ context entries for transforms larger than 4×4.
 ///
-/// For `step == 2` each pair of adjacent NNZ entries is OR-reduced.
+/// Each group includes every visible entry, including a partial group at a frame edge.
 /// Mirrors the `MERGE` macro in vp9block.c.
 fn merge_ctx(ctx: &mut [u8], end: usize, step: usize) {
     if step < 2 {
         return;
     }
     let end = end.min(ctx.len());
-    let mut n = 0;
-    while n < end {
-        let v = if n + step <= ctx.len() {
-            ctx[n..n + step].iter().any(|&x| x != 0) as u8
-        } else {
-            ctx.get(n).copied().unwrap_or(0)
-        };
-        if n < ctx.len() {
-            ctx[n] = v;
-        }
-        n += step;
+    for group in ctx[..end].chunks_mut(step) {
+        group[0] = u8::from(group.iter().any(|&value| value != 0));
     }
 }
 
 /// Splat an NNZ value across `step` consecutive context entries.
 ///
 /// Mirrors the `SPLAT` macro in vp9block.c.
-fn splat_val(ctx: &mut [u8], off: usize, val: u8, step: usize, full: bool) {
-    if step <= 1 {
-        if off < ctx.len() {
-            ctx[off] = val;
-        }
-        return;
+fn splat_val(ctx: &mut [u8], off: usize, val: u8, step: usize) {
+    let end = (off + step).min(ctx.len());
+    if let Some(group) = ctx.get_mut(off..end) {
+        group.fill(val);
     }
-    let end = if full {
-        (off + step).min(ctx.len())
-    } else {
-        // Partial block: fill starting from off+1 up to min(off+step-1, end).
-        let fill_end = (off + step).min(ctx.len());
-        for x in ctx.iter_mut().take(fill_end).skip(off + 1) {
-            *x = val;
-        }
-        if off < ctx.len() {
-            ctx[off] = val;
-        }
-        return;
-    };
-    ctx[off..end].fill(val);
 }
 
 /// Zero-out the NNZ context for a skipped block.

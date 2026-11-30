@@ -273,6 +273,7 @@ impl Fnv1a64 {
             Subsampling::Cs411 => 4,
             Subsampling::Cs410 => 5,
             Subsampling::Cs400 => 6,
+            Subsampling::Cs440 => 7,
         });
         self.write_u8(match layout.depth {
             SampleDepth::U8 => 1,
@@ -456,6 +457,15 @@ pub(crate) fn generate_wgsl_internal(
             "SwsOpList must end with SwsOp::Write",
         ));
     };
+
+    if read_layout.subsampling == Subsampling::Cs440
+        || write_layout.subsampling == Subsampling::Cs440
+    {
+        return Err(Error::unsupported(
+            "wedeo-gpu-wgpu",
+            "4:4:0 requires CPU scaling",
+        ));
+    }
 
     // Validate layouts are supported by the GPU texture/buffer model.
     let src_plane_count = read_layout.plane_count();
