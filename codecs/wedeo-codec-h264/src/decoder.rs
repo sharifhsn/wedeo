@@ -518,7 +518,11 @@ impl H264Decoder {
 
     /// Update decoder dimensions from an SPS.
     fn apply_sps(&mut self, sps: &Sps) -> Result<()> {
-        if sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+        if sps.chroma_format_idc != 1
+            || sps.bit_depth_luma != 8
+            || sps.bit_depth_chroma != 8
+            || sps.transform_bypass
+        {
             return Err(Error::unsupported(
                 "h264",
                 "AVC sample layout changed outside the active decoder",
@@ -2493,8 +2497,11 @@ impl DecoderFactory for H264DecoderFactory {
     }
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
-        if crate::deep::required(track)? {
-            return Ok(Box::new(crate::deep::Pictures::open(track)?));
+        if track.params.video().is_some_and(|v| v.extradata.is_empty()) {
+            return Ok(Box::new(crate::deep::Probe::new(track.clone(), ctx)));
+        }
+        if let Some(profile) = crate::deep::profile(track)? {
+            return Ok(Box::new(crate::deep::Pictures::open(track, profile)?));
         }
         Ok(Box::new(H264Decoder::open(track, ctx)?))
     }

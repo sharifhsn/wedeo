@@ -16,6 +16,8 @@ dev-trace = []
 
 [dependencies]
 rust_h264 = "=0.6.1"
+oxideav-h264 = "=0.1.9"
+oxideav-core = "0.1"
 wedeo-core.workspace = true
 wedeo-syntax = { workspace = true, default-features = false, features = ["h264"] }
 

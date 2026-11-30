@@ -81,19 +81,24 @@ def main():
             run([a.generator,'-v','error','-y','-f','lavfi','-i','testsrc=size=96x64:rate=24','-frames:v','4','-c:v','libx264','-threads','1',
                  '-pix_fmt',fmt,'-movflags','faststart',f])
             ref=run([ff,'-v','error','-i',f,'-pix_fmt',fmt,'-f','rawvideo','pipe:1']);assert len(ref)>0
+            # These were once rejected. Preserve the fixed samples, and check
+            # that a genuinely damaged final length prefix now fails closed.
+            pos=int(json.loads(run([fp,'-v','error','-select_streams','v','-show_packets','-show_entries','packet=pos','-of','json',f]))['packets'][-1]['pos'])
+            wire=bytearray(f.read_bytes());wire[pos:pos+4]=bytes([255])*4
+            bad=tmp/'broken.mp4';bad.write_bytes(wire)
             for pipe in (False,True):
-                path,data=('pipe:0',f.read_bytes()) if pipe else (f,None)
-                r=call([a.wedeo,'ffmpeg','-i',path,'-f','rawvideo','pipe:1'],data)
-                assert r.returncode and not r.stdout and b'unsupported AVC chroma' in r.stderr,(fmt,r.stderr)
-                proof=call([a.wedeo,'inspect','--verify','--picture-hash','--json',path],data)
+                name,data=('pipe:0',f.read_bytes()) if pipe else (f,None)
+                assert run([a.wedeo,'ffmpeg','-i',name,'-pix_fmt',fmt,'-fps_mode','passthrough','-f','rawvideo','pipe:1'],data)==ref
+                path,broken=('pipe:0',wire) if pipe else (bad,None)
+                proof=call([a.wedeo,'inspect','--verify','--picture-hash','--json',path],broken)
                 assert proof.returncode and (not proof.stdout or not json.loads(proof.stdout)['verified'])
-                negative.append(dict(fmt=fmt,pipe=pipe,error=r.stderr.decode().strip(),source_sha256=sha(f.read_bytes()),reference_sha256=sha(ref)))
+                negative.append(dict(fmt=fmt,pipe=pipe,error=proof.stderr.decode().strip(),source_sha256=sha(wire),reference_sha256=sha(ref)))
             out=tmp/'unsupported-copy.mkv'
             run([a.wedeo,'ffmpeg','-y','-i',f,'-c','copy',out])
             assert run([ff,'-v','error','-i',out,'-pix_fmt',fmt,'-f','rawvideo','pipe:1'])==ref
             copies.append(dict(fmt=fmt,decoded_sha256=sha(ref)))
-    a.receipt.write_text(json.dumps(dict(binary_sha256=sha(a.wedeo.read_bytes()),oracle_sha256=sha(ff.read_bytes()),cases=rows,negative=negative,seeks=seeks,unsupported_copies=copies),indent=2)+'\n')
-    print(len(rows),'file/pipe AVC comparisons and',len(negative),'unsupported-layout refusals')
+    a.receipt.write_text(json.dumps(dict(binary_sha256=sha(a.wedeo.read_bytes()),oracle_sha256=sha(ff.read_bytes()),cases=rows,negative=negative,seeks=seeks,chroma444_copies=copies),indent=2)+'\n')
+    print(len(rows),'file/pipe AVC comparisons and',len(negative),'damaged last-sample refusals')
 
 
 if __name__=='__main__':main()

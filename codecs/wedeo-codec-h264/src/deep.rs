@@ -8,12 +8,45 @@ use wedeo_core::*;
 use wedeo_syntax::h264::{self, ParamSetStore, SliceHeaderPrefix, Sps};
 
 mod fields;
+mod predictive;
+use predictive::PredictiveDecoder;
+
+#[derive(Clone, Copy)]
+pub(super) enum Profile {
+    High,
+    Predictive,
+}
+enum Engine {
+    Ordered(Box<OrderedDecoder<Clock>>),
+    Predictive(PredictiveDecoder),
+}
+impl Profile {
+    fn decoder(self) -> Result<Engine> {
+        match self {
+            Self::High => Ok(Engine::Ordered(Box::default())),
+            Self::Predictive => Ok(Engine::Predictive(PredictiveDecoder::new()?)),
+        }
+    }
+}
 
 fn bad(s: impl ToString) -> Error {
     Error::invalid_data("h264", s.to_string())
 }
+fn select(s: &Sps) -> Result<Option<Profile>> {
+    valid(s)?;
+    Ok(
+        if s.chroma_format_idc == 3 || s.qpprime_y_zero_transform_bypass {
+            Some(Profile::Predictive)
+        } else if !s.is_8bit_420() {
+            Some(Profile::High)
+        } else {
+            None
+        },
+    )
+}
 fn valid(s: &Sps) -> Result<()> {
-    if s.chroma_format_idc > 2
+    if s.chroma_format_idc > 3
+        || s.separate_colour_plane_flag
         || !matches!(s.bit_depth_luma, 8 | 10)
         || s.bit_depth_luma != s.bit_depth_chroma
     {
@@ -28,36 +61,47 @@ fn valid(s: &Sps) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn required(t: &TrackDescriptor) -> Result<bool> {
-    let Some(v) = t.params.video() else {
-        return Err(bad("expected AVC video parameters"));
-    };
-    let extra = &v.extradata;
-    let mut choice = false;
+pub(super) fn profile(t: &TrackDescriptor) -> Result<Option<Profile>> {
+    let v = t
+        .params
+        .video()
+        .ok_or_else(|| bad("expected AVC parameters"))?;
+    let mut selected =
+        if v.layout.subsampling == Subsampling::Cs444 && v.layout.model != ColorModel::Gray {
+            Some(Profile::Predictive)
+        } else if v.layout.model == ColorModel::Gray
+            || v.layout.depth != SampleDepth::U8
+            || v.layout.subsampling != Subsampling::Cs420
+        {
+            Some(Profile::High)
+        } else {
+            None
+        };
     let mut inspect = |raw: &[u8]| -> Result<()> {
-        if raw.first().is_some_and(|b| (b & 31) == 7) {
+        if raw.first().is_some_and(|b| b & 31 == 7) {
             let s = Sps::parse_nal(raw)?;
-            valid(&s)?;
-            choice |= !s.is_8bit_420();
+            let profile = select(&s)?;
+            if matches!(profile, Some(Profile::Predictive)) || selected.is_none() {
+                selected = profile;
+            }
         }
         Ok(())
     };
-    if extra.first() == Some(&1) {
-        for raw in &h264::parse_avcc(extra)?.sps {
-            inspect(raw)?;
+    if v.extradata.first() == Some(&1) {
+        for n in &h264::parse_avcc(&v.extradata)?.sps {
+            inspect(n)?;
         }
     } else {
-        for n in h264::iter_annexb_nals(extra) {
+        for n in h264::iter_annexb_nals(&v.extradata) {
             inspect(n?.raw)?;
         }
     }
-    Ok(choice
-        || matches!(v.layout.model, ColorModel::Gray)
-        || v.layout.depth != SampleDepth::U8
-        || v.layout.subsampling != Subsampling::Cs420)
+    Ok(selected)
 }
 #[derive(Clone, Copy)]
 struct Clock {
+    width: u32,
+    height: u32,
     flags: FrameFlags,
     pts: Timestamp,
     dts: Timestamp,
@@ -71,6 +115,24 @@ struct Clock {
     crop: CropRect,
     layout: PixelLayout,
 }
+impl Clock {
+    fn frame(self, width: u32, height: u32, planes: Vec<BorderedPlane>) -> VideoFrame {
+        let mut out = VideoFrame::from_planes(width, height, self.layout, planes);
+        out.pts = self.pts;
+        out.pkt_dts = self.dts;
+        out.duration = self.duration;
+        out.time_base = self.base;
+        out.crop = self.crop;
+        out.color = self.color;
+        out.sar = self.sar;
+        out.picture_type = self.kind;
+        out.flags |= self.flags;
+        if self.key {
+            out.flags.insert(FrameFlags::KEY);
+        }
+        out
+    }
+}
 struct Pixels(Vec<u8>);
 impl ExternalCpuBuffer for Pixels {
     fn as_slice(&self) -> &[u8] {
@@ -80,18 +142,20 @@ impl ExternalCpuBuffer for Pixels {
 pub(super) struct Pictures {
     timing: Vec<u8>,
     previous_interlaced: bool,
+    x264_build: Option<u32>,
     v: VideoStreamParams,
     sets: ParamSetStore,
     scratch: Vec<u8>,
-    decoder: OrderedDecoder<Clock>,
+    decoder: Engine,
+    profile: Profile,
     ready: VecDeque<VideoFrame>,
     length: Option<u8>,
     done: bool,
     health: StreamHealth,
-    reset_error: Option<Error>,
+    failure: Option<Error>,
 }
 impl Pictures {
-    pub fn open(track: &TrackDescriptor) -> Result<Self> {
+    pub fn open(track: &TrackDescriptor, profile: Profile) -> Result<Self> {
         let v = track
             .params
             .video()
@@ -100,15 +164,17 @@ impl Pictures {
         let mut s = Self {
             timing: Vec::new(),
             previous_interlaced: false,
+            x264_build: None,
             v,
             sets: ParamSetStore::new(),
             scratch: Vec::new(),
-            decoder: OrderedDecoder::new(),
+            decoder: profile.decoder()?,
+            profile,
             ready: VecDeque::new(),
             length: None,
             done: false,
             health: StreamHealth::new(),
-            reset_error: None,
+            failure: None,
         };
         s.configure()?;
         Ok(s)
@@ -125,6 +191,9 @@ impl Pictures {
             for n in h264::iter_annexb_nals(&extra) {
                 self.nal(n?.raw, None)?;
             }
+        }
+        if let Engine::Predictive(full) = &mut self.decoder {
+            full.submit(&mut self.ready)?;
         }
         Ok(())
     }
@@ -153,20 +222,7 @@ impl Pictures {
                 h,
             ));
         }
-        let mut out = VideoFrame::from_planes(f.width, f.height, m.layout, planes);
-        out.pts = m.pts;
-        out.pkt_dts = m.dts;
-        out.duration = m.duration;
-        out.time_base = m.base;
-        out.crop = m.crop;
-        out.color = m.color;
-        out.sar = m.sar;
-        out.picture_type = m.kind;
-        out.flags |= m.flags;
-        if m.key {
-            out.flags.insert(FrameFlags::KEY);
-        }
-        Ok(out)
+        Ok(m.frame(f.width, f.height, planes))
     }
     fn enqueue(&mut self, frames: Vec<(Frame, Clock)>) -> Result<()> {
         for (f, m) in frames {
@@ -188,19 +244,28 @@ impl Pictures {
         } else if ty == 8 {
             self.sets.parse_pps_nal(raw)?;
         }
-        let rbsp = if raw[1..].windows(3).any(|s| s == [0, 0, 3]) {
+        let rbsp = if (ty == 6 || matches!(self.decoder, Engine::Ordered(_)))
+            && raw[1..].windows(3).any(|s| s == [0, 0, 3])
+        {
             Cow::Owned(h264::nal_to_rbsp(&raw[1..]))
         } else {
             Cow::Borrowed(&raw[1..])
         };
-        if ty == 6
-            && let Some(t) = fields::timing_payload(&rbsp)
-        {
-            // Picture timing with three full clock timestamps is under 64 bytes.
-            self.timing.clear();
-            self.timing.extend_from_slice(&t[..t.len().min(64)]);
+        if ty == 6 {
+            for (kind, body) in fields::sei_messages(&rbsp) {
+                if kind == 1 {
+                    self.timing.clear();
+                    self.timing.extend_from_slice(&body[..body.len().min(64)]);
+                } else if kind == 5
+                    && let Some(build) = fields::x264_build(body)
+                {
+                    self.x264_build = Some(build);
+                }
+            }
         }
         let mut meta = Clock {
+            width: self.v.width,
+            height: self.v.height,
             flags: FrameFlags::empty(),
             pts: Timestamp::NONE,
             dts: Timestamp::NONE,
@@ -217,15 +282,37 @@ impl Pictures {
         if matches!(ty, 1 | 5) {
             let p = packet.ok_or_else(|| bad("picture in AVC configuration"))?;
             let slice = SliceHeaderPrefix::parse_nal(raw, &self.sets, &mut self.scratch)?;
-            let sps = self
+            let pps = self
                 .sets
                 .pps(slice.pps_id)
-                .and_then(|pps| self.sets.sps(pps.sps_id))
-                .ok_or_else(|| bad("missing active AVC parameter set"))?;
+                .ok_or_else(|| bad("missing active AVC PPS"))?;
+            let sps = self
+                .sets
+                .sps(pps.sps_id)
+                .ok_or_else(|| bad("missing active AVC SPS"))?;
+            // h264_mb.c uses different lossless 8x8 intra prediction for old
+            // x264. A standards-mode result here can have incorrect luma.
+            if self.x264_build.is_some_and(|v| v < 151)
+                && sps.profile_idc == 244
+                && sps.qpprime_y_zero_transform_bypass
+                && pps.transform_8x8_mode
+            {
+                return Err(Error::unsupported(
+                    "h264",
+                    "legacy x264 lossless 8x8 intra prediction",
+                ));
+            }
             if let Some(id) = slice.pic_id {
                 meta.flags = fields::flags(sps, id, &self.timing, self.previous_interlaced);
                 self.previous_interlaced = meta.flags.contains(FrameFlags::INTERLACED);
             }
+            if (sps.chroma_format_idc == 3 || sps.qpprime_y_zero_transform_bypass)
+                && !matches!(self.profile, Profile::Predictive)
+            {
+                return Err(bad("changing to full chroma requires a new AVC decoder"));
+            }
+            meta.width = sps.display_width();
+            meta.height = sps.display_height();
             meta.layout = sps.pixel_layout();
             meta.pts = p.pts;
             meta.dts = p.dts;
@@ -252,18 +339,24 @@ impl Pictures {
                 meta.crop = CropRect::ZERO;
             }
         }
+        let decoder = match &mut self.decoder {
+            Engine::Predictive(full) => {
+                return full.push_nal(raw, matches!(ty, 1 | 5).then_some(meta));
+            }
+            Engine::Ordered(decoder) => decoder,
+        };
         let nal = NalUnit {
             nal_ref_idc: (h >> 5) & 3,
             nal_unit_type: NalUnitType::from(ty),
             rbsp,
         };
-        let ready = self.decoder.decode_nal_with_meta(&nal, meta).map_err(bad)?;
+        let ready = decoder.decode_nal_with_meta(&nal, meta).map_err(bad)?;
         self.enqueue(ready)
     }
 }
-impl Decoder for Pictures {
-    fn send_packet(&mut self, p: Option<&Packet>) -> Result<SendStatus> {
-        if let Some(e) = &self.reset_error {
+impl Pictures {
+    fn submit_packet(&mut self, p: Option<&Packet>) -> Result<SendStatus> {
+        if let Some(e) = &self.failure {
             return Err(e.clone());
         }
         if !self.ready.is_empty() {
@@ -271,8 +364,13 @@ impl Decoder for Pictures {
         }
         let Some(p) = p else {
             if !self.done {
-                let frames = self.decoder.flush_with_meta();
-                self.enqueue(frames)?;
+                match &mut self.decoder {
+                    Engine::Predictive(full) => full.finish(&mut self.ready)?,
+                    Engine::Ordered(d) => {
+                        let frames = d.flush_with_meta();
+                        self.enqueue(frames)?;
+                    }
+                }
                 self.done = true;
             }
             return Ok(SendStatus::Accepted);
@@ -312,10 +410,22 @@ impl Decoder for Pictures {
                 return Err(bad("missing AVC Annex B NAL"));
             }
         }
+        if let Engine::Predictive(full) = &mut self.decoder {
+            full.submit(&mut self.ready)?;
+        }
         if vcl {
             self.timing.clear();
         }
         Ok(SendStatus::Accepted)
+    }
+}
+impl Decoder for Pictures {
+    fn send_packet(&mut self, p: Option<&Packet>) -> Result<SendStatus> {
+        let result = self.submit_packet(p);
+        if let Err(e) = &result {
+            self.failure = Some(e.clone());
+        }
+        result
     }
     fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
         Ok(if let Some(v) = self.ready.pop_front() {
@@ -332,10 +442,103 @@ impl Decoder for Pictures {
         self.sets.clear();
         self.timing.clear();
         self.previous_interlaced = false;
-        self.decoder = OrderedDecoder::new();
-        self.reset_error = self.configure().err();
+        self.failure = self
+            .profile
+            .decoder()
+            .and_then(|engine| {
+                self.decoder = engine;
+                self.configure()
+            })
+            .err();
     }
     fn health(&self) -> &StreamHealth {
         &self.health
+    }
+}
+
+/// With no container configuration, defer the engine choice until the first
+/// coded sequence header. A reported 8-bit 4:2:0 layout alone cannot identify
+/// High 4:4:4 Predictive lossless transform bypass.
+pub(super) struct Probe {
+    track: TrackDescriptor,
+    ctx: CodecContext,
+    inner: Option<Box<dyn Decoder>>,
+    early: Vec<Packet>,
+    early_bytes: usize,
+    health: StreamHealth,
+}
+impl Probe {
+    pub fn new(track: TrackDescriptor, ctx: CodecContext) -> Self {
+        Self {
+            track,
+            ctx,
+            inner: None,
+            early: Vec::new(),
+            early_bytes: 0,
+            health: StreamHealth::new(),
+        }
+    }
+}
+impl Decoder for Probe {
+    fn send_packet(&mut self, packet: Option<&Packet>) -> Result<SendStatus> {
+        if let Some(inner) = self.inner.as_mut() {
+            return inner.send_packet(packet);
+        }
+        let mut engine = None;
+        let mut decided = packet.is_none();
+        if let Some(p) = packet {
+            for nal in h264::iter_annexb_nals(p.data.data()) {
+                let n = nal?;
+                match n.raw[0] & 31 {
+                    7 => {
+                        engine = select(&Sps::parse_nal(n.raw)?)?;
+                        decided = true;
+                        break;
+                    }
+                    1 | 5 => {
+                        decided = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            if !decided {
+                self.early_bytes = self
+                    .early_bytes
+                    .checked_add(p.data.len())
+                    .filter(|n| *n <= 4 * 1024 * 1024)
+                    .ok_or_else(|| bad("missing AVC sequence header"))?;
+                if self.early.len() >= 64 {
+                    return Err(bad("missing AVC sequence header"));
+                }
+                self.early.push(p.clone());
+                return Ok(SendStatus::Accepted);
+            }
+        }
+        let mut inner: Box<dyn Decoder> = match engine {
+            Some(profile) => Box::new(Pictures::open(&self.track, profile)?),
+            None => Box::new(crate::H264Decoder::open(&self.track, self.ctx.clone())?),
+        };
+        for p in self.early.drain(..) {
+            inner.send_packet(Some(&p))?;
+        }
+        self.inner = Some(inner);
+        self.inner.as_mut().unwrap().send_packet(packet)
+    }
+    fn receive(&mut self) -> Result<RecvStatus<MediaUnit>> {
+        match self.inner.as_mut() {
+            Some(d) => d.receive(),
+            None => Ok(RecvStatus::NeedMore),
+        }
+    }
+    fn flush(&mut self) {
+        self.early.clear();
+        self.early_bytes = 0;
+        if let Some(d) = &mut self.inner {
+            d.flush();
+        }
+    }
+    fn health(&self) -> &StreamHealth {
+        self.inner.as_ref().map_or(&self.health, |d| d.health())
     }
 }

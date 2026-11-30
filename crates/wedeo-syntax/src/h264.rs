@@ -823,7 +823,7 @@ impl Sps {
         );
         params.color = self.vui.color;
         // Extended profiles are emitted in their already-cropped display window.
-        params.crop = if !self.is_8bit_420() {
+        params.crop = if !self.is_8bit_420() || self.qpprime_y_zero_transform_bypass {
             CropRect::ZERO
         } else {
             self.crop

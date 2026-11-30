@@ -1722,6 +1722,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxideav-h264"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6757ee6e7db4622536409825bec9fda8642e8225f8e49fb9331d995e9e357322"
+dependencies = [
+ "oxideav-core",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "oxideav-h265"
 version = "0.0.15"
 dependencies = [
@@ -3005,6 +3015,8 @@ name = "wedeo-codec-h264"
 version = "0.3.1"
 dependencies = [
  "divan",
+ "oxideav-core",
+ "oxideav-h264",
  "rust_h264",
  "wedeo-core",
  "wedeo-syntax",

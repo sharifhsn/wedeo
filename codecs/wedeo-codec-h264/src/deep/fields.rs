@@ -13,17 +13,26 @@ fn extended_byte(input: &mut &[u8]) -> Option<usize> {
         }
     }
 }
-pub(super) fn timing_payload(mut rbsp: &[u8]) -> Option<&[u8]> {
-    while !rbsp.is_empty() {
+pub(super) fn sei_messages(mut rbsp: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    std::iter::from_fn(move || {
         let ty = extended_byte(&mut rbsp)?;
-        let size = extended_byte(&mut rbsp)?;
-        let (payload, rest) = rbsp.split_at_checked(size)?;
-        if ty == 1 {
-            return Some(payload);
-        }
+        let len = extended_byte(&mut rbsp)?;
+        let (payload, rest) = rbsp.split_at_checked(len)?;
         rbsp = rest;
-    }
-    None
+        Some((ty, payload))
+    })
+}
+pub(super) fn x264_build(payload: &[u8]) -> Option<u32> {
+    let text = payload.get(16..)?.strip_prefix(b"x264 - core ")?;
+    let end = text
+        .iter()
+        .position(|c| !c.is_ascii_digit())
+        .unwrap_or(text.len());
+    let n = std::str::from_utf8(&text[..end])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    (n > 0).then_some(n)
 }
 fn pic_struct(payload: &[u8], sps: &Sps) -> Option<(u32, u32)> {
     if !sps.vui.pic_struct_present_flag {
