@@ -580,6 +580,16 @@ impl Mp4Demuxer {
                         PixelLayout::YUV420P
                     },
                 );
+                if codec_id == CodecId::H264
+                    && let Ok(config) = wedeo_syntax::h264::parse_avcc(&stsd.extradata)
+                    && let Some(raw) = config.sps.first()
+                    && let Ok(s) = wedeo_syntax::h264::Sps::parse_nal(raw)
+                    && (s.chroma_format_idc != 1 || s.bit_depth_luma != 8)
+                {
+                    vp.layout = s.pixel_layout();
+                    vp.width = s.display_width();
+                    vp.height = s.display_height();
+                }
                 vp.crop = stsd.crop;
                 vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
                 if codec_id == CodecId::Hevc {

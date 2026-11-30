@@ -30,6 +30,7 @@ pub mod cavlc;
 pub mod cavlc_tables;
 pub mod deblock;
 pub mod decoder;
+mod deep;
 pub mod dequant;
 pub mod dpb;
 pub mod idct;

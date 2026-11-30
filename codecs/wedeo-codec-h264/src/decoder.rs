@@ -370,7 +370,7 @@ impl H264Decoder {
                     && let Ok(sps) = parse_sps_from_nal(sps_nal)
                 {
                     let id = sps.sps_id as usize;
-                    decoder.apply_sps(&sps);
+                    decoder.apply_sps(&sps)?;
                     decoder.sps_list[id] = Some(sps);
                 }
             }
@@ -388,7 +388,7 @@ impl H264Decoder {
                     NalUnitType::Sps => {
                         if let Ok(sps) = parse_sps(&nalu.data) {
                             let id = sps.sps_id as usize;
-                            decoder.apply_sps(&sps);
+                            decoder.apply_sps(&sps)?;
                             decoder.sps_list[id] = Some(sps);
                         }
                     }
@@ -517,7 +517,13 @@ impl H264Decoder {
     }
 
     /// Update decoder dimensions from an SPS.
-    fn apply_sps(&mut self, sps: &Sps) {
+    fn apply_sps(&mut self, sps: &Sps) -> Result<()> {
+        if sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+            return Err(Error::unsupported(
+                "h264",
+                "AVC sample layout changed outside the active decoder",
+            ));
+        }
         /// Maximum number of DPB MBs for a given level_idc.
         /// From H.264 Table A-1, matching FFmpeg h264_ps.c level_max_dpb_mbs.
         fn level_max_dpb_mbs(level_idc: u8) -> u32 {
@@ -581,6 +587,7 @@ impl H264Decoder {
                 self.reorder_depth = estimated;
             }
         }
+        Ok(())
     }
 
     /// Fill frame_num gap by creating dummy DPB entries.
@@ -710,7 +717,7 @@ impl H264Decoder {
             NalUnitType::Sps => {
                 let sps = parse_sps(&nalu.data)?;
                 let id = sps.sps_id as usize;
-                self.apply_sps(&sps);
+                self.apply_sps(&sps)?;
                 self.sps_list[id] = Some(sps);
             }
             NalUnitType::Pps => {
@@ -744,7 +751,7 @@ impl H264Decoder {
                     self.finish_current_frame();
 
                     // Refresh active stream metadata from the SPS referenced by this frame.
-                    self.apply_sps(&sps);
+                    self.apply_sps(&sps)?;
 
                     // Start new frame context
                     self.current_fdc =
@@ -2361,7 +2368,9 @@ impl Decoder for H264Decoder {
                             kind: HealthIssue::CorruptSyntax,
                             detail: "h264 nal decode error",
                         });
-                        if self.error_policy == ErrorPolicy::Strict {
+                        if self.error_policy == ErrorPolicy::Strict
+                            || e.kind == wedeo_core::error::ErrorKind::Unsupported
+                        {
                             return Err(e);
                         }
                     }
@@ -2484,6 +2493,9 @@ impl DecoderFactory for H264DecoderFactory {
     }
 
     fn open(&self, track: &TrackDescriptor, ctx: CodecContext) -> Result<Box<dyn Decoder>> {
+        if crate::deep::required(track)? {
+            return Ok(Box::new(crate::deep::Pictures::open(track)?));
+        }
         Ok(Box::new(H264Decoder::open(track, ctx)?))
     }
 }

@@ -817,7 +817,12 @@ impl Sps {
             self.pixel_layout(),
         );
         params.color = self.vui.color;
-        params.crop = self.crop;
+        // Extended profiles are emitted in their already-cropped display window.
+        params.crop = if self.chroma_format_idc != 1 || self.bit_depth_luma != 8 {
+            CropRect::ZERO
+        } else {
+            self.crop
+        };
         params.sar = if self.vui.sar.is_valid() {
             self.vui.sar
         } else {
@@ -1545,6 +1550,28 @@ impl H264AnnexBFramer {
         }
     }
 
+    /// A growing pipe buffer can be scanned more than once before it contains
+    /// a complete picture. Commit the discovered SPS only with the packet.
+    fn emit_picture(&mut self, end: usize, is_key: bool, new_sps: Option<Sps>) -> FrameStep {
+        let params = new_sps
+            .filter(|s| self.last_emitted_sps.as_ref() != Some(s))
+            .map(|s| {
+                let stream_params = Some(StreamParams::Video(s.to_video_stream_params()));
+                self.last_emitted_sps = Some(s);
+                FrameParams {
+                    duration: None,
+                    time_base: None,
+                    stream_params,
+                }
+            });
+        FrameStep::Emit {
+            range: 0..end,
+            consume: end,
+            is_key,
+            params,
+        }
+    }
+
     pub fn param_sets(&self) -> &ParamSetStore {
         &self.store
     }
@@ -1628,7 +1655,7 @@ impl ElementaryFramer for H264AnnexBFramer {
         let mut seen_vcl = false;
         let mut is_key = false;
         let mut prev_slice: Option<SliceHeaderPrefix> = None;
-        let mut updated_params: Option<StreamParams> = None;
+        let mut new_sps = None;
 
         // Walk complete NALs (those followed by a subsequent start code, or at EOF).
         let mut sc = Some((0usize, find_start_code(buf, 0).expect("checked").1));
@@ -1647,26 +1674,13 @@ impl ElementaryFramer for H264AnnexBFramer {
             {
                 let ntype = hdr.nal_unit_type;
                 if seen_vcl && ntype.starts_new_au_after_vcl() {
-                    return Ok(FrameStep::Emit {
-                        range: 0..sc_off,
-                        consume: sc_off,
-                        is_key,
-                        params: updated_params.map(|sp| FrameParams {
-                            duration: None,
-                            time_base: None,
-                            stream_params: Some(sp),
-                        }),
-                    });
+                    return Ok(self.emit_picture(sc_off, is_key, new_sps));
                 }
 
                 match ntype {
                     NalUnitType::Sps => {
-                        if let Ok(sps) = self.store.parse_sps_nal(nal)
-                            && self.last_emitted_sps.as_ref() != Some(sps)
-                        {
-                            updated_params =
-                                Some(StreamParams::Video(sps.to_video_stream_params()));
-                            self.last_emitted_sps = Some(sps.clone());
+                        if let Ok(sps) = self.store.parse_sps_nal(nal) {
+                            new_sps = Some(sps.clone());
                         }
                     }
                     NalUnitType::Pps => {
@@ -1679,16 +1693,7 @@ impl ElementaryFramer for H264AnnexBFramer {
                             if let Some(ref prev) = prev_slice
                                 && slice.is_new_picture_after(prev)
                             {
-                                return Ok(FrameStep::Emit {
-                                    range: 0..sc_off,
-                                    consume: sc_off,
-                                    is_key,
-                                    params: updated_params.map(|sp| FrameParams {
-                                        duration: None,
-                                        time_base: None,
-                                        stream_params: Some(sp),
-                                    }),
-                                });
+                                return Ok(self.emit_picture(sc_off, is_key, new_sps));
                             }
                             if t == NalUnitType::IdrSlice {
                                 is_key = true;
@@ -1710,16 +1715,7 @@ impl ElementaryFramer for H264AnnexBFramer {
         }
 
         if eof && !buf.is_empty() {
-            Ok(FrameStep::Emit {
-                range: 0..buf.len(),
-                consume: buf.len(),
-                is_key,
-                params: updated_params.map(|sp| FrameParams {
-                    duration: None,
-                    time_base: None,
-                    stream_params: Some(sp),
-                }),
-            })
+            Ok(self.emit_picture(buf.len(), is_key, new_sps))
         } else {
             Ok(FrameStep::NeedMore)
         }

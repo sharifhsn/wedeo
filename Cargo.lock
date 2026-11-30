@@ -2167,6 +2167,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
+
+[[package]]
 name = "rust_h265"
 version = "0.4.1"
 
@@ -2999,6 +3005,7 @@ name = "wedeo-codec-h264"
 version = "0.3.1"
 dependencies = [
  "divan",
+ "rust_h264",
  "wedeo-core",
  "wedeo-syntax",
 ]
