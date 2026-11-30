@@ -2352,6 +2352,11 @@ fn build_transcode_graph(
                 })
                 .unwrap_or_default(),
         )?;
+        demuxer = crate::input_clock::hevc::transcode_input(
+            demuxer,
+            req,
+            clock.and_then(|c| c.demux_options.probe),
+        )?;
         let selected = if let Some(layouts) = req
             .ffmpeg_input_layouts
             .as_ref()
@@ -2880,6 +2885,11 @@ fn build_transcode_graph(
 
                 let enc_pkt_contract = encoded_packet_contract(&out_fmt, out_codec_id, extradata);
 
+                let decoder = if src.format == "hevc" {
+                    crate::input_clock::hevc::PresentationClock::wrap(decoder, vp.avg_frame_rate)
+                } else {
+                    decoder
+                };
                 let n_dec = builder.add_decoder(
                     decoder,
                     in_pkt_contract,
@@ -2941,17 +2951,17 @@ fn build_transcode_graph(
                         range: output_option("color_range")
                             .or((out_codec_id == CodecId::Mjpeg).then_some("full"))
                             .map(str::to_owned),
-                        // Bare HEVC has no packet clock. FFmpeg assigns presentation
-                        // timestamps in decoded order from its VPS/SPS rate, or 25 fps.
+                        // Round presentation times to the output rate discovered
+                        // from the bounded elementary stream prefix.
                         elementary_clock: (in_track.codec_id == CodecId::Hevc
-                            && !in_track.time_base.is_valid())
-                        .then(|| {
-                            if vp.avg_frame_rate.is_valid() {
-                                vp.avg_frame_rate.invert()
-                            } else {
-                                Rational::new(1, 25)
-                            }
-                        }),
+                            && src.format == "hevc")
+                            .then(|| {
+                                if vp.avg_frame_rate.is_valid() {
+                                    vp.avg_frame_rate.invert()
+                                } else {
+                                    Rational::new(1, 25)
+                                }
+                            }),
                         strict: req.strict,
                     },
                 )?;

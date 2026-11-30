@@ -449,6 +449,12 @@ pub struct ReplayGain {
 /// Strictly typed side data attached to packets and decoded media units.
 #[derive(Debug, Clone)]
 pub enum SideData {
+    /// Active elementary picture cadence and bytes of the next access unit
+    /// needed to delimit this one. None for lookahead means delimited by EOF.
+    ElementaryPictureTiming {
+        rate: Option<Rational>,
+        lookahead: Option<u8>,
+    },
     /// Updated codec initialization data accompanying an encoded packet.
     NewExtradata(Buffer),
     /// Original ADTS transport frame for lossless packet copy. The coded AAC

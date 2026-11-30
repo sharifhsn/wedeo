@@ -1530,7 +1530,9 @@ impl Decoder {
 
     /// End the picture in progress, if any (it is finished as it is, with
     /// any CTBs no slice decoded filled mid-grey).
-    fn end_picture(&mut self) -> Result<Option<Frame>, DecodeError> {
+    /// Packetized callers may also use this at a known complete access-unit boundary.
+    /// References and delayed display pictures remain available to the next unit.
+    pub fn end_picture(&mut self) -> Result<Option<Frame>, DecodeError> {
         match self.current_picture.take() {
             Some(pic) => self.finish_picture(pic),
             None => Ok(None),

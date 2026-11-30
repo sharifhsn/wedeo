@@ -408,6 +408,8 @@ pub fn build(
             req.input_purpose(Some(&spec.clock)),
             spec.clock.demux_options.with_probe(auto_probe),
         )?;
+        let demux =
+            crate::input_clock::hevc::transcode_input(demux, req, spec.clock.demux_options.probe)?;
         let mut header = demux.header().clone();
         spec.layouts.apply_input(&mut header)?;
         headers.push(header);

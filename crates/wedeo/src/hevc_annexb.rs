@@ -84,32 +84,30 @@ impl Pictures {
             return Err(Error::unsupported("hevc", "layered stream"));
         }
         let mut tag = None;
-        if self.movie.is_some() {
-            if nal.nal_unit_type == rust_h265::NalUnitType::Sps {
-                Geometry::from_sps(&nal.rbsp)?;
+        if self.movie.is_some() && nal.nal_unit_type == rust_h265::NalUnitType::Sps {
+            Geometry::from_sps(&nal.rbsp)?;
+        }
+        if nal.nal_unit_type.is_vcl()
+            && nal
+                .rbsp
+                .first()
+                .ok_or_else(|| invalid("empty coded slice"))?
+                & 0x80
+                != 0
+        {
+            if *first_seen {
+                return Err(Error::unsupported(
+                    "hevc",
+                    "multiple pictures in one sample",
+                ));
             }
-            if nal.nal_unit_type.is_vcl()
-                && nal
-                    .rbsp
-                    .first()
-                    .ok_or_else(|| invalid("empty coded slice"))?
-                    & 0x80
-                    != 0
-            {
-                if *first_seen {
-                    return Err(Error::unsupported(
-                        "hevc",
-                        "multiple pictures in one sample",
-                    ));
-                }
-                *first_seen = true;
-                tag = Some(Arc::new(Clock {
-                    pts: packet.pts,
-                    dts: packet.dts,
-                    duration: packet.duration,
-                    flags: packet.flags,
-                }) as rust_h265::decoder::PictureTag);
-            }
+            *first_seen = true;
+            tag = Some(Arc::new(Clock {
+                pts: packet.pts,
+                dts: packet.dts,
+                duration: packet.duration,
+                flags: packet.flags,
+            }) as rust_h265::decoder::PictureTag);
         }
         if let Some(f) = self.inner.decode_tagged_nal(&nal, tag).map_err(invalid)? {
             self.ready.push_back(f);
@@ -160,18 +158,16 @@ impl Pictures {
         let mut frame = VideoFrame::from_planes(f.width, f.height, layout, planes);
         frame.color = self.color;
         frame.time_base = self.time_base;
-        if self.movie.is_some() {
-            let clock = f
-                .tag
-                .as_ref()
-                .and_then(|t| t.downcast_ref::<Clock>())
-                .ok_or_else(|| invalid("missing movie sample clock"))?;
-            frame.pts = clock.pts;
-            frame.pkt_dts = clock.dts;
-            frame.duration = clock.duration;
-            if clock.flags.contains(PacketFlags::KEY) {
-                frame.flags.insert(FrameFlags::KEY);
-            }
+        let clock = f
+            .tag
+            .as_ref()
+            .and_then(|t| t.downcast_ref::<Clock>())
+            .ok_or_else(|| invalid("missing picture clock"))?;
+        frame.pts = clock.pts;
+        frame.pkt_dts = clock.dts;
+        frame.duration = clock.duration;
+        if clock.flags.contains(PacketFlags::KEY) {
+            frame.flags.insert(FrameFlags::KEY);
         }
         Ok(MediaUnit::Video(frame))
     }
@@ -214,12 +210,6 @@ impl Decoder for Pictures {
                 bytes = tail;
             }
         } else {
-            if self.movie.is_none() && (p.pts.is_known() || p.dts.is_known()) {
-                return Err(Error::unsupported(
-                    "hevc",
-                    "expected untimed elementary packets",
-                ));
-            }
             let mut units = wedeo_syntax::hevc::iter_annexb_nals(p.data.data()).peekable();
             if units.peek().is_none() {
                 return Err(invalid("empty elementary access unit"));
@@ -227,6 +217,13 @@ impl Decoder for Pictures {
             for unit in units {
                 self.submit_nal(unit?.raw, p, &mut first_seen)?;
             }
+        }
+        if first_seen {
+            if let Some(frame) = self.inner.end_picture().map_err(invalid)? {
+                self.ready.push_back(frame);
+            }
+            self.ready
+                .extend(std::iter::from_fn(|| self.inner.next_output()));
         }
         Ok(SendStatus::Accepted)
     }

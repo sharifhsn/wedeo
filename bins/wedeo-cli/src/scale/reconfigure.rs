@@ -47,7 +47,6 @@ pub(super) struct CpuChain {
     input: VideoContract,
     output: VideoContract,
     reported: Vec<SwsOpList>,
-    display_index: i64,
     stages: Vec<Stage>,
     pool: Arc<BufferPool>,
 }
@@ -61,7 +60,6 @@ impl CpuChain {
             input,
             output,
             reported: program.ops,
-            display_index: 0,
             stages: program.stages,
             pool: BufferPool::new(),
         })
@@ -136,15 +134,9 @@ impl VideoFilter for CpuChain {
             self.rebuild(&frame)?;
         }
         if let Some(base) = self.request.elementary_clock {
-            if !frame.pts.is_known() && !frame.time_base.is_valid() {
-                frame.time_base = base;
-                frame.pts = Timestamp::new(self.display_index);
-                frame.duration = 1;
-            }
-            self.display_index = self
-                .display_index
-                .checked_add(1)
-                .ok_or_else(|| Error::invalid_data("video clock", "picture timestamp overflow"))?;
+            frame.pts = frame.pts.rescale(frame.time_base, base, Rounding::NearInf);
+            frame.duration = rescale_q(frame.duration, frame.time_base, base).max(1);
+            frame.time_base = base;
         }
         for stage in &mut self.stages {
             match stage {

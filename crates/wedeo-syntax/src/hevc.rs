@@ -339,60 +339,43 @@ pub fn iter_annexb_nals(data: &[u8]) -> impl Iterator<Item = Result<HevcAnnexBNa
 /// HEVC Annex B Access Unit framer implementing [`ElementaryFramer`], faithfully porting
 /// FFmpeg `n9.1` `hevc_find_frame_end` (`first_slice_segment_in_pic_flag` + NAL ordering).
 #[derive(Debug, Default)]
-pub struct HevcAnnexBFramer;
+pub struct HevcAnnexBFramer {
+    lookahead: Option<u8>,
+    #[cfg(feature = "hevc-sps")]
+    sets: timing::Parameters,
+}
+
+/// Clock used by the FFmpeg raw video demuxer. Packet timestamps remain unknown.
+pub const ELEMENTARY_TIME_BASE: wedeo_core::Rational = wedeo_core::Rational::new(1, 1_200_000);
+
+#[cfg(feature = "hevc-sps")]
+mod timing;
 
 impl HevcAnnexBFramer {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
-}
 
-fn access_unit_params(_unit: &[u8]) -> Option<crate::raw::FrameParams> {
-    #[cfg(feature = "hevc-sps")]
-    let mut vps_rate = [None; 16];
-    #[cfg(feature = "hevc-sps")]
-    for n in iter_annexb_nals(_unit) {
-        let n = n.ok()?;
-        if n.header.nal_unit_type.is_coded_slice() {
-            break;
-        }
-        if n.header.nal_unit_type == HevcNalUnitType::Vps
-            && n.header.nuh_layer_id == 0
-            && let Ok(nal) = oxideav_h265::hvcc::nal_unit_from_coded(n.raw)
-            && let Ok(vps) = oxideav_h265::vps::HevcVps::parse(&nal.rbsp)
-            && let Some(t) = vps.timing_info
-        {
-            vps_rate[usize::from(vps.vps_id)] = Some((t.time_scale, t.num_units_in_tick));
-        }
-        if n.header.nal_unit_type == HevcNalUnitType::Sps && n.header.nuh_layer_id == 0 {
-            let nal = oxideav_h265::hvcc::nal_unit_from_coded(n.raw).ok()?;
-            let sps = oxideav_h265::SeqParameterSet::parse(&nal.rbsp).ok()?;
-            let g = Geometry::from_parsed(&sps).ok()?;
-            let mut video = VideoStreamParams::new(g.width, g.height, g.layout);
-            let timing = vps_rate[usize::from(sps.vps_id)].or_else(|| {
-                let t = sps.vui_parameters.as_ref()?.timing_info.as_ref()?;
-                Some((t.time_scale, t.num_units_in_tick))
-            });
-            if let Some((scale, tick)) = timing.filter(|&(scale, tick)| scale > 0 && tick > 0) {
-                let (num, den, _) = wedeo_core::reduce(i64::from(scale), i64::from(tick), 1 << 30);
-                video.avg_frame_rate = wedeo_core::Rational::new(num, den);
-            }
-            fill_sps_color(&sps, &mut video.color);
-            return Some(crate::raw::FrameParams {
-                stream_params: Some(StreamParams::Video(video)),
-                ..Default::default()
-            });
+    fn params(&mut self, _unit: &[u8], lookahead: Option<u8>) -> crate::raw::FrameParams {
+        self.lookahead = lookahead;
+        #[cfg(feature = "hevc-sps")]
+        let (video, duration) = self.sets.access_unit(_unit);
+        #[cfg(not(feature = "hevc-sps"))]
+        let (video, duration) = (None, 48_000);
+        crate::raw::FrameParams {
+            stream_params: video.map(StreamParams::Video),
+            duration: Some(duration),
+            ..Default::default()
         }
     }
-    None
 }
 
 /// Read visible dimensions, precision and color signaling from an Annex B SPS.
-pub fn annexb_video_params(unit: &[u8]) -> Option<VideoStreamParams> {
-    match access_unit_params(unit)?.stream_params? {
-        StreamParams::Video(v) => Some(v),
-        _ => None,
-    }
+pub fn annexb_video_params(_unit: &[u8]) -> Option<VideoStreamParams> {
+    #[cfg(feature = "hevc-sps")]
+    return timing::Parameters::default().access_unit(_unit).0;
+    #[cfg(not(feature = "hevc-sps"))]
+    None
 }
 
 impl ElementaryFramer for HevcAnnexBFramer {
@@ -402,6 +385,10 @@ impl ElementaryFramer for HevcAnnexBFramer {
 
     fn codec_id(&self) -> CodecId {
         CodecId::Hevc
+    }
+
+    fn default_time_base(&self) -> wedeo_core::Rational {
+        ELEMENTARY_TIME_BASE
     }
 
     fn initial_params(&self) -> StreamParams {
@@ -477,7 +464,7 @@ impl ElementaryFramer for HevcAnnexBFramer {
                             range: 0..sc_off,
                             consume: sc_off,
                             is_key,
-                            params: access_unit_params(&buf[..sc_off]),
+                            params: Some(self.params(&buf[..sc_off], Some(sc_len as u8 + 3))),
                         });
                     }
                 } else if nut.is_coded_slice() {
@@ -489,7 +476,7 @@ impl ElementaryFramer for HevcAnnexBFramer {
                                 range: 0..sc_off,
                                 consume: sc_off,
                                 is_key,
-                                params: access_unit_params(&buf[..sc_off]),
+                                params: Some(self.params(&buf[..sc_off], Some(sc_len as u8 + 3))),
                             });
                         }
                         frame_start_found = true;
@@ -508,14 +495,39 @@ impl ElementaryFramer for HevcAnnexBFramer {
                 range: 0..buf.len(),
                 consume: buf.len(),
                 is_key,
-                params: access_unit_params(buf),
+                params: Some(self.params(buf, None)),
             })
         } else {
             Ok(FrameStep::NeedMore)
         }
     }
 
-    fn reset(&mut self) {}
+    fn packet(
+        &self,
+        frame: &[u8],
+        range: std::ops::Range<usize>,
+        tb: wedeo_core::Rational,
+    ) -> wedeo_core::Packet {
+        let mut p = wedeo_core::Packet::new(
+            wedeo_core::Buffer::from_slice(&frame[range]),
+            wedeo_core::TrackId(0),
+            tb,
+        );
+        #[cfg(feature = "hevc-sps")]
+        let rate = self.sets.rate.is_valid().then_some(self.sets.rate);
+        #[cfg(not(feature = "hevc-sps"))]
+        let rate = None;
+        p.side_data
+            .push(wedeo_core::SideData::ElementaryPictureTiming {
+                rate,
+                lookahead: self.lookahead,
+            });
+        p
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// One NAL unit array entry inside an ISO/IEC 14496-15 `hvcC` record.

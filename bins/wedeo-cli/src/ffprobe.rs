@@ -368,6 +368,14 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
             ..Default::default()
         },
     )?;
+    demux = crate::input_clock::hevc::probe_rate(
+        demux,
+        wedeo::core::ProbeLimits {
+            bytes: info.max_bytes,
+            duration_us: i64::try_from(info.max_us).unwrap_or(i64::MAX),
+        },
+        Some(info.max_packets),
+    )?;
     let header = demux.header().clone();
     let extent = file_size(&path);
     let demux_rate = rate.or_else(|| {

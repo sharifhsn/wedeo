@@ -28,7 +28,7 @@ impl DecoderFactory for Factory {
             .params
             .video()
             .ok_or_else(|| invalid("missing video parameters"))?;
-        if v.extradata.is_empty() && track.time_base.num == 0 {
+        if v.extradata.is_empty() {
             if matches!(
                 v.layout.subsampling,
                 Subsampling::Cs400 | Subsampling::Cs422

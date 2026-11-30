@@ -73,7 +73,14 @@ pub(super) fn metadata_json(
                     JsonValue::Str(format!("0x{:04x}", u32::from_le_bytes(tag))),
                 ));
             }
-            if let Some(ref fps) = t.avg_frame_rate {
+            if rep.format_name == "hevc" {
+                let fallback = clock.output.invert().to_string();
+                obj.push((
+                    "r_frame_rate".into(),
+                    JsonValue::Str(t.avg_frame_rate.clone().unwrap_or(fallback)),
+                ));
+                obj.push(("avg_frame_rate".into(), JsonValue::Str("25/1".into())));
+            } else if let Some(ref fps) = t.avg_frame_rate {
                 if rep.format_name != "gif" {
                     obj.push((
                         "r_frame_rate".into(),
