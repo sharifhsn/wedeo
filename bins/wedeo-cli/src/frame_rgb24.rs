@@ -26,12 +26,53 @@ fn image_error(err: image::ImageError) -> Error {
 /// Decode only the first displayed picture. PNG's strict single-picture RGBA
 /// contract remains available separately through frame-rgba8.
 fn still_picture(
+    reg: &Registry,
     path: &str,
+    wide: Option<bool>,
     hint: Option<ImageFormat>,
     reduce: u32,
 ) -> Result<Option<DynamicImage>> {
-    let file = File::open(path).map_err(|e| Error::io(NAME, &e))?;
-    let length = file.metadata().map_err(|e| Error::io(NAME, &e))?.len();
+    if matches!(path, "-" | "pipe:0") {
+        let mut bytes = Vec::new();
+        io::stdin()
+            .lock()
+            .take(MAX_ENCODED_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| Error::io(NAME, &e))?;
+        let length = bytes.len() as u64;
+        if hint.is_none() && wedeo::formats::mp4::demuxer::is_heif_still(&bytes) {
+            return heif_picture(
+                reg,
+                Box::new(wedeo::core::MemorySource::new(bytes)),
+                length,
+                reduce,
+                wide,
+            )
+            .map(Some);
+        }
+        return decode_still(io::Cursor::new(bytes), length, hint, None, reduce);
+    }
+    let mut file = BufReader::new(File::open(path).map_err(|e| Error::io(NAME, &e))?);
+    let length = file
+        .get_ref()
+        .metadata()
+        .map_err(|e| Error::io(NAME, &e))?
+        .len();
+    if hint.is_none()
+        && wedeo::formats::mp4::demuxer::is_heif_still(
+            file.fill_buf().map_err(|e| Error::io(NAME, &e))?,
+        )
+    {
+        file.rewind().map_err(|e| Error::io(NAME, &e))?;
+        return heif_picture(
+            reg,
+            Box::new(wedeo::core::FileSource::from_file(file.into_inner())),
+            length,
+            reduce,
+            wide,
+        )
+        .map(Some);
+    }
     let from_name = || {
         std::path::Path::new(path)
             .extension()
@@ -214,7 +255,60 @@ fn bmp_alpha(file: &mut (impl Read + Seek), image: DynamicImage) -> io::Result<D
     Ok(DynamicImage::ImageRgba8(rgba))
 }
 
-pub(crate) fn convert(args: &[String]) -> Result<()> {
+fn heif_picture(
+    reg: &Registry,
+    source: Box<dyn wedeo::core::ByteSource>,
+    length: u64,
+    reduce: u32,
+    wide: Option<bool>,
+) -> Result<DynamicImage> {
+    if reduce != 0 {
+        return Err(Error::invalid_argument(
+            NAME,
+            "--reduce requires JPEG 2000 input",
+        ));
+    }
+    if length > MAX_ENCODED_BYTES {
+        return Err(Error::invalid_data(NAME, "encoded image exceeds 256 MiB"));
+    }
+    let mut reader = VideoReader::from_source(reg, source, ErrorPolicy::Strict)?;
+    dimensions(reader.params().width, reader.params().height)?;
+    let frame = reader
+        .next_frame()?
+        .ok_or_else(|| Error::invalid_data(NAME, "missing coded image"))?;
+    let wide = wide.unwrap_or(frame.layout.depth.bits() > 8);
+    let layout = if wide {
+        PixelLayout::RGBA64LE
+    } else {
+        PixelLayout::RGBA8
+    };
+    let image = crate::scale::convert_still(frame, reader.params(), layout)?;
+    let (w, h) = (image.width, image.height);
+    let plane = image
+        .planes()
+        .and_then(|p| p.first())
+        .ok_or_else(|| Error::internal(NAME, "missing packed image plane"))?;
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * (if wide { 8 } else { 4 }));
+    for y in 0..h as usize {
+        pixels.extend_from_slice(
+            plane
+                .row(y)
+                .ok_or_else(|| Error::invalid_data(NAME, "incomplete image row"))?,
+        );
+    }
+    if wide {
+        let samples = pixels
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        image::ImageBuffer::from_raw(w, h, samples).map(DynamicImage::ImageRgba16)
+    } else {
+        image::ImageBuffer::from_raw(w, h, pixels).map(DynamicImage::ImageRgba8)
+    }
+    .ok_or_else(|| Error::invalid_data(NAME, "invalid image dimensions"))
+}
+
+pub(crate) fn convert(reg: &Registry, args: &[String]) -> Result<()> {
     const USAGE: &str = "Usage: wedeo frame-image [--from tga | --reduce LEVELS] --to <bmp|gif|jpeg|jp2|j2k|pam|png|qoi|tga|tiff|webp|rgba8|rgba64le> <file|pipe:0>\nWrites the first oriented picture to stdout. JP2, J2K, PNG, TIFF and PAM preserve 16-bit integer samples.";
     if matches!(args, [help] if matches!(help.as_str(), "-h" | "--help")) {
         println!("{USAGE}");
@@ -256,19 +350,13 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
         "jp2" | "j2k" | "rgba8" | "rgba64le" => None,
         _ => return Err(Error::invalid_argument("frame-image", USAGE)),
     };
-    let image = if matches!(path.as_str(), "-" | "pipe:0") {
-        let mut bytes = Vec::new();
-        io::stdin()
-            .lock()
-            .take(MAX_ENCODED_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|e| Error::io("frame-image", &e))?;
-        let len = bytes.len() as u64;
-        decode_still(io::Cursor::new(bytes), len, hint, None, reduce)?
-    } else {
-        still_picture(path, hint, reduce)?
-    }
-    .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
+    let wide = match format.as_str() {
+        "rgba8" | "jpeg" | "webp" | "gif" | "bmp" | "qoi" | "tga" => Some(false),
+        "rgba64le" => Some(true),
+        _ => None,
+    };
+    let image = still_picture(reg, path, wide, hint, reduce)?
+        .ok_or_else(|| Error::unsupported("frame-image", "unrecognized still-image format"))?;
     if matches!(format.as_str(), "jp2" | "j2k") {
         let encoded = jpeg2000::encode(&image, format == "jp2")?;
         return io::stdout()
@@ -351,7 +439,7 @@ pub(crate) fn convert(args: &[String]) -> Result<()> {
 }
 
 fn first_picture(reg: &Registry, path: &str) -> Result<RgbImage> {
-    if let Some(image) = still_picture(path, None, 0)? {
+    if let Some(image) = still_picture(reg, path, Some(false), None, 0)? {
         return Ok(image.into_rgb8());
     }
 

@@ -865,6 +865,8 @@ impl AudioGapless {
 #[derive(Debug, Clone)]
 pub struct TrackDescriptor {
     pub id: TrackId,
+    /// Identifier in the source container, independent of the routing index.
+    pub container_id: Option<u32>,
     pub codec_id: CodecId,
     pub codec_tag: u32,
     pub time_base: Rational,
@@ -960,6 +962,7 @@ impl TrackDescriptor {
     pub fn new(id: TrackId, codec_id: CodecId, time_base: Rational, params: StreamParams) -> Self {
         Self {
             id,
+            container_id: None,
             codec_id,
             codec_tag: 0,
             time_base,
@@ -983,6 +986,8 @@ impl TrackDescriptor {
 /// Top-level container metadata, tracks, chapters, and attachments.
 #[derive(Debug, Clone)]
 pub struct ContainerHeader {
+    /// Primary coded still image when the file contains multiple items.
+    pub primary_image: Option<TrackId>,
     pub format_name: &'static str,
     pub tracks: Vec<TrackDescriptor>,
     pub chapters: Vec<Chapter>,
@@ -1018,6 +1023,7 @@ impl ContainerHeader {
     pub fn new(format_name: &'static str) -> Self {
         Self {
             format_name,
+            primary_image: None,
             tracks: Vec::new(),
             chapters: Vec::new(),
             attachments: Vec::new(),

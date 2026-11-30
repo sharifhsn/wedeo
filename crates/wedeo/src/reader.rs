@@ -237,7 +237,11 @@ impl TrackReader {
             .header()
             .tracks
             .iter()
-            .find(|t| t.params.media_type() == media_type)
+            .find(|t| {
+                t.params.media_type() == media_type
+                    && (media_type != MediaType::Video
+                        || demuxer.header().primary_image.is_none_or(|id| id == t.id))
+            })
             .cloned()
             .ok_or_else(|| {
                 Error::not_found(

@@ -977,6 +977,76 @@ impl CompiledSws for CpuCompiledSws {
             return Ok(src.clone());
         }
 
+        // Orthogonal transforms of symmetric planar pixels need no interpolation.
+        // Preserve the original samples, including high-depth low bits.
+        if !self.display_tx.is_identity()
+            && self.read_layout == self.write_layout
+            && self.read_layout.packing == PlanePacking::Planar
+            && matches!(
+                self.ops.ops.as_slice(),
+                [SwsOp::Read { .. }, SwsOp::Write(_)]
+            )
+        {
+            let (cw, ch) = self.read_crop.display_size(src.width, src.height);
+            let (w, h) = self.display_tx.output_dims(cw, ch);
+            let sub = src.layout.subsampling;
+            if (w, h) == (self.ops.dst.width, self.ops.dst.height)
+                && (!self.display_tx.swaps_axes()
+                    || matches!(
+                        sub,
+                        Subsampling::Cs400 | Subsampling::Cs444 | Subsampling::Cs420
+                    ))
+            {
+                let planes = src
+                    .planes()
+                    .ok_or_else(|| Error::invalid_data("orientation", "missing source planes"))?;
+                let mut dest = self.alloc_dst_planes(dst_pool)?;
+                let unit = src.layout.depth.bytes_per_sample();
+                for (i, dst) in dest.iter_mut().enumerate() {
+                    let plane = planes.get(i).ok_or_else(|| {
+                        Error::invalid_data("orientation", "missing source plane")
+                    })?;
+                    let (left, top) = src
+                        .layout
+                        .plane_dims(self.read_crop.left, self.read_crop.top, i)
+                        .unwrap();
+                    let (bytes, rows) = src.layout.plane_dims(cw, ch, i).unwrap();
+                    if left + bytes > plane.width_bytes || top + rows > plane.height {
+                        return Err(Error::invalid_data(
+                            "orientation",
+                            "crop exceeds source plane",
+                        ));
+                    }
+                    let source_width = (bytes / unit) as u32;
+                    for y in 0..dst.height {
+                        let row = dst.row_mut(y).ok_or_else(|| {
+                            Error::invalid_data("orientation", "invalid destination row")
+                        })?;
+                        for (x, pixel) in row.chunks_exact_mut(unit).enumerate() {
+                            let (sx, sy) = self.display_tx.map_to_src(
+                                x as u32,
+                                y as u32,
+                                source_width,
+                                rows as u32,
+                            );
+                            let at = left + sx as usize * unit;
+                            let sample = plane
+                                .row(top + sy as usize)
+                                .and_then(|r| r.get(at..at + unit))
+                                .ok_or_else(|| {
+                                    Error::invalid_data("orientation", "invalid source plane")
+                                })?;
+                            pixel.copy_from_slice(sample);
+                        }
+                    }
+                }
+                let mut out = VideoFrame::from_planes(w, h, src.layout, dest);
+                self.ops
+                    .populate_output_metadata(src, &mut out, self.display_tx);
+                return Ok(out);
+            }
+        }
+
         if self.read_crop != CropRect::ZERO
             && self.read_layout == self.write_layout
             && self.read_layout.packing == PlanePacking::Planar

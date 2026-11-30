@@ -25,6 +25,8 @@ use audio_sequence::AudioSequence;
 mod copy_seek;
 #[path = "gapless.rs"]
 pub(super) mod gapless;
+#[path = "heif.rs"]
+mod heif;
 
 use crate::boxes::{self, ElstEntry, StsdEntry, Trex};
 
@@ -219,6 +221,7 @@ fn apply_audio_edit(
 // ---------------------------------------------------------------------------
 
 struct TrackParseState {
+    title: Option<String>,
     track_id: u32,
     handler_type: [u8; 4],
     timescale: u32,
@@ -286,6 +289,7 @@ fn audio_chunk_index(t: &TrackParseState, frames: u32, bytes: u32) -> Result<Vec
 impl TrackParseState {
     fn new() -> Self {
         Self {
+            title: None,
             track_id: 0,
             handler_type: [0; 4],
             timescale: 0,
@@ -435,6 +439,7 @@ impl Mp4Demuxer {
         let mut trex_defaults: Vec<Trex> = Vec::new();
         let mut is_fragmented = false;
         let mut found_moov = false;
+        let mut still_brand = false;
         let mut has_movie_header = false;
         let mut parsed_metadata = Metadata::new();
         let mut parsed_chapters: Vec<Chapter> = Vec::new();
@@ -452,6 +457,24 @@ impl Mp4Demuxer {
                 box_start.saturating_add(hdr.size).min(file_limit)
             };
 
+            if &hdr.box_type == b"ftyp" && box_end.saturating_sub(io.tell()) <= 4096 {
+                let n = box_end.saturating_sub(io.tell()) as usize;
+                let brands = boxes::read_bytes_vec(&mut io, n)?;
+                still_brand = heif::still_brand(&brands);
+                if still_brand && !io.is_seekable() {
+                    io = crate::replay_source::enable(io)?;
+                }
+            }
+            if still_brand && &hdr.box_type == b"meta" {
+                let start = io.tell();
+                let len = box_end.saturating_sub(start);
+                if len > 16 * 1024 * 1024 {
+                    return Err(Error::invalid_data("heif", "oversized item metadata"));
+                }
+                let data = boxes::read_bytes_vec(&mut io, len as usize)?;
+                track_states = heif::tracks(&data, start, file_limit)?;
+                break;
+            }
             if &hdr.box_type == b"moov" {
                 found_moov = true;
                 has_movie_header = parse_moov(
@@ -487,7 +510,7 @@ impl Mp4Demuxer {
             }
         }
 
-        if !found_moov {
+        if !found_moov && track_states.is_empty() {
             return Err(Error::invalid_data("mp4/demuxer", "missing moov box"));
         }
 
@@ -750,6 +773,13 @@ impl Mp4Demuxer {
 
             let mut desc = TrackDescriptor::new(track_id, codec_id, time_base, params);
             desc.codec_tag = u32::from_be_bytes(stsd.fourcc);
+            desc.container_id = Some(mp4_track_id);
+            if let Some(name) = &tps.title {
+                desc.metadata.set("title", name);
+            }
+            if still_brand && !found_moov && tps.disposition.contains(TrackDisposition::DEFAULT) {
+                header.primary_image = Some(track_id);
+            }
             desc.duration = if tps.duration > 0 {
                 tps.duration as i64
             } else if movie_timescale > 0 && tps.tkhd_duration > 0 {
@@ -839,15 +869,15 @@ impl Mp4Demuxer {
                     && !samples.is_empty()
                     && samples.len() + 1 == stored_count
             });
-            let probe_coded_params =
-                matches!(desc.codec_id, CodecId::Prores | CodecId::Mp2 | CodecId::Mp3)
-                    || desc.codec_id == CodecId::Jpeg2000
-                    || cfg!(feature = "mjpeg") && desc.codec_id == CodecId::Mjpeg
-                    || desc.codec_id == CodecId::Aac
-                        && desc
-                            .params
-                            .audio()
-                            .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
+            let probe_coded_params = still_brand && desc.codec_id == CodecId::Av1
+                || matches!(desc.codec_id, CodecId::Prores | CodecId::Mp2 | CodecId::Mp3)
+                || desc.codec_id == CodecId::Jpeg2000
+                || cfg!(feature = "mjpeg") && desc.codec_id == CodecId::Mjpeg
+                || desc.codec_id == CodecId::Aac
+                    && desc
+                        .params
+                        .audio()
+                        .is_some_and(wedeo_syntax::aac::may_have_implicit_sbr);
             let audio_edit_end = if !is_fragmented
                 && matches!(desc.codec_id, CodecId::Aac | CodecId::Mp3 | CodecId::Mp2)
             {
@@ -1009,12 +1039,15 @@ impl Mp4Demuxer {
                     && (first.size <= 65536
                         || matches!(
                             desc.codec_id,
-                            CodecId::Jpeg2000 | CodecId::Mjpeg | CodecId::Prores
+                            CodecId::Jpeg2000 | CodecId::Mjpeg | CodecId::Prores | CodecId::Av1
                         ))
                 {
                     let bytes = if desc.codec_id == CodecId::Prores {
                         first.size.min(28)
-                    } else if matches!(desc.codec_id, CodecId::Jpeg2000 | CodecId::Mjpeg) {
+                    } else if matches!(
+                        desc.codec_id,
+                        CodecId::Jpeg2000 | CodecId::Mjpeg | CodecId::Av1
+                    ) {
                         first.size.min(1024 * 1024)
                     } else {
                         first.size
@@ -2041,6 +2074,21 @@ fn map_video_codec(fourcc: &[u8; 4], object_type: Option<u8>) -> Option<CodecId>
 // both Layer II and III. The access unit carries the actual layer and layout.
 fn refine_coded_params(desc: &mut TrackDescriptor, data: &[u8]) -> Result<()> {
     if let StreamParams::Video(v) = &mut desc.params {
+        if desc.codec_id == CodecId::Av1 {
+            for obu in wedeo_syntax::av1::iter_obus(data) {
+                let Ok(obu) = obu else { break };
+                if obu.header.obu_type == wedeo_syntax::av1::ObuType::SequenceHeader {
+                    let seq = wedeo_syntax::av1::parse_sequence_header(obu.payload)?;
+                    v.layout = seq.pixel_layout();
+                    if v.color == ColorDesc::UNSPECIFIED {
+                        v.color = seq.color;
+                    } else {
+                        v.color.chroma_location = seq.color.chroma_location;
+                    }
+                    break;
+                }
+            }
+        }
         if desc.codec_id == CodecId::Jpeg2000 {
             wedeo_syntax::jpeg2000::refine(v, data);
         }
@@ -2651,6 +2699,15 @@ fn parse_stbl(io: &mut BufByteSource, end_pos: u64, tps: &mut TrackParseState) -
 // ---------------------------------------------------------------------------
 
 /// Probe score for ISOBMFF/MP4/MOV/M4A (`90..=100` on `ftyp`, `0` on non-MP4).
+/// Recognize a complete still-image major/compatible brand list in a probe prefix.
+pub fn is_heif_still(head: &[u8]) -> bool {
+    if head.get(4..8) != Some(b"ftyp") {
+        return false;
+    }
+    let size = u32::from_be_bytes(head[..4].try_into().unwrap()) as usize;
+    head.get(8..size).is_some_and(heif::still_brand)
+}
+
 pub fn probe_mp4(head: &[u8], _ext: Option<&str>) -> u8 {
     if head.len() < 8 {
         return 0;

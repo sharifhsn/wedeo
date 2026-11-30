@@ -4964,6 +4964,14 @@ fn transcode_tracks(
         }
         match kind {
             MediaType::Video if !req.no_video => {
+                if automatic
+                    && (req.ffmpeg_input_clock.is_some() || !req.preserve_all)
+                    && in_hdr
+                        .primary_image
+                        .is_some_and(|id| id != in_hdr.tracks[i].id)
+                {
+                    return false;
+                }
                 req.preserve_all || !std::mem::replace(&mut seen_video, true)
             }
             // Physical graph ports have already honored output -an. Mapped

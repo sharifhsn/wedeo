@@ -71,6 +71,7 @@ impl CpuChain {
         v.color = frame.color;
         v.crop = frame.crop;
         v.sar = frame.sar;
+        v.display_matrix = Some(self.input.display_matrix);
         let mut input = VideoContract::new(v.width, v.height, v.layout)
             .with_color(v.color)
             .with_crop(v.crop);

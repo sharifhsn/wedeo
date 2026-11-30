@@ -794,7 +794,7 @@ fn aperture_edges(coded: u16, n: i32, d: i32, offset: i32, offset_d: i32) -> Opt
 }
 
 impl StsdEntry {
-    fn empty(fourcc: [u8; 4]) -> Self {
+    pub(super) fn empty(fourcc: [u8; 4]) -> Self {
         Self {
             fourcc,
             width: 0,
@@ -909,85 +909,7 @@ fn parse_visual_sample_entry(
         };
         let sub_payload = sub_end.saturating_sub(io.tell());
 
-        match &sub.box_type {
-            b"avcC" | b"hvcC" | b"vpcC" => {
-                entry.extradata = read_bytes_vec(io, sub_payload as usize)?;
-            }
-            b"av1C" => {
-                let raw_av1c = read_bytes_vec(io, sub_payload as usize)?;
-                // Extract configOBUs if non-empty (so rav1d receives raw OBUs directly),
-                // otherwise keep the 4-byte av1C record so remuxing preserves config.
-                if raw_av1c.len() > 4 {
-                    entry.extradata = raw_av1c[4..].to_vec();
-                } else {
-                    entry.extradata = raw_av1c;
-                }
-            }
-            b"esds" => {
-                let (asc, avg_br, obj_type) = parse_esds_full(io, sub_payload)?;
-                entry.extradata = asc;
-                if avg_br > 0 {
-                    entry.avg_bitrate = i64::from(avg_br);
-                }
-                entry.esds_object_type = obj_type;
-            }
-            b"colr" => {
-                if let Some(colr) = parse_colr(io, sub_payload)? {
-                    match colr {
-                        Colr::Nclx(c) => entry.color = Some(c),
-                        Colr::IccProfile(icc) => {
-                            entry
-                                .side_data
-                                .push(SideData::IccProfile(Buffer::from_slice(&icc)));
-                        }
-                    }
-                }
-            }
-            b"clap" if sub_payload >= 32 => {
-                let mut parts = [0i32; 8];
-                for value in &mut parts {
-                    *value = io.read_u32be().map_err(|e| Error::io("mov/clap", &e))? as i32;
-                }
-                if let Some((left, right)) =
-                    aperture_edges(entry.width, parts[0], parts[1], parts[4], parts[5])
-                    && let Some((top, bottom)) =
-                        aperture_edges(entry.height, parts[2], parts[3], parts[6], parts[7])
-                {
-                    entry.crop = wedeo_core::CropRect {
-                        left,
-                        right,
-                        top,
-                        bottom,
-                    };
-                }
-            }
-            b"pasp" if sub_payload >= 8 => {
-                let pasp = parse_pasp(io)?;
-                entry.sar = pasp.to_sar();
-            }
-            b"mdcv" if sub_payload >= 24 => {
-                if let Ok(mdcv) = parse_mdcv(io) {
-                    entry.side_data.push(SideData::MasteringDisplay(mdcv));
-                }
-            }
-            b"clli" if sub_payload >= 4 => {
-                if let Ok((max_cll, max_fall)) = parse_clli(io) {
-                    entry
-                        .side_data
-                        .push(SideData::ContentLightLevel { max_cll, max_fall });
-                }
-            }
-            b"btrt" if sub_payload >= 12 => {
-                let _buf_size = io.read_u32be();
-                let _max_br = io.read_u32be();
-                if let Ok(avg_br) = io.read_u32be()
-                    && avg_br > 0
-                {
-                    entry.avg_bitrate = i64::from(avg_br);
-                }
-            }
-            _ => {}
-        }
+        apply_video_property(&mut entry, &sub.box_type, io, sub_payload)?;
 
         let cur = io.tell();
         if cur < sub_end {
@@ -1002,6 +924,94 @@ fn parse_visual_sample_entry(
             .map_err(|e| Error::io("mp4/stsd_video", &e))?;
     }
     Ok(entry)
+}
+
+pub(super) fn apply_video_property(
+    entry: &mut StsdEntry,
+    kind: &[u8; 4],
+    io: &mut BufByteSource,
+    sub_payload: u64,
+) -> Result<()> {
+    match kind {
+        b"avcC" | b"hvcC" | b"vpcC" => {
+            entry.extradata = read_bytes_vec(io, sub_payload as usize)?;
+        }
+        b"av1C" => {
+            let raw_av1c = read_bytes_vec(io, sub_payload as usize)?;
+            // Extract configOBUs if non-empty (so rav1d receives raw OBUs directly),
+            // otherwise keep the 4-byte av1C record so remuxing preserves config.
+            if raw_av1c.len() > 4 {
+                entry.extradata = raw_av1c[4..].to_vec();
+            } else {
+                entry.extradata = raw_av1c;
+            }
+        }
+        b"esds" => {
+            let (asc, avg_br, obj_type) = parse_esds_full(io, sub_payload)?;
+            entry.extradata = asc;
+            if avg_br > 0 {
+                entry.avg_bitrate = i64::from(avg_br);
+            }
+            entry.esds_object_type = obj_type;
+        }
+        b"colr" => {
+            if let Some(colr) = parse_colr(io, sub_payload)? {
+                match colr {
+                    Colr::Nclx(c) => entry.color = Some(c),
+                    Colr::IccProfile(icc) => {
+                        entry
+                            .side_data
+                            .push(SideData::IccProfile(Buffer::from_slice(&icc)));
+                    }
+                }
+            }
+        }
+        b"clap" if sub_payload >= 32 => {
+            let mut parts = [0i32; 8];
+            for value in &mut parts {
+                *value = io.read_u32be().map_err(|e| Error::io("mov/clap", &e))? as i32;
+            }
+            if let Some((left, right)) =
+                aperture_edges(entry.width, parts[0], parts[1], parts[4], parts[5])
+                && let Some((top, bottom)) =
+                    aperture_edges(entry.height, parts[2], parts[3], parts[6], parts[7])
+            {
+                entry.crop = wedeo_core::CropRect {
+                    left,
+                    right,
+                    top,
+                    bottom,
+                };
+            }
+        }
+        b"pasp" if sub_payload >= 8 => {
+            let pasp = parse_pasp(io)?;
+            entry.sar = pasp.to_sar();
+        }
+        b"mdcv" if sub_payload >= 24 => {
+            if let Ok(mdcv) = parse_mdcv(io) {
+                entry.side_data.push(SideData::MasteringDisplay(mdcv));
+            }
+        }
+        b"clli" if sub_payload >= 4 => {
+            if let Ok((max_cll, max_fall)) = parse_clli(io) {
+                entry
+                    .side_data
+                    .push(SideData::ContentLightLevel { max_cll, max_fall });
+            }
+        }
+        b"btrt" if sub_payload >= 12 => {
+            let _buf_size = io.read_u32be();
+            let _max_br = io.read_u32be();
+            if let Ok(avg_br) = io.read_u32be()
+                && avg_br > 0
+            {
+                entry.avg_bitrate = i64::from(avg_br);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn parse_audio_sample_entry(

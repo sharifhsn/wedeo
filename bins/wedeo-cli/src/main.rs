@@ -85,7 +85,7 @@ fn dispatch(args: &[String]) -> Result<()> {
         "inspect" => cmd_inspect(&reg, rest),
         #[cfg(feature = "codec-trials")]
         "codec-trial" => codec_trial::run(&reg, rest),
-        "frame-image" => frame_rgb24::convert(rest),
+        "frame-image" => frame_rgb24::convert(&reg, rest),
         "frame-png" => frame_png::run(rest),
         "frame-rgba8" => frame_rgb24::rgba8(&reg, rest),
         "frame-rgb24" => frame_rgb24::run(&reg, rest),

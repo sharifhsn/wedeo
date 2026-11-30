@@ -120,6 +120,29 @@ pub(crate) fn steps(
         video.color.range
     };
     let mut current_range = source_range;
+    if let Some(matrix) = video.display_matrix {
+        let transform = wedeo::video_ops::DisplayTransform::from_matrix(&matrix)?;
+        if !transform.is_identity() {
+            geometry = transform.output_dims(geometry.0, geometry.1);
+            if transform.swaps_axes() && sar.is_valid() {
+                sar = sar.invert();
+            }
+            steps.push(Step {
+                interl: 0,
+                field: None,
+                size: geometry,
+                layout: current,
+                flags: defaults,
+                sar,
+                input_location: loc,
+                output_location: loc,
+                input_range: current_range,
+                output_range: current_range,
+                input_matrix: current_matrix,
+                output_matrix: current_matrix,
+            });
+        }
+    }
     if let Some(expr) = expr {
         // Commas inside function arguments belong to the dimension expression.
         let expr = expr.replace("\\,", ",");
@@ -640,6 +663,34 @@ impl wedeo::graph::VideoFilter for FieldMode {
 
 mod reconfigure;
 pub(crate) use reconfigure::Request;
+
+pub(crate) fn convert_still(
+    frame: VideoFrame,
+    video: &VideoStreamParams,
+    output: PixelLayout,
+) -> Result<VideoFrame> {
+    use wedeo::graph::VideoFilter;
+    let input = VideoContract::new(frame.width, frame.height, frame.layout)
+        .with_color(video.color)
+        .with_crop(video.crop)
+        .with_display_matrix(video.display_matrix.unwrap_or(IDENTITY_DISPLAY_MATRIX));
+    let plan = steps(None, None, None, video, Some(output), None)?;
+    let mut chain = reconfigure::CpuChain::new(
+        input,
+        &plan,
+        Request {
+            expression: None,
+            size: None,
+            flags: None,
+            range: None,
+            strict: false,
+            elementary_clock: None,
+        },
+    )?;
+    chain
+        .process(frame, &BufferPool::new())?
+        .ok_or_else(|| bad("still image produced no output"))
+}
 
 type Operation = (
     VideoContract,

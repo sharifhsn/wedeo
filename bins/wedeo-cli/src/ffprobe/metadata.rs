@@ -31,6 +31,9 @@ pub(super) fn metadata_json(
                 ("codec_type".into(), JsonValue::Str(t.media_type.clone())),
                 ("time_base".into(), JsonValue::Str(clock.output.to_string())),
             ];
+            if let Some(id) = clock.container_id {
+                obj.push(("id".into(), JsonValue::Str(format!("0x{id:x}"))));
+            }
             if rep.format_name == "mpeg" {
                 obj.push(("id".into(), JsonValue::Str(format!("0x{:x}", t.id))));
             }
@@ -47,7 +50,7 @@ pub(super) fn metadata_json(
             if let Some(ref pix) = t.pixel_layout {
                 obj.push(("pix_fmt".into(), JsonValue::Str(pix.clone())));
             }
-            let tag = clock.avi_tag.or_else(|| {
+            let tag = clock.fourcc.or_else(|| {
                 (t.codec == "rawvideo").then(|| {
                     t.pixel_layout
                         .as_ref()

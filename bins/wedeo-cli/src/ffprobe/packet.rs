@@ -4,7 +4,8 @@ use wedeo::core::*;
 use wedeo::formats::wav::raw_pcm::RawPcm;
 
 pub(super) struct ProbeClock {
-    pub(super) avi_tag: Option<[u8; 4]>,
+    pub(super) container_id: Option<u32>,
+    pub(super) fourcc: Option<[u8; 4]>,
     pub(super) output: Rational,
     pub(super) ps_rate: Option<Rational>,
     pub(super) duration: Option<i64>,
@@ -67,8 +68,9 @@ impl ProbeClock {
             0
         };
         Self {
-            avi_tag: (format == "avi").then(|| {
-                if t.params.video().is_some() {
+            container_id: t.container_id,
+            fourcc: matches!(format, "avi" | "mp4").then(|| {
+                if format == "mp4" || t.params.video().is_some() {
                     t.codec_tag.to_be_bytes()
                 } else {
                     t.codec_tag.to_le_bytes()
