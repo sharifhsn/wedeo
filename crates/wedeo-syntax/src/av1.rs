@@ -611,6 +611,25 @@ impl Av1ObuFramer {
     pub fn sequence_header(&self) -> Option<&Av1SequenceHeader> {
         self.seq_hdr.as_ref()
     }
+
+    fn emit(&mut self, len: usize, is_key: bool, seq: Option<Av1SequenceHeader>) -> FrameStep {
+        // NeedMore replays the entire unread window. Commit the header only
+        // when its temporal unit is emitted to the demuxer.
+        let params = seq.filter(|s| self.seq_hdr.as_ref() != Some(s)).map(|s| {
+            let params = StreamParams::Video(s.to_video_stream_params());
+            self.seq_hdr = Some(s);
+            FrameParams {
+                stream_params: Some(params),
+                ..Default::default()
+            }
+        });
+        FrameStep::Emit {
+            range: 0..len,
+            consume: len,
+            is_key,
+            params,
+        }
+    }
 }
 
 impl Default for Av1ObuFramer {
@@ -686,7 +705,7 @@ impl ElementaryFramer for Av1ObuFramer {
         let mut saw_any_obu = false;
         let mut saw_frame = false;
         let mut is_key = false;
-        let mut updated_params: Option<StreamParams> = None;
+        let mut sequence = None;
 
         while pos < buf.len() {
             let hdr = match try_parse_obu_header(&buf[pos..]) {
@@ -721,46 +740,25 @@ impl ElementaryFramer for Av1ObuFramer {
 
             // A Temporal Delimiter after any previous OBU starts the next Temporal Unit.
             if saw_any_obu && hdr.obu_type == ObuType::TemporalDelimiter {
-                return Ok(FrameStep::Emit {
-                    range: 0..pos,
-                    consume: pos,
-                    is_key,
-                    params: updated_params.map(|sp| FrameParams {
-                        duration: None,
-                        time_base: None,
-                        stream_params: Some(sp),
-                    }),
-                });
+                return Ok(self.emit(pos, is_key, sequence));
             }
 
             // Streams without Temporal Delimiters split before a new SequenceHeader after a frame.
             if saw_frame && hdr.obu_type == ObuType::SequenceHeader {
-                return Ok(FrameStep::Emit {
-                    range: 0..pos,
-                    consume: pos,
-                    is_key,
-                    params: updated_params.map(|sp| FrameParams {
-                        duration: None,
-                        time_base: None,
-                        stream_params: Some(sp),
-                    }),
-                });
+                return Ok(self.emit(pos, is_key, sequence));
             }
 
             let payload = &buf[pos + hdr.header_size..pos + total];
             match hdr.obu_type {
                 ObuType::SequenceHeader => {
-                    if let Ok(seq) = parse_sequence_header(payload)
-                        && self.seq_hdr.as_ref() != Some(&seq)
-                    {
-                        updated_params = Some(StreamParams::Video(seq.to_video_stream_params()));
-                        self.seq_hdr = Some(seq);
+                    if let Ok(header) = parse_sequence_header(payload) {
+                        sequence = Some(header);
                     }
                 }
                 ObuType::Frame | ObuType::FrameHeader => {
-                    let reduced = self
-                        .seq_hdr
+                    let reduced = sequence
                         .as_ref()
+                        .or(self.seq_hdr.as_ref())
                         .is_some_and(|s| s.reduced_still_picture_header);
                     if is_av1_frame_keyframe(payload, reduced) {
                         is_key = true;
@@ -775,16 +773,7 @@ impl ElementaryFramer for Av1ObuFramer {
         }
 
         if eof && pos > 0 {
-            Ok(FrameStep::Emit {
-                range: 0..pos,
-                consume: pos,
-                is_key,
-                params: updated_params.map(|sp| FrameParams {
-                    duration: None,
-                    time_base: None,
-                    stream_params: Some(sp),
-                }),
-            })
+            Ok(self.emit(pos, is_key, sequence))
         } else {
             Ok(FrameStep::NeedMore)
         }
@@ -1001,6 +990,25 @@ mod tests {
         w.write_bit(false); // film_grain_params_present
         w.write_bit(true); // trailing_one_bit
         w.finish()
+    }
+
+    #[test]
+    fn publish_geometry_when_the_first_temporal_unit_ends_at_eof() {
+        let mut wire = make_obu(ObuType::SequenceHeader, &make_seq_hdr_payload(97, 65, true));
+        wire.extend(make_obu(ObuType::Frame, &[0x00]));
+        let mut demux = RawStreamDemuxer::open(
+            Box::new(MemorySource::new(wire)),
+            Av1ObuFramer::new(),
+            ErrorPolicy::Strict,
+        )
+        .unwrap();
+        let video = demux.header().tracks[0].params.video().unwrap();
+        assert_eq!(
+            (video.width, video.height, video.layout),
+            (97, 65, PixelLayout::YUV420P10LE)
+        );
+        assert!(matches!(demux.read_packet().unwrap(), RecvStatus::Ready(_)));
+        assert!(matches!(demux.read_packet().unwrap(), RecvStatus::Eof));
     }
 
     #[test]
