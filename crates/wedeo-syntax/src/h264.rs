@@ -742,6 +742,11 @@ impl Sps {
             .1
     }
 
+    /// Whether both components are eight-bit and the coded chroma grid is 4:2:0.
+    pub const fn is_8bit_420(&self) -> bool {
+        self.chroma_format_idc == 1 && self.bit_depth_luma == 8 && self.bit_depth_chroma == 8
+    }
+
     /// Derive the orthogonal [`PixelLayout`] matching FFmpeg's H.264 pixel-format selection.
     pub const fn pixel_layout(&self) -> PixelLayout {
         let depth = match self.bit_depth_luma {
@@ -818,7 +823,7 @@ impl Sps {
         );
         params.color = self.vui.color;
         // Extended profiles are emitted in their already-cropped display window.
-        params.crop = if self.chroma_format_idc != 1 || self.bit_depth_luma != 8 {
+        params.crop = if !self.is_8bit_420() {
             CropRect::ZERO
         } else {
             self.crop

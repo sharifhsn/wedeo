@@ -350,9 +350,16 @@ impl Movie {
                                     v.layout = s.pixel_layout();
                                     v.color = s.vui.color;
                                     if !self.packet_report {
-                                        v.width = s.coded_width();
-                                        v.height = s.coded_height();
-                                        v.crop = s.crop;
+                                        if s.is_8bit_420() {
+                                            v.width = s.coded_width();
+                                            v.height = s.coded_height();
+                                            v.crop = s.crop;
+                                        } else {
+                                            let display = s.to_video_stream_params();
+                                            v.width = display.width;
+                                            v.height = display.height;
+                                            v.crop = display.crop;
+                                        }
                                     }
                                     break;
                                 }

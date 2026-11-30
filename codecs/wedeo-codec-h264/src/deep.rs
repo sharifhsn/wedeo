@@ -28,9 +28,6 @@ fn valid(s: &Sps) -> Result<()> {
     }
     Ok(())
 }
-fn extended(s: &Sps) -> bool {
-    s.chroma_format_idc != 1 || s.bit_depth_luma != 8 || s.bit_depth_chroma != 8
-}
 pub(super) fn required(t: &TrackDescriptor) -> Result<bool> {
     let Some(v) = t.params.video() else {
         return Err(bad("expected AVC video parameters"));
@@ -41,7 +38,7 @@ pub(super) fn required(t: &TrackDescriptor) -> Result<bool> {
         if raw.first().is_some_and(|b| (b & 31) == 7) {
             let s = Sps::parse_nal(raw)?;
             valid(&s)?;
-            choice |= extended(&s);
+            choice |= !s.is_8bit_420();
         }
         Ok(())
     };
@@ -248,7 +245,10 @@ impl Pictures {
                 meta.sar = sps.vui.sar;
             }
             // The Rust decoder returns the SPS display window already cropped.
-            if meta.crop == sps.crop {
+            if meta.crop == sps.crop
+                && self.v.width == sps.coded_width()
+                && self.v.height == sps.coded_height()
+            {
                 meta.crop = CropRect::ZERO;
             }
         }

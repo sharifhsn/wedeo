@@ -588,7 +588,7 @@ impl Mp4Demuxer {
                     && let Ok(config) = wedeo_syntax::h264::parse_avcc(&stsd.extradata)
                     && let Some(raw) = config.sps.first()
                     && let Ok(s) = wedeo_syntax::h264::Sps::parse_nal(raw)
-                    && (s.chroma_format_idc != 1 || s.bit_depth_luma != 8)
+                    && !s.is_8bit_420()
                 {
                     let c = s.vui.color;
                     if vp.color.chroma_location == ChromaLocation::Unspecified {
