@@ -57,3 +57,12 @@ pub fn refine(v: &mut VideoStreamParams, bytes: &[u8]) {
         v.color = color;
     }
 }
+
+/// Inspect one packet-fed JPEG before building an image sequence's video track.
+pub fn parameters(bytes: &[u8]) -> Option<VideoStreamParams> {
+    let info = oxideav_mjpeg::info(bytes).ok()?;
+    let (layout, color) = signal(bytes, info.format, info.precision, ColorDesc::UNSPECIFIED)?;
+    let mut params = VideoStreamParams::new(info.width, info.height, layout);
+    params.color = color;
+    Some(params)
+}

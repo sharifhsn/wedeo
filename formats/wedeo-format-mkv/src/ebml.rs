@@ -982,6 +982,7 @@ pub fn matroska_from_codec_id(codec_id: CodecId, webm_only: bool) -> Result<(&'s
         CodecId::Msmpeg4v3 => Ok(("V_MPEG4/MS/V3", 0)),
         CodecId::Jpeg2000 => Ok(("V_JPEG2000", 0)),
         CodecId::Mjpeg => Ok(("V_MJPEG", 0)),
+        CodecId::Png => Ok(("V_MS/VFW/FOURCC", 0)),
         CodecId::Ffv1 => Ok(("V_FFV1", 0)),
         CodecId::Prores => Ok(("V_PRORES", 0)),
         CodecId::Rawvideo => Ok(("V_UNCOMPRESSED", 0)),

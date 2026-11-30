@@ -321,6 +321,16 @@ wedeo ffmpeg -copyts -i broadcast.ts -map 0 -c copy -mpegts_copyts 1 -muxdelay 0
 
 The CLI decodes MPEG-1 and MPEG-2 elementary streams, Matroska video tracks and MPEG transport streams. Reconstructed I/P/B pictures retain the timestamp associated with each coded picture, including when display order differs from packet order. The decoder supports 8-bit 4:2:0 and 4:2:2. Source streams with no clock retain unknown PTS. Program streams (`.mpg` or `.vob`) are a separate container.
 
+### Make a movie from numbered images
+
+```sh
+wedeo ffmpeg -framerate 24000/1001 -start_number 57 -i 'shot%04d.png' -c:v ffv1 shots.mkv
+wedeo ffmpeg -framerate 24 -i 'photo%03d.jpg' -c:v copy originals.mkv
+wedeo ffprobe -framerate 24 -show_packets -of json 'photo%03d.jpg'
+```
+
+Each PNG or JPEG supplies one frame. Numbering starts at zero by default and the initial search checks five indices. Use `-start_number_range` to change the search window (up to 65,536). A pattern accepts one decimal field and `%%` for a literal percent sign. Use `-pattern_type none` for a literal filename. The first presented frame has timestamp zero regardless of the starting filename. Stream copy into Matroska preserves each compressed image. The PNG sequence decoder accepts single-picture PNGs through 8-bit precision. For 16-bit stills, use `frame-image`.
+
 ### Read a texture from a file
 
 The source-built CLI accepts a PNG, JPEG, or the first decoded picture from a supported video file.

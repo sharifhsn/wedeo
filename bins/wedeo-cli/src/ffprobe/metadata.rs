@@ -65,7 +65,15 @@ pub(super) fn metadata_json(
                 obj.push(("height".into(), JsonValue::Int(i64::from(h))));
             }
             if let Some(ref pix) = t.pixel_layout {
-                obj.push(("pix_fmt".into(), JsonValue::Str(pix.clone())));
+                let name = if t.codec == "mjpeg"
+                    && t.color_range.as_deref() == Some("full")
+                    && matches!(pix.as_str(), "yuv420p" | "yuv422p" | "yuv444p")
+                {
+                    pix.replacen("yuv", "yuvj", 1)
+                } else {
+                    pix.clone()
+                };
+                obj.push(("pix_fmt".into(), JsonValue::Str(name)));
             }
             let tag = clock.fourcc.or_else(|| {
                 (t.codec == "rawvideo").then(|| {

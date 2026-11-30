@@ -1,6 +1,7 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
 mod edits;
 pub(crate) mod hevc;
+pub(crate) mod image_sequence;
 pub(crate) mod video_probe;
 pub(crate) use edits::movie_video_output;
 mod transport;
@@ -85,6 +86,7 @@ pub(crate) enum RawInput {
     Elementary(&'static str),
     Jpeg2000(Rational),
     WebpSequence(Rational),
+    Numbered(image_sequence::Pattern, image_sequence::Options, Rational),
 }
 
 impl RawInput {
@@ -218,11 +220,15 @@ impl RawInput {
         policy: ErrorPolicy,
         purpose: DemuxPurpose,
     ) -> Result<Box<dyn Demuxer>> {
+        if let Self::Numbered(pattern, options, fps) = self {
+            return image_sequence::open(reg, pattern, options, *fps, policy);
+        }
         let source = match source {
             Some(s) => s,
             None => Box::new(FileSource::open(path)?),
         };
         match self {
+            Self::Numbered(..) => unreachable!("opened numbered files above"),
             Self::WebpSequence(fps) => wedeo::open_webp_sequence(source, *fps),
             Self::Jpeg2000(fps) => wedeo::jpeg2000::open_sequence(source, *fps),
             Self::Video { size, layout, fps } => {

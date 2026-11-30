@@ -111,6 +111,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
 
     let mut size: Option<(u32, u32)> = None;
     let mut pixel_layout = None;
+    let mut numbered = crate::input_clock::image_sequence::Options::default();
     let mut raw_video_rate = None;
     let mut input_rate_override = None;
     let mut sample_rate: Option<u32> = None;
@@ -296,12 +297,21 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     && video_codec.as_deref() == Some("jpeg2000");
                 let forced_webp = matches!(input_format.as_deref(), Some("image2pipe" | "image2"))
                     && video_codec.as_deref() == Some("webp");
-                let raw = if forced_webp
+                let sequence = std::mem::take(&mut numbered).input(
+                    input_format.as_deref(),
+                    &path,
+                    input_rate.as_deref().or(raw_video_rate.as_deref()),
+                )?;
+                let raw = if sequence.is_some() {
+                    raw_video_rate = None;
+                    sequence
+                } else if forced_webp
                     || RawInput::is_webp_sequence(
                         input_format.as_deref(),
                         &path,
                         raw_video_rate.as_deref(),
-                    ) {
+                    )
+                {
                     if video_codec.as_deref() == Some("webp") {
                         video_codec = None;
                     }
@@ -520,6 +530,9 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 codec_options.push(("filter:v".into(), next_arg(args, &mut i, "-vf")?));
             }
             "-r" => input_rate_override = Some(next_arg(args, &mut i, arg)?),
+            "-start_number" | "-start_number_range" | "-pattern_type" => {
+                numbered.set(arg, &next_arg(args, &mut i, arg)?)?;
+            }
             "-framerate" => raw_video_rate = Some(next_arg(args, &mut i, arg)?),
             "-video_size" | "-s" => {
                 let val = next_arg(args, &mut i, "-s")?;
@@ -527,9 +540,19 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             }
             "-pixel_format" | "-pix_fmt" => {
                 let val = next_arg(args, &mut i, "-pix_fmt")?;
-                pixel_layout = Some(parse_pixel_layout(&val).ok_or_else(|| {
-                    Error::invalid_argument("ffmpeg", format!("unknown pixel format '{val}'"))
-                })?);
+                let planar = match val.as_str() {
+                    "yuvj420p" => Some("yuv420p"),
+                    "yuvj422p" => Some("yuv422p"),
+                    "yuvj444p" => Some("yuv444p"),
+                    _ => None,
+                };
+                if planar.is_some() && !inputs.is_empty() {
+                    codec_options.push(("color_range".to_string(), "full".to_string()));
+                }
+                pixel_layout =
+                    Some(parse_pixel_layout(planar.unwrap_or(&val)).ok_or_else(|| {
+                        Error::invalid_argument("ffmpeg", format!("unknown pixel format '{val}'"))
+                    })?);
             }
             "-ar" | "-ar:a" | "-sample_rate" => {
                 let val = next_arg(args, &mut i, "-ar")?;
@@ -580,6 +603,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     return Err(Error::invalid_argument(
                         "ffmpeg",
                         format!("unexpected positional argument '{pos}'"),
+                    ));
+                }
+                if numbered.configured() {
+                    return Err(Error::unsupported(
+                        "image2",
+                        "numbered output is not implemented",
                     ));
                 }
                 output = Some(strip_file_proto(pos));

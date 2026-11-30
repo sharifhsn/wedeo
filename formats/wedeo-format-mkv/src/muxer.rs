@@ -419,8 +419,9 @@ impl Muxer for MkvMuxer {
                             "video track width and height must be non-zero",
                         ));
                     }
-                    let codec_private = if track.codec_id == CodecId::Prores && track.codec_tag != 0
-                    {
+                    let codec_private = if track.codec_id == CodecId::Png {
+                        png_bitmap_header(v)?
+                    } else if track.codec_id == CodecId::Prores && track.codec_tag != 0 {
                         track.codec_tag.to_be_bytes().to_vec()
                     } else {
                         normalize_video_extradata(track.codec_id, &v.extradata)?
@@ -1106,6 +1107,33 @@ impl Muxer for MkvMuxer {
         self.sink.flush().map_err(|e| Error::io("mkv/muxer", &e))?;
         Ok(())
     }
+}
+
+// Matroska has no native PNG CodecID. Store the MPNG BITMAPINFOHEADER
+// used by FFmpeg's matroskaenc/riffenc writer, followed by codec private data.
+fn png_bitmap_header(v: &wedeo_core::VideoStreamParams) -> Result<Vec<u8>> {
+    let size = v
+        .width
+        .checked_mul(v.height)
+        .and_then(|n| n.checked_mul(3))
+        .ok_or_else(|| Error::invalid_argument("mkv/png", "picture size exceeds bitmap header"))?;
+    let header_len = u32::try_from(v.extradata.len())
+        .ok()
+        .and_then(|n| n.checked_add(40))
+        .ok_or_else(|| Error::invalid_argument("mkv/png", "PNG configuration too large"))?;
+    let mut data = vec![0; 40];
+    data[0..4].copy_from_slice(&header_len.to_le_bytes());
+    data[4..8].copy_from_slice(&v.width.to_le_bytes());
+    data[8..12].copy_from_slice(&v.height.to_le_bytes());
+    data[12..14].copy_from_slice(&1u16.to_le_bytes());
+    data[14..16].copy_from_slice(&24u16.to_le_bytes());
+    data[16..20].copy_from_slice(b"MPNG");
+    data[20..24].copy_from_slice(&size.to_le_bytes());
+    data.extend_from_slice(&v.extradata);
+    if header_len % 2 == 1 {
+        data.push(0);
+    }
+    Ok(data)
 }
 
 fn normalize_video_extradata(codec_id: CodecId, extradata: &[u8]) -> Result<Vec<u8>> {

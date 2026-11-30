@@ -248,6 +248,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     let mut webp = None;
     let mut ignore_animation_loop = None;
     let mut layout = LayoutOptions::default();
+    let mut numbered = crate::input_clock::image_sequence::Options::default();
     let (mut raw_size, mut raw_layout, mut raw_rate) = (None, None, None);
     let mut sections = Sections::default();
     let mut style = Style::Default {
@@ -270,6 +271,9 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
             "-h" | "-help" | "--help" => return writeln!(out, "{USAGE}").map_err(io),
             "-video_size" | "-s" => {
                 raw_size = Some(crate::ops::parse_size(&next_arg(args, &mut i, arg)?)?)
+            }
+            "-start_number" | "-start_number_range" | "-pattern_type" => {
+                numbered.set(arg, &next_arg(args, &mut i, arg)?)?;
             }
             "-framerate" => raw_rate = Some(next_arg(args, &mut i, arg)?),
             "-pixel_format" | "-pix_fmt" => {
@@ -395,7 +399,10 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     }
     let path =
         input.ok_or_else(|| Error::invalid_argument("ffprobe", "an input file is required"))?;
-    let raw = if RawInput::is_webp_sequence(format.as_deref(), &path, raw_rate.as_deref()) {
+    let sequence = numbered.input(format.as_deref(), &path, raw_rate.as_deref())?;
+    let raw = if sequence.is_some() {
+        sequence
+    } else if RawInput::is_webp_sequence(format.as_deref(), &path, raw_rate.as_deref()) {
         Some(RawInput::WebpSequence(RawInput::picture_rate(
             raw_rate.as_deref(),
         )?))

@@ -2719,6 +2719,23 @@ fn build_transcode_graph(
                         video_ordinal,
                     )
                 };
+                // image2 MJPEG supplies full-range YUV. FFV1's planar output
+                // defaults to limited range during FFmpeg format negotiation.
+                let range = output_option("color_range").or_else(|| match out_codec_id {
+                    CodecId::Mjpeg => Some("full"),
+                    CodecId::Ffv1
+                        if src.format == "image2"
+                            && in_track.codec_id == CodecId::Mjpeg
+                            && vp.layout.model == wedeo::core::ColorModel::Ycbcr
+                            && vp.color.range == wedeo::core::ColorRange::Full
+                            && req
+                                .pixel_layout
+                                .is_none_or(|l| l.model == wedeo::core::ColorModel::Ycbcr) =>
+                    {
+                        Some("limited")
+                    }
+                    _ => None,
+                });
                 let plan_scale = |layout| {
                     crate::scale::steps(
                         filter,
@@ -2726,8 +2743,7 @@ fn build_transcode_graph(
                         output_option("sws_flags"),
                         vp,
                         layout,
-                        output_option("color_range")
-                            .or((out_codec_id == CodecId::Mjpeg).then_some("full")),
+                        range,
                     )
                 };
                 let requested_layout = req.pixel_layout.or_else(|| {
@@ -2958,9 +2974,7 @@ fn build_transcode_graph(
                         expression: filter.map(str::to_owned),
                         size: req.size,
                         flags: output_option("sws_flags").map(str::to_owned),
-                        range: output_option("color_range")
-                            .or((out_codec_id == CodecId::Mjpeg).then_some("full"))
-                            .map(str::to_owned),
+                        range: range.map(str::to_owned),
                         // Round presentation times to the output rate discovered
                         // from the bounded elementary stream prefix.
                         elementary_clock: (in_track.codec_id == CodecId::Hevc

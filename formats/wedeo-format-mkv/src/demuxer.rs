@@ -778,31 +778,32 @@ impl MkvDemuxer {
         } else {
             None
         };
-        // VFW stores a 40-byte BITMAPINFOHEADER before FFV1 configuration.
-        // Matroska may append a single pad byte when biSize is odd.
-        if track_type == TRACK_TYPE_VIDEO
+        // VFW carries a BITMAPINFOHEADER ahead of codec-specific data.
+        let vfw = if track_type == TRACK_TYPE_VIDEO
             && codec_str == "V_MS/VFW/FOURCC"
             && codec_private.len() >= 40
-            && matches!(
-                &codec_private[16..20],
-                b"FFV1" | b"mjp2" | b"MJ2C" | b"LJ2C" | b"LJ2K" | b"IPJ2" | b"AVj2"
-            )
         {
+            match &codec_private[16..20] {
+                b"MPNG" => Some(CodecId::Png),
+                b"FFV1" => Some(CodecId::Ffv1),
+                b"mjp2" | b"MJ2C" | b"LJ2C" | b"LJ2K" | b"IPJ2" | b"AVj2" => {
+                    Some(CodecId::Jpeg2000)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if vfw.is_some() {
             let size = u32::from_le_bytes(codec_private[..4].try_into().unwrap()) as usize;
             if size % 2 == 1 && size == codec_private.len() - 1 {
                 codec_private.truncate(size);
             }
-            codec_str = String::from(if &codec_private[16..20] == b"FFV1" {
-                "V_FFV1"
-            } else {
-                "V_JPEG2000"
-            });
             codec_private.drain(..40);
         }
-        let codec_id = acm.as_ref().map_or_else(
-            || codec_id_from_matroska(&codec_str, bit_depth),
-            |(id, _)| *id,
-        );
+        let codec_id = vfw
+            .or_else(|| acm.as_ref().map(|(id, _)| *id))
+            .unwrap_or_else(|| codec_id_from_matroska(&codec_str, bit_depth));
         let track_id = TrackId(self.header.tracks.len() as u32);
 
         let mut disposition = TrackDisposition::empty();
@@ -884,7 +885,9 @@ impl MkvDemuxer {
                     Rational::new(0, 1)
                 };
 
-                let layout = if codec_id == CodecId::Rawvideo {
+                let layout = if codec_id == CodecId::Png {
+                    PixelLayout::RGBA8
+                } else if codec_id == CodecId::Rawvideo {
                     raw_tag
                         .and_then(PixelLayout::from_raw_fourcc)
                         .ok_or_else(|| {
@@ -1050,6 +1053,9 @@ impl MkvDemuxer {
             && let Ok(tag) = <[u8; 4]>::try_from(v.extradata.as_slice())
         {
             desc.codec_tag = u32::from_be_bytes(tag);
+        }
+        if vfw == Some(CodecId::Png) {
+            desc.codec_tag = u32::from_le_bytes(*b"MPNG");
         }
         desc.disposition = disposition;
         desc.language = language_bcp47.or(language);
