@@ -310,6 +310,16 @@ impl PlanarResize {
         accurate: bool,
         bitexact: bool,
     ) -> Result<Self> {
+        Self::convert_field(input, output, kernel, accurate, bitexact, None)
+    }
+    fn convert_field(
+        input: &VideoContract,
+        output: &VideoContract,
+        kernel: Kernel,
+        accurate: bool,
+        bitexact: bool,
+        parity: Option<usize>,
+    ) -> Result<Self> {
         let src = (input.width, input.height);
         let dst = (output.width, output.height);
         let layout = input.layout;
@@ -363,6 +373,12 @@ impl PlanarResize {
                     }
                 } else {
                     128
+                };
+                // swscale/format.c places field chroma on doubled luma rows.
+                let y = if vs && let Some(p) = parity {
+                    (y + if p == 0 { 64 } else { 192 }) / 2
+                } else {
+                    y
                 };
                 (w / bytes, h, x, y, vs)
             };
@@ -507,8 +523,16 @@ impl PlanarBackend {
         src: &VideoContract,
         dst: &VideoContract,
         stages: &mut Vec<PlanarResize>,
+        parity: Option<usize>,
     ) -> Result<()> {
-        match PlanarResize::convert(src, dst, self.kernel, self.accurate, self.bitexact) {
+        match PlanarResize::convert_field(
+            src,
+            dst,
+            self.kernel,
+            self.accurate,
+            self.bitexact,
+            parity,
+        ) {
             Ok(scale) => {
                 stages.push(scale);
                 Ok(())
@@ -542,8 +566,8 @@ impl PlanarBackend {
                 } else {
                     ColorRange::Limited
                 };
-                self.stages(src, &first_dst, stages)?;
-                self.stages(&next_src, &next_dst, stages)
+                self.stages(src, &first_dst, stages, parity)?;
+                self.stages(&next_src, &next_dst, stages, parity)
             }
             Err(e) => Err(e),
         }
@@ -551,6 +575,15 @@ impl PlanarBackend {
 }
 impl crate::SwsBackend for PlanarBackend {
     fn compile(&self, ops: &crate::SwsOpList) -> Result<Box<dyn crate::CompiledSws>> {
+        self.compile_field(ops, None)
+    }
+}
+impl PlanarBackend {
+    fn compile_field(
+        &self,
+        ops: &crate::SwsOpList,
+        parity: Option<usize>,
+    ) -> Result<Box<dyn crate::CompiledSws>> {
         let mut input = ops.src.clone();
         input.color.chroma_location = self.input_location;
         input.color.range = self.input_range;
@@ -570,7 +603,7 @@ impl crate::SwsBackend for PlanarBackend {
             ));
         }
         let mut stages = Vec::new();
-        self.stages(&input, &ops.dst, &mut stages)?;
+        self.stages(&input, &ops.dst, &mut stages, parity)?;
         Ok(Box::new(Compiled {
             output_location: ops.dst.color.chroma_location,
             output_range: ops.dst.color.range,
@@ -599,3 +632,6 @@ impl crate::CompiledSws for Compiled {
         crate::cpu::blend_overlays_in_place(dst, overlays, pool)
     }
 }
+
+mod fields;
+pub use fields::FieldBackend;

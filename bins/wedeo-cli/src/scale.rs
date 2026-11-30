@@ -69,6 +69,7 @@ impl Flags {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Step {
+    interl: i8,
     field: Option<FieldMode>,
     pub size: (u32, u32),
     pub layout: PixelLayout,
@@ -152,6 +153,7 @@ pub(crate) fn steps(
                     _ => return Err(bad("setfield expects auto, bff, tff or prog")),
                 };
                 steps.push(Step {
+                    interl: 0,
                     field: Some(field),
                     size: geometry,
                     layout: current,
@@ -185,6 +187,7 @@ pub(crate) fn steps(
                 .unwrap_or_else(|| range_for(current, selected, current_range));
                 if selected != current || steps.is_empty() || next_range != current_range {
                     steps.push(Step {
+                        interl: 0,
                         field: None,
                         size: geometry,
                         layout: selected,
@@ -207,6 +210,7 @@ pub(crate) fn steps(
                 Error::unsupported("video filter", format!("unsupported filter '{item}'"))
             })?;
             let mut spec = Dimensions::default();
+            let mut interl = 0;
             let mut input_loc = None;
             let mut output_loc = None;
             let (mut in_matrix, mut out_matrix) = (None, None);
@@ -254,6 +258,14 @@ pub(crate) fn steps(
                             .ok()
                             .filter(|n| (1..=256).contains(n))
                             .ok_or_else(|| bad("invalid force_divisible_by"))?
+                    }
+                    Some(("interl", v)) => {
+                        interl = match v {
+                            "-1" | "auto" => -1,
+                            "0" | "false" => 0,
+                            "1" | "true" => 1,
+                            _ => return Err(bad("interl requires -1, 0 or 1")),
+                        };
                     }
                     Some(("reset_sar", v)) => {
                         spec.square = match v {
@@ -349,6 +361,7 @@ pub(crate) fn steps(
                 output_sar(sar, geometry, dims)
             };
             steps.push(Step {
+                interl,
                 field: None,
                 size: dims,
                 input_matrix,
@@ -384,6 +397,7 @@ pub(crate) fn steps(
         let input_range = current_range;
         current_range = explicit_range.unwrap_or_else(|| range_for(current, output, current_range));
         steps.push(Step {
+            interl: 0,
             field: None,
             size,
             input_matrix,
@@ -404,6 +418,7 @@ pub(crate) fn steps(
     if current_range != negotiated {
         let (dims, aspect) = steps.last().map_or((geometry, sar), |s| (s.size, s.sar));
         steps.push(Step {
+            interl: 0,
             field: None,
             size: dims,
             input_matrix: current_matrix,
@@ -646,7 +661,19 @@ pub(crate) fn attach(
             ..Default::default()
         };
         let mut ops = SwsOpList::build(&src, &dst, opts)?;
-        let next = if !gpu
+        if s.interl != 0
+            && (gpu
+                || !PlanarResize::can_convert(src.layout, dst.layout)
+                || src.crop != CropRect::ZERO
+                || src.display_matrix != IDENTITY_DISPLAY_MATRIX)
+        {
+            return Err(Error::unsupported(
+                "scale",
+                "field scaling requires planar CPU input and output without an unapplied display transform",
+            ));
+        }
+        let next = if s.interl == 0
+            && !gpu
             && rgb::supports(src.layout, dst.layout)
             && src.crop == CropRect::ZERO
             && src.display_matrix == IDENTITY_DISPLAY_MATRIX
@@ -682,7 +709,17 @@ pub(crate) fn attach(
                 accurate: s.flags.accurate,
                 bitexact: s.flags.bitexact,
             };
-            builder.add_sws_with_backend(ops, &backend)?
+            if s.interl == 0 {
+                builder.add_sws_with_backend(ops, &backend)?
+            } else {
+                builder.add_sws_with_backend(
+                    ops,
+                    &wedeo::video_ops::planar::FieldBackend {
+                        planar: backend,
+                        force: s.interl == 1,
+                    },
+                )?
+            }
         } else {
             if s.flags.kernel.generic().is_none() {
                 return Err(Error::unsupported(

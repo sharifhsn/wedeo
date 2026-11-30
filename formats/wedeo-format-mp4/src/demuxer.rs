@@ -14,6 +14,9 @@ use wedeo_core::{
     RecvStatus, Result, SampleFormat, SeekTarget, SideData, StreamHealth, StreamParams, Timestamp,
     TrackDescriptor, TrackDisposition, TrackId, VideoStreamParams, reduce, rescale_q,
 };
+use wedeo_core::{
+    ChromaLocation, ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristic,
+};
 
 #[path = "audio_sequence.rs"]
 mod audio_sequence;
@@ -580,18 +583,34 @@ impl Mp4Demuxer {
                         PixelLayout::YUV420P
                     },
                 );
+                vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
                 if codec_id == CodecId::H264
                     && let Ok(config) = wedeo_syntax::h264::parse_avcc(&stsd.extradata)
                     && let Some(raw) = config.sps.first()
                     && let Ok(s) = wedeo_syntax::h264::Sps::parse_nal(raw)
                     && (s.chroma_format_idc != 1 || s.bit_depth_luma != 8)
                 {
+                    let c = s.vui.color;
+                    if vp.color.chroma_location == ChromaLocation::Unspecified {
+                        vp.color.chroma_location = c.chroma_location;
+                    }
+                    if vp.color.primaries == ColorPrimaries::Unspecified {
+                        vp.color.primaries = c.primaries;
+                    }
+                    if vp.color.transfer == TransferCharacteristic::Unspecified {
+                        vp.color.transfer = c.transfer;
+                    }
+                    if vp.color.matrix == MatrixCoefficients::Unspecified {
+                        vp.color.matrix = c.matrix;
+                    }
+                    if vp.color.range == ColorRange::Unspecified {
+                        vp.color.range = c.range;
+                    }
                     vp.layout = s.pixel_layout();
                     vp.width = s.display_width();
                     vp.height = s.display_height();
                 }
                 vp.crop = stsd.crop;
-                vp.color = stsd.color.unwrap_or(ColorDesc::UNSPECIFIED);
                 if codec_id == CodecId::Hevc {
                     wedeo_syntax::hevc::fill_hvcc_color(&stsd.extradata, &mut vp.color);
                 }

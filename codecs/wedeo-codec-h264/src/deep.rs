@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use wedeo_core::*;
 use wedeo_syntax::h264::{self, ParamSetStore, SliceHeaderPrefix, Sps};
 
+mod fields;
+
 fn bad(s: impl ToString) -> Error {
     Error::invalid_data("h264", s.to_string())
 }
@@ -59,6 +61,7 @@ pub(super) fn required(t: &TrackDescriptor) -> Result<bool> {
 }
 #[derive(Clone, Copy)]
 struct Clock {
+    flags: FrameFlags,
     pts: Timestamp,
     dts: Timestamp,
     base: Rational,
@@ -78,6 +81,8 @@ impl ExternalCpuBuffer for Pixels {
     }
 }
 pub(super) struct Pictures {
+    timing: Vec<u8>,
+    previous_interlaced: bool,
     v: VideoStreamParams,
     sets: ParamSetStore,
     scratch: Vec<u8>,
@@ -96,6 +101,8 @@ impl Pictures {
             .ok_or_else(|| bad("missing AVC parameters"))?
             .clone();
         let mut s = Self {
+            timing: Vec::new(),
+            previous_interlaced: false,
             v,
             sets: ParamSetStore::new(),
             scratch: Vec::new(),
@@ -158,6 +165,7 @@ impl Pictures {
         out.color = m.color;
         out.sar = m.sar;
         out.picture_type = m.kind;
+        out.flags |= m.flags;
         if m.key {
             out.flags.insert(FrameFlags::KEY);
         }
@@ -183,7 +191,20 @@ impl Pictures {
         } else if ty == 8 {
             self.sets.parse_pps_nal(raw)?;
         }
+        let rbsp = if raw[1..].windows(3).any(|s| s == [0, 0, 3]) {
+            Cow::Owned(h264::nal_to_rbsp(&raw[1..]))
+        } else {
+            Cow::Borrowed(&raw[1..])
+        };
+        if ty == 6
+            && let Some(t) = fields::timing_payload(&rbsp)
+        {
+            // Picture timing with three full clock timestamps is under 64 bytes.
+            self.timing.clear();
+            self.timing.extend_from_slice(&t[..t.len().min(64)]);
+        }
         let mut meta = Clock {
+            flags: FrameFlags::empty(),
             pts: Timestamp::NONE,
             dts: Timestamp::NONE,
             base: Rational::new(1, 1),
@@ -204,6 +225,10 @@ impl Pictures {
                 .pps(slice.pps_id)
                 .and_then(|pps| self.sets.sps(pps.sps_id))
                 .ok_or_else(|| bad("missing active AVC parameter set"))?;
+            if let Some(id) = slice.pic_id {
+                meta.flags = fields::flags(sps, id, &self.timing, self.previous_interlaced);
+                self.previous_interlaced = meta.flags.contains(FrameFlags::INTERLACED);
+            }
             meta.layout = sps.pixel_layout();
             meta.pts = p.pts;
             meta.dts = p.dts;
@@ -227,11 +252,6 @@ impl Pictures {
                 meta.crop = CropRect::ZERO;
             }
         }
-        let rbsp = if raw[1..].windows(3).any(|s| s == [0, 0, 3]) {
-            Cow::Owned(h264::nal_to_rbsp(&raw[1..]))
-        } else {
-            Cow::Borrowed(&raw[1..])
-        };
         let nal = NalUnit {
             nal_ref_idc: (h >> 5) & 3,
             nal_unit_type: NalUnitType::from(ty),
@@ -264,6 +284,7 @@ impl Decoder for Pictures {
             .data
             .as_slice()
             .ok_or_else(|| bad("expected CPU AVC packet"))?;
+        let mut vcl = false;
         if let Some(n) = self.length {
             while !b.is_empty() {
                 let (prefix, tail) = b
@@ -275,18 +296,24 @@ impl Decoder for Pictures {
                 let (nal, next) = tail
                     .split_at_checked(len)
                     .ok_or_else(|| bad("truncated AVC sample"))?;
+                vcl |= nal.first().is_some_and(|h| matches!(h & 31, 1 | 5));
                 self.nal(nal, Some(p))?;
                 b = next;
             }
         } else {
             let mut any = false;
             for nal in h264::iter_annexb_nals(b) {
-                self.nal(nal?.raw, Some(p))?;
+                let raw = nal?.raw;
+                vcl |= matches!(raw[0] & 31, 1 | 5);
+                self.nal(raw, Some(p))?;
                 any = true;
             }
             if !any {
                 return Err(bad("missing AVC Annex B NAL"));
             }
+        }
+        if vcl {
+            self.timing.clear();
         }
         Ok(SendStatus::Accepted)
     }
@@ -303,6 +330,8 @@ impl Decoder for Pictures {
         self.ready.clear();
         self.done = false;
         self.sets.clear();
+        self.timing.clear();
+        self.previous_interlaced = false;
         self.decoder = OrderedDecoder::new();
         self.reset_error = self.configure().err();
     }
