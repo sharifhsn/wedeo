@@ -84,6 +84,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut offset_us = None;
     let mut probe = None;
     let mut ignore_editlist = None;
+    let mut apng = None;
     let mut dts_delta_threshold_us = None;
     let mut pcm_errors = crate::pcm_errors::PcmErrors::default();
     let mut copy_ts = false;
@@ -109,6 +110,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
     let mut size: Option<(u32, u32)> = None;
     let mut pixel_layout = None;
     let mut raw_video_rate = None;
+    let mut input_rate_override = None;
     let mut sample_rate: Option<u32> = None;
     let mut channels: Option<u32> = None;
     let mut graph = None;
@@ -178,6 +180,10 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         Error::invalid_argument("ffmpeg", "invalid maximum decode error rate")
                     })?;
             }
+            "-ignore_loop" | "-default_fps" | "-max_fps" => {
+                let value = next_arg(args, &mut i, arg)?;
+                crate::ffmpeg_compat::apng_input_option(&mut apng, arg, &value)?;
+            }
             "-ignore_editlist" => {
                 ignore_editlist = Some(parse_editlist_bool(&next_arg(args, &mut i, arg)?)?);
             }
@@ -224,6 +230,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     ));
                 }
                 let raw = next_arg(args, &mut i, "-i")?;
+                let input_rate = input_rate_override.take();
                 if !stream_tags.is_empty() {
                     return Err(Error::invalid_argument(
                         "ffmpeg",
@@ -286,15 +293,8 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                         raw_video_rate.take().as_deref(),
                     )?))
                 } else if RawInput::is_raw_video(input_format.as_deref(), &path, size) {
-                    // Input-side -r overrides the raw clock. Keep unrelated output options scoped.
-                    if let Some((_, r)) = codec_options
-                        .iter()
-                        .rev()
-                        .find(|(k, _)| matches!(k.as_str(), "r" | "r:v" | "r:v:0"))
-                    {
-                        raw_video_rate = Some(r.clone());
-                        codec_options.retain(|(k, _)| !matches!(k.as_str(), "r" | "r:v" | "r:v:0"));
-                    }
+                    // FFmpeg's input -r overrides the demuxer's nominal raw cadence.
+                    raw_video_rate = input_rate.or(raw_video_rate);
                     Some(RawInput::video(
                         size.take(),
                         pixel_layout.take(),
@@ -310,6 +310,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                     )
                 };
                 let demux_options = wedeo::core::DemuxOptions {
+                    apng: apng.take(),
                     probe: probe.take(),
                     ignore_editlist: ignore_editlist.take(),
                 };
@@ -413,12 +414,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             {
                 let _ = next_arg(args, &mut i, s)?;
             }
-            "-max_muxing_queue_size"
-            | "-threads"
-            | "-progress"
-            | "-fflags"
-            | "-muxpreload"
-            | "-r" => {
+            "-max_muxing_queue_size" | "-threads" | "-progress" | "-fflags" | "-muxpreload" => {
                 let _ = next_arg(args, &mut i, arg)?;
             }
             "-b:v" | "-vb" => {
@@ -492,6 +488,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
             "-vf" => {
                 codec_options.push(("filter:v".into(), next_arg(args, &mut i, "-vf")?));
             }
+            "-r" => input_rate_override = Some(next_arg(args, &mut i, arg)?),
             "-framerate" => raw_video_rate = Some(next_arg(args, &mut i, arg)?),
             "-video_size" | "-s" => {
                 let val = next_arg(args, &mut i, "-s")?;
@@ -579,6 +576,12 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
         return Ok(FfmpegAction::Inspect(reqs));
     };
 
+    if apng.is_some() {
+        return Err(Error::invalid_argument(
+            "ffmpeg",
+            "APNG input options belong before an input",
+        ));
+    }
     if ignore_editlist.is_some() {
         return Err(Error::invalid_argument(
             "ffmpeg",
@@ -1055,4 +1058,42 @@ fn unescape_ffmetadata(s: &str) -> String {
         }
     }
     out
+}
+
+pub(crate) fn apng_input_option(
+    options: &mut Option<wedeo::core::ApngOptions>,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    let opt = options.get_or_insert_with(Default::default);
+    let rate = || {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|&n| n <= i32::MAX as u32)
+            .ok_or_else(|| Error::invalid_argument("apng", format!("invalid {key} value")))
+    };
+    match key {
+        "-ignore_loop" => {
+            opt.ignore_loop = match value {
+                "1" | "true" | "yes" => true,
+                "0" | "false" | "no" => false,
+                _ => {
+                    return Err(Error::invalid_argument(
+                        "apng",
+                        "expected a boolean loop policy",
+                    ));
+                }
+            }
+        }
+        "-default_fps" => opt.default_fps = rate()?,
+        "-max_fps" => opt.max_fps = rate()?,
+        _ => {
+            return Err(Error::invalid_argument(
+                "apng",
+                "unknown animation input option",
+            ));
+        }
+    }
+    Ok(())
 }

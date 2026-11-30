@@ -47,7 +47,7 @@ symphonia = ["dep:wedeo-symphonia"]
 rav1e = ["dep:wedeo-rav1e"]
 rav1d = ["dep:wedeo-rav1d"]
 
-png = ["dep:png"]
+png = ["dep:png", "dep:crc32fast", "dep:tempfile"]
 gif = ["dep:gif"]
 
 [dependencies]
@@ -66,6 +66,7 @@ oxideav-core = { version = "0.1", optional = true }
 oxideav-vp9 = { version = "=0.0.13", optional = true }
 oxideav-vp8 = { version = "=0.2.7", optional = true, default-features = false }
 png = { version = "=0.18.1", optional = true }
+crc32fast = { version = "=1.5.6", optional = true }
 wedeo-core.workspace = true
 wedeo-audio-ops = { workspace = true, optional = true }
 wedeo-video-ops = { workspace = true, optional = true }
@@ -83,3 +84,6 @@ wedeo-format-ts = { workspace = true, optional = true }
 wedeo-symphonia = { workspace = true, optional = true }
 wedeo-rav1e = { workspace = true, optional = true }
 wedeo-rav1d = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tempfile = { version = "=3.27.0", optional = true, default-features = false }

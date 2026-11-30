@@ -16,7 +16,7 @@ pub mod jpeg2000;
 #[cfg(feature = "png")]
 mod png;
 #[cfg(feature = "png")]
-pub use png::write_rgba8_png;
+pub use png::{create_apng_muxer, write_rgba8_png};
 #[cfg(feature = "ffv1-decode")]
 mod ffv1_decode;
 #[cfg(feature = "hevc-decode")]

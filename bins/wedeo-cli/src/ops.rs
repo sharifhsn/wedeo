@@ -4351,6 +4351,8 @@ fn configured_muxer(
             })
             .transpose()?;
         wedeo::formats::avi::muxer::create(sink, limit)
+    } else if out_fmt == "apng" {
+        wedeo::create_apng_muxer(sink, options, ffmpeg)
     } else if out_fmt == "mpegts" {
         wedeo::formats::ts::write::create(sink, options)
     } else if out_fmt == "latm" {
@@ -4785,6 +4787,13 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
 }
 
 fn compatible_video_encoder_layout(codec: CodecId, src: PixelLayout) -> PixelLayout {
+    if codec == CodecId::Apng {
+        return if src.depth.bits() > 8 {
+            PixelLayout::RGBA64LE
+        } else {
+            PixelLayout::RGBA8
+        };
+    }
     if codec == CodecId::Mjpeg {
         return match src {
             PixelLayout::GRAY8

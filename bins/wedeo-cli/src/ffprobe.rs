@@ -182,6 +182,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
     }
     let (mut input, mut format, mut rate, mut codec_rate) = (None, None, None, None);
     let mut ignore_editlist = None;
+    let mut apng = None;
     let mut layout = LayoutOptions::default();
     let (mut raw_size, mut raw_layout, mut raw_rate) = (None, None, None);
     let mut sections = Sections::default();
@@ -214,6 +215,10 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
                 })?);
             }
             "-f" => format = Some(next_arg(args, &mut i, arg)?),
+            "-ignore_loop" | "-default_fps" | "-max_fps" => {
+                let value = next_arg(args, &mut i, arg)?;
+                crate::ffmpeg_compat::apng_input_option(&mut apng, arg, &value)?;
+            }
             "-ignore_editlist" => {
                 ignore_editlist = Some(crate::ffmpeg_compat::parse_editlist_bool(&next_arg(
                     args, &mut i, arg,
@@ -338,6 +343,7 @@ pub(crate) fn run(reg: &Registry, args: &[String], out: &mut dyn Write) -> Resul
         policy,
         wedeo::core::DemuxPurpose::PacketReport,
         DemuxOptions {
+            apng,
             ignore_editlist,
             ..Default::default()
         },

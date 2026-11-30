@@ -146,9 +146,27 @@ impl Default for ProbeLimits {
     }
 }
 
+/// APNG input playback and delay policy. A zero play count on the wire denotes an infinite loop.
+#[derive(Clone, Copy, Debug)]
+pub struct ApngOptions {
+    pub ignore_loop: bool,
+    pub default_fps: u32,
+    pub max_fps: u32,
+}
+impl Default for ApngOptions {
+    fn default() -> Self {
+        Self {
+            ignore_loop: true,
+            default_fps: 15,
+            max_fps: 0,
+        }
+    }
+}
+
 /// Options scoped to one demuxer instance.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DemuxOptions {
+    pub apng: Option<ApngOptions>,
     pub probe: Option<ProbeLimits>,
     pub ignore_editlist: Option<bool>,
 }

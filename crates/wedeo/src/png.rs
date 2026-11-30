@@ -1,4 +1,6 @@
 //! A single file-fed PNG image. RGBA8 uses straight alpha and stored row order.
+mod animation;
+pub use animation::write::create_apng_muxer;
 use png::{BitDepth, ColorType};
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
@@ -117,6 +119,7 @@ fn decode(data: &[u8], pool: &Arc<BufferPool>) -> Result<VideoFrame> {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
+    animation::register(reg);
     reg.register_demuxer(Arc::new(Factory));
     reg.register_decoder(Arc::new(Factory));
 }
@@ -132,35 +135,85 @@ impl DemuxerFactory for Factory {
         }
     }
     fn probe(&self, data: &[u8], _: Option<&str>) -> u8 {
-        if data.starts_with(SIGNATURE) { 100 } else { 0 }
+        if data.starts_with(SIGNATURE) && !animation::signature(data) {
+            100
+        } else {
+            0
+        }
     }
-    fn open(&self, mut input: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
-        let mut prefix = [0; 33];
-        input
-            .read_exact(&mut prefix)
-            .map_err(|e| Error::io("png", &e))?;
-        let (width, height) = geometry(parser(&prefix).read_header_info().map_err(invalid)?)?;
-        let mut header = ContainerHeader::new("png");
-        let track = TrackDescriptor::new(
-            TrackId(0),
-            CodecId::Png,
-            Rational::new(1, 1),
-            StreamParams::Video(VideoStreamParams::new(width, height, PixelLayout::RGBA8)),
-        );
-        header.tracks.push(track);
-        Ok(Box::new(Still {
-            input,
-            prefix,
-            header,
-            health: StreamHealth::new(),
-            done: false,
-        }))
+    fn open(&self, input: Box<dyn ByteSource>, _: ErrorPolicy) -> Result<Box<dyn Demuxer>> {
+        open_image(input, None)
     }
+    fn open_with_options(
+        &self,
+        input: Box<dyn ByteSource>,
+        _: ErrorPolicy,
+        _: DemuxPurpose,
+        options: DemuxOptions,
+    ) -> Result<Box<dyn Demuxer>> {
+        options.check_non_movie_options()?;
+        open_image(input, options.apng)
+    }
+}
+
+fn open_image(
+    mut input: Box<dyn ByteSource>,
+    options: Option<ApngOptions>,
+) -> Result<Box<dyn Demuxer>> {
+    if options.is_some_and(|o| !o.ignore_loop) && !input.is_seekable() {
+        let mut buffered = BufByteSource::new(input);
+        buffered.retain_for_replay(animation::spool()?);
+        input = Box::new(buffered);
+    }
+    let mut prefix = [0; 33];
+    input
+        .read_exact(&mut prefix)
+        .map_err(|e| Error::io("png", &e))?;
+    let mut prefix = prefix.to_vec();
+    let info = parser(&prefix).read_header_info().map_err(invalid)?.clone();
+    check_dimensions(info.width, info.height)?;
+    loop {
+        let chunk = animation::Chunk::header(&mut input)?;
+        if chunk.kind == *b"IDAT" {
+            chunk.append_header(&mut prefix);
+            break;
+        }
+        chunk.append(&mut input, &mut prefix)?;
+        if chunk.kind == *b"acTL" {
+            return Ok(Box::new(animation::Movie::open(
+                input,
+                prefix,
+                options.unwrap_or_default(),
+            )?));
+        }
+        if matches!(&chunk.kind, b"fcTL" | b"fdAT" | b"IEND" | b"IHDR") {
+            return Err(invalid("unexpected PNG chunk before image data"));
+        }
+    }
+    if options.is_some() {
+        return Err(invalid("APNG options require an animation control chunk"));
+    }
+    let (width, height) = geometry(&info)?;
+    let mut header = ContainerHeader::new("png");
+    let track = TrackDescriptor::new(
+        TrackId(0),
+        CodecId::Png,
+        Rational::new(1, 1),
+        StreamParams::Video(VideoStreamParams::new(width, height, PixelLayout::RGBA8)),
+    );
+    header.tracks.push(track);
+    Ok(Box::new(Still {
+        input,
+        prefix,
+        header,
+        health: StreamHealth::new(),
+        done: false,
+    }))
 }
 
 struct Still {
     input: Box<dyn ByteSource>,
-    prefix: [u8; 33],
+    prefix: Vec<u8>,
     header: ContainerHeader,
     health: StreamHealth,
     done: bool,

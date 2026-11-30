@@ -58,7 +58,7 @@ pub use time::{
     WrappingExt, cmp_q, gcd, reduce, rescale, rescale_q, rescale_q_rnd, rescale_rnd,
 };
 pub use traits::{
-    CodecContext, Decoder, DecoderDescriptor, DecoderFactory, DemuxItem, DemuxOptions,
+    ApngOptions, CodecContext, Decoder, DecoderDescriptor, DecoderFactory, DemuxItem, DemuxOptions,
     DemuxPurpose, Demuxer, DemuxerDescriptor, DemuxerFactory, EmptyOggLink, EncodeHint, Encoder,
     EncoderDescriptor, EncoderFactory, Muxer, MuxerDescriptor, MuxerFactory, OptionKind,
     OptionSchema, PassMode, ProbeLimits, parse_bool_option,
