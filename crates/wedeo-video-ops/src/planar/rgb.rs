@@ -28,6 +28,32 @@ impl Packed {
         Some(Self { offsets, step })
     }
 }
+/// Specialize the six channel orders once per picture. Fixed array lanes let
+/// the compiler vectorize the row shuffle without alignment assumptions.
+type ShuffleRow = fn(&[[u8; 4]], &mut [[u8; 4]]);
+fn shuffle_row<const A: usize, const B: usize, const C: usize, const D: usize>(
+    src: &[[u8; 4]],
+    dst: &mut [[u8; 4]],
+) {
+    for (to, from) in dst.iter_mut().zip(src) {
+        *to = [from[A], from[B], from[C], from[D]];
+    }
+}
+fn packed_shuffle(src: Packed, dst: Packed) -> Option<ShuffleRow> {
+    let mut order = [0; 4];
+    for channel in 0..4 {
+        order[dst.offsets[channel]] = src.offsets[channel];
+    }
+    match order {
+        [0, 1, 2, 3] => None,
+        [0, 3, 2, 1] => Some(shuffle_row::<0, 3, 2, 1>),
+        [1, 2, 3, 0] => Some(shuffle_row::<1, 2, 3, 0>),
+        [2, 1, 0, 3] => Some(shuffle_row::<2, 1, 0, 3>),
+        [3, 0, 1, 2] => Some(shuffle_row::<3, 0, 1, 2>),
+        [3, 2, 1, 0] => Some(shuffle_row::<3, 2, 1, 0>),
+        _ => unreachable!("invalid packed RGB channel mapping"),
+    }
+}
 mod wide;
 pub fn supports(src: PixelLayout, dst: PixelLayout) -> bool {
     let rgb = |l: PixelLayout| {
@@ -456,6 +482,35 @@ impl Scaler {
         let planes = frame
             .planes()
             .ok_or_else(|| unsupported("requires CPU picture"))?;
+        if let Some(src) = source
+            && src.step == 4
+            && dst.step == 4
+        {
+            if let Some(shuffle) = packed_shuffle(src, dst) {
+                let mut plane = BorderedPlane::new_reused(
+                    pool,
+                    frame.width as usize * 4,
+                    frame.height as usize,
+                    BorderPadding::NONE,
+                );
+                for y in 0..frame.height as usize {
+                    let bytes = frame.width as usize * 4;
+                    let source = planes
+                        .first()
+                        .and_then(|p| p.row(y))
+                        .and_then(|r| r.get(..bytes))
+                        .ok_or_else(|| unsupported("short packed RGB row"))?;
+                    let dest = plane.row_mut(y).expect("allocated RGB row");
+                    shuffle(
+                        source.as_chunks::<4>().0,
+                        dest[..bytes].as_chunks_mut::<4>().0,
+                    );
+                }
+                frame.storage = VideoStorage::Cpu(vec![plane]);
+            }
+            frame.layout = self.dst.layout;
+            return Ok(true);
+        }
         let mut output = alloc(pool, self.dst.layout, frame.width, frame.height);
         let accelerated = cfg!(target_arch = "x86_64")
             && frame.width >= 16

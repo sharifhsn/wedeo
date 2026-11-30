@@ -1,8 +1,9 @@
 //! Reconstruct a subframe in its native sample domain before canvas composition.
 use super::{Factory, MAX_PIXELS, Rectangle, Subframe, bad, le32};
 use image_webp::WebPDecoder;
-use oxideav_vp8::Vp8DecoderState;
+use oxideav_vp8::decode_vp8_with_max_pixels;
 use std::io::Cursor;
+use std::sync::Arc;
 use wedeo_core::*;
 
 pub(super) fn lossy_color() -> ColorDesc {
@@ -108,11 +109,18 @@ impl Background {
         })
     }
 }
+struct SharedSamples(Arc<Vec<u8>>);
+impl ExternalCpuBuffer for SharedSamples {
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
 struct Raster {
     w: usize,
     h: usize,
     layout: PixelLayout,
-    planes: Vec<Vec<u8>>,
+    planes: Vec<Arc<Vec<u8>>>,
 }
 impl Raster {
     fn blank(w: usize, h: usize, layout: PixelLayout, bg: Background) -> Self {
@@ -125,6 +133,7 @@ impl Raster {
                     vec![bg.yuva[i]; stride * rows]
                 }
             })
+            .map(Arc::new)
             .collect();
         Self {
             w,
@@ -144,7 +153,7 @@ impl Raster {
                 w,
                 h,
                 layout: PixelLayout::ARGB8,
-                planes: vec![rgba],
+                planes: vec![Arc::new(rgba)],
             });
         }
         if s.data.len() < 10 || s.data[0] & 1 != 0 || s.data[3..6] != [0x9d, 0x01, 0x2a] {
@@ -154,10 +163,7 @@ impl Raster {
         if (dims(6), dims(8)) != (w, h) {
             return Err(bad("VP8 dimensions disagree with ANMF"));
         }
-        let f = Vp8DecoderState::new()
-            .with_max_pixels_per_frame(MAX_PIXELS)
-            .decode_frame(s.data)
-            .map_err(bad)?;
+        let f = decode_vp8_with_max_pixels(s.data, MAX_PIXELS).map_err(bad)?;
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
         if f.y.len() != w * h || f.u.len() != cw * ch || f.v.len() != cw * ch {
@@ -171,7 +177,7 @@ impl Raster {
             w,
             h,
             layout: PixelLayout::YUVA420P,
-            planes: vec![f.y, f.u, f.v, a],
+            planes: vec![Arc::new(f.y), Arc::new(f.u), Arc::new(f.v), Arc::new(a)],
         })
     }
     fn frame(&self, p: &Packet, color: ColorDesc, layout: PixelLayout) -> VideoFrame {
@@ -182,7 +188,13 @@ impl Raster {
             .enumerate()
             .map(|(i, b)| {
                 let (w, h) = layout.plane_dims(self.w as u32, self.h as u32, i).unwrap();
-                BorderedPlane::from_buffer(Buffer::from_slice(b), 0, w as isize, w, h)
+                BorderedPlane::from_buffer(
+                    Buffer::from_external(Box::new(SharedSamples(Arc::clone(b)))),
+                    0,
+                    w as isize,
+                    w,
+                    h,
+                )
             })
             .collect();
         let mut out = VideoFrame::from_planes(self.w as u32, self.h as u32, layout, planes);
@@ -216,22 +228,21 @@ impl Raster {
             w: self.w,
             h: self.h,
             layout: PixelLayout::ARGB8,
-            planes: vec![pixels],
+            planes: vec![Arc::new(pixels)],
         }
     }
     fn clear(&mut self, r: Rectangle, bg: Background) {
         if self.layout == PixelLayout::ARGB8 {
+            let plane = Arc::make_mut(&mut self.planes[0]);
             for y in r.y..r.y + r.h {
                 let start = (y * self.w + r.x) * 4;
-                for px in self.planes[0][start..start + 4 * r.w]
-                    .as_chunks_mut::<4>()
-                    .0
-                {
+                for px in plane[start..start + 4 * r.w].as_chunks_mut::<4>().0 {
                     *px = bg.argb;
                 }
             }
         } else {
             for (i, plane) in self.planes.iter_mut().enumerate() {
+                let plane = Arc::make_mut(plane);
                 let sub = if i == 1 || i == 2 { 2 } else { 1 };
                 let stride = self.w.div_ceil(sub);
                 for y in r.y / sub..r.y / sub + r.h.div_ceil(sub) {
@@ -243,9 +254,10 @@ impl Raster {
     }
     fn draw(&mut self, r: Rectangle, src: &Raster, replace: bool) {
         if self.layout == PixelLayout::ARGB8 {
+            let output = Arc::make_mut(&mut self.planes[0]);
             for y in 0..r.h {
                 let at = ((r.y + y) * self.w + r.x) * 4;
-                let dst = &mut self.planes[0][at..at + r.w * 4];
+                let dst = &mut output[at..at + r.w * 4];
                 let line = &src.planes[0][y * r.w * 4..(y + 1) * r.w * 4];
                 if replace {
                     dst.copy_from_slice(line);
@@ -272,6 +284,12 @@ impl Raster {
             }
             return;
         }
+        let [y_plane, u_plane, v_plane, alpha_plane] = self.planes.as_mut_slice() else {
+            unreachable!("four-plane YUVA canvas")
+        };
+        let y_plane = Arc::make_mut(y_plane);
+        let mut chroma = [Arc::make_mut(u_plane), Arc::make_mut(v_plane)];
+        let alpha_plane = Arc::make_mut(alpha_plane);
         // Chroma uses the ceiling mean alpha in its 2x2 tile, including
         // single-row/column edges. Read destination alpha before overwriting it.
         for cy in 0..r.h.div_ceil(2) {
@@ -285,14 +303,14 @@ impl Raster {
                     for y in cy * 2..(cy * 2 + 2).min(r.h) {
                         for x in cx * 2..(cx * 2 + 2).min(r.w) {
                             fg += u32::from(src.planes[3][y * r.w + x]);
-                            bg += u32::from(self.planes[3][(r.y + y) * self.w + r.x + x]);
+                            bg += u32::from(alpha_plane[(r.y + y) * self.w + r.x + x]);
                             count += 1;
                         }
                     }
                 }
-                for i in [1, 2] {
-                    let d = &mut self.planes[i][di];
-                    let s = src.planes[i][si];
+                for (i, plane) in chroma.iter_mut().enumerate() {
+                    let d = &mut plane[di];
+                    let s = src.planes[i + 1][si];
                     if replace || fg == 255 * count {
                         *d = s;
                     } else if fg != 0 {
@@ -308,12 +326,12 @@ impl Raster {
                 let di = (r.y + y) * self.w + r.x + x;
                 let fa = src.planes[3][si];
                 if replace || fa == 255 {
-                    self.planes[0][di] = src.planes[0][si];
-                    self.planes[3][di] = fa;
+                    y_plane[di] = src.planes[0][si];
+                    alpha_plane[di] = fa;
                 } else if fa != 0 {
-                    let mix = Blend::new(fa, self.planes[3][di]);
-                    self.planes[0][di] = mix.sample(src.planes[0][si], self.planes[0][di]);
-                    self.planes[3][di] = mix.alpha;
+                    let mix = Blend::new(fa, alpha_plane[di]);
+                    y_plane[di] = mix.sample(src.planes[0][si], y_plane[di]);
+                    alpha_plane[di] = mix.alpha;
                 }
             }
         }
@@ -425,26 +443,32 @@ impl Pictures {
         let tile = Raster::decode(&s, r)?;
         let key = p.flags.contains(PacketFlags::KEY);
         let replace = r.flags & 2 != 0 || !s.lossless && s.alpha.is_none();
-        if key || r.flags & 2 != 0 && (r.x, r.y, r.w, r.h) == (0, 0, self.w, self.h) {
-            self.canvas = None;
-        }
-        let canvas = if let Some(c) = self.canvas.as_mut() {
-            if c.layout != PixelLayout::ARGB8 && tile.layout == PixelLayout::ARGB8 {
-                *c = c.to_argb();
-            }
-            if let Some(prev) = self.previous.filter(|v| v.flags & 1 != 0) {
-                c.clear(prev, self.bg);
-            }
-            c
+        let full = (r.x, r.y, r.w, r.h) == (0, 0, self.w, self.h);
+        if full && replace && (key || r.flags & 2 != 0) {
+            self.canvas = Some(tile);
         } else {
-            self.canvas
-                .insert(Raster::blank(self.w, self.h, tile.layout, self.bg))
-        };
-        if canvas.layout == PixelLayout::ARGB8 && tile.layout != canvas.layout {
-            canvas.draw(r, &tile.to_argb(), replace);
-        } else {
-            canvas.draw(r, &tile, replace);
+            if key || r.flags & 2 != 0 && (r.x, r.y, r.w, r.h) == (0, 0, self.w, self.h) {
+                self.canvas = None;
+            }
+            let canvas = if let Some(c) = self.canvas.as_mut() {
+                if c.layout != PixelLayout::ARGB8 && tile.layout == PixelLayout::ARGB8 {
+                    *c = c.to_argb();
+                }
+                if let Some(prev) = self.previous.filter(|v| v.flags & 1 != 0) {
+                    c.clear(prev, self.bg);
+                }
+                c
+            } else {
+                self.canvas
+                    .insert(Raster::blank(self.w, self.h, tile.layout, self.bg))
+            };
+            if canvas.layout == PixelLayout::ARGB8 && tile.layout != canvas.layout {
+                canvas.draw(r, &tile.to_argb(), replace);
+            } else {
+                canvas.draw(r, &tile, replace);
+            }
         }
+        let canvas = self.canvas.as_ref().expect("rendered WebP canvas");
         self.previous = Some(r);
         if !s.lossless {
             self.color = lossy_color();
