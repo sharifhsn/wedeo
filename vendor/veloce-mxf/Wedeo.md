@@ -1,0 +1,5 @@
+The published veloce-mxf 0.1.7 crate has SHA-256 f77fe38d2acec19cd0581aa58bdc963590aadf9a8e0822f56fbe3f5c8d7b2092. Its Cargo metadata records revision 5c7020d62a869ace14af43aa5bfe9c49499c6bea at crates/mxf and credits the Veloce Multimedia Contributors. The upstream manifest offers MIT or Apache-2.0 licensing. The Apache-2.0 license is included.
+
+Wedeo extends the existing writer with ST 422 JPEG 2000 essence and the picture's actual SIZ subdescriptor, and uses nearest-sample rounding for fractional sound edit units. The changes are in src/write. Compare the output labels, subdescriptor fields, packet tables and component bytes with the pinned FFmpeg 9.1 MXF oracle before updating.
+
+The writer emits independent optional SMPTE color labels, the reference levels matching full or studio range, and field dominance/separate-field geometry for interlaced ProRes. The reader exposes the chroma range from the source descriptor and prints the full frame field for high-rate PCM timecodes. The published source, tests, package metadata and attribution are retained. The local edits also touch src/essence.rs and src/file.rs.

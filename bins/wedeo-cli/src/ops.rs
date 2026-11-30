@@ -4730,7 +4730,9 @@ fn muxer_supports_media(fmt: &str, mt: MediaType) -> bool {
         "ogg" | "oga" | "opus" | "wav" | "au" | "ac3" | "adts" | "latm" | "flac" | "wv"
         | "aiff" | "aifc" | "caf" => mt == MediaType::Audio,
         "rawvideo" | "ivf" | "hevc" | "image2pipe" => mt == MediaType::Video,
-        "mp4" | "mov" | "mpegts" | "avi" => matches!(mt, MediaType::Video | MediaType::Audio),
+        "mp4" | "mov" | "mpegts" | "avi" | "mxf" | "mxf_opatom" => {
+            matches!(mt, MediaType::Video | MediaType::Audio)
+        }
         "matroska" | "mkv" | "webm" => {
             matches!(
                 mt,

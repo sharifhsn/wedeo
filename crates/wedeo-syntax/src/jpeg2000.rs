@@ -63,8 +63,34 @@ fn codestream(mut bytes: &[u8]) -> Result<(&[u8], Option<u32>)> {
     }
     Err(invalid("missing JPEG 2000 SOC/SIZ"))
 }
-pub fn signal(bytes: &[u8]) -> Result<Signal> {
-    let (b, color) = codestream(bytes)?;
+/// Complete Part 1 codestream for MXF essence, excluding a JP2 wrapper and
+/// trailing JP2 metadata. Header probes may be partial; an output packet may not.
+pub fn essence(mut bytes: &[u8]) -> Result<&[u8]> {
+    if !bytes.starts_with(&[0xff, 0x4f]) {
+        loop {
+            let (tag, start, end) =
+                box_fields(bytes).ok_or_else(|| invalid("missing JP2 codestream"))?;
+            let payload = bytes
+                .get(start..end)
+                .ok_or_else(|| invalid("incomplete JP2 box"))?;
+            if &tag == b"jp2c" {
+                bytes = payload;
+                break;
+            }
+            bytes = &bytes[end..];
+        }
+    }
+    if !bytes.starts_with(&[0xff, 0x4f]) || !bytes.ends_with(&[0xff, 0xd9]) {
+        return Err(invalid("incomplete JPEG 2000 codestream"));
+    }
+    Ok(bytes)
+}
+/// Complete SIZ payload from Rsiz through the final component sampling factors.
+pub fn siz_payload(bytes: &[u8]) -> Result<&[u8]> {
+    let (b, _) = codestream(bytes)?;
+    Ok(&b[6..siz_end(b)?])
+}
+fn siz_end(b: &[u8]) -> Result<usize> {
     if b.len() < 42 || !b.starts_with(&[0xff, 0x4f, 0xff, 0x51]) {
         return Err(invalid("short or missing JPEG 2000 SIZ"));
     }
@@ -76,6 +102,12 @@ pub fn signal(bytes: &[u8]) -> Result<Signal> {
     if usize::from(u16::from_be_bytes([b[4], b[5]])) != end - 4 || b.len() < end {
         return Err(invalid("bad JPEG 2000 SIZ length"));
     }
+    Ok(end)
+}
+pub fn signal(bytes: &[u8]) -> Result<Signal> {
+    let (b, color) = codestream(bytes)?;
+    let end = siz_end(b)?;
+    let count = (end - 42) / 3;
     let cs = &b[42..end];
     let mut depth = 0;
     let mut dx = [0u8; 4];

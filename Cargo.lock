@@ -2819,8 +2819,6 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "veloce-mxf"
 version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f77fe38d2acec19cd0581aa58bdc963590aadf9a8e0822f56fbe3f5c8d7b2092"
 
 [[package]]
 name = "veloster-mpeg2v"

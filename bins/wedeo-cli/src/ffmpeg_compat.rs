@@ -399,6 +399,7 @@ fn parse_ffmpeg_args(reg: &Registry, args: &[String]) -> Result<FfmpegAction> {
                 let assignment = next_arg(args, &mut i, flag)?;
                 stream_tags.push(crate::stream_map::StreamTag::parse(selector, &assignment)?);
             }
+            "-timecode" => tags.push(("timecode".to_owned(), next_arg(args, &mut i, arg)?)),
             "-metadata" | "-metadata:g" => {
                 let kv = next_arg(args, &mut i, "-metadata")?;
                 if let Some((k, v)) = kv.split_once('=') {

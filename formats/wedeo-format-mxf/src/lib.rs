@@ -11,8 +11,11 @@ fn bad(s: impl ToString) -> Error {
 fn ioerr(e: io::Error) -> Error {
     Error::io("mxf", &e)
 }
+mod color;
+mod muxer;
 pub fn register(reg: &mut Registry) {
     reg.register_demuxer(Arc::new(Factory));
+    muxer::register(reg);
 }
 // Veloce reads index keys through its own 64 KiB window. Buffering that
 // window again reads past requested payloads at every noncontiguous offset.
@@ -313,6 +316,9 @@ fn track(
                     i64::from(i32::MAX),
                 );
                 video.sar = Rational::new(n, den);
+            }
+            if let Some(d) = &t.picture {
+                color::refine(&mut video.color, d);
             }
             video.avg_frame_rate = edit.invert();
             let delay = if codec == CodecId::Mpeg2video {
