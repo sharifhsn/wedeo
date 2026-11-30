@@ -410,8 +410,12 @@ pub fn build(
             spec.clock.demux_options.with_probe(auto_probe),
         )?;
         let demux = crate::ops::prepare_image_input(reg, demux, req, automatic, out_fmt)?;
-        let demux =
-            crate::input_clock::hevc::transcode_input(demux, req, spec.clock.demux_options.probe)?;
+        let demux = crate::input_clock::video_probe::transcode_input(
+            demux,
+            req,
+            spec.clock.demux_options.probe,
+            out_fmt,
+        )?;
         let mut header = demux.header().clone();
         spec.layouts.apply_input(&mut header)?;
         headers.push(header);

@@ -2353,10 +2353,11 @@ fn build_transcode_graph(
                 .unwrap_or_default(),
         )?;
         demuxer = prepare_image_input(reg, demuxer, req, req.stream_maps.is_empty(), &out_fmt)?;
-        demuxer = crate::input_clock::hevc::transcode_input(
+        demuxer = crate::input_clock::video_probe::transcode_input(
             demuxer,
             req,
             clock.and_then(|c| c.demux_options.probe),
+            &out_fmt,
         )?;
         let selected = if let Some(layouts) = req
             .ffmpeg_input_layouts

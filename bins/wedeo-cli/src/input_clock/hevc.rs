@@ -3,14 +3,6 @@
 use super::*;
 use std::collections::VecDeque;
 
-struct Probed {
-    demuxer: Box<dyn Demuxer>,
-    header: ContainerHeader,
-    prefix: VecDeque<Packet>,
-    report: bool,
-    read_through: u64,
-}
-
 fn timing(packet: &Packet) -> (Option<Rational>, Option<u64>) {
     for side in &packet.side_data {
         if let SideData::ElementaryPictureTiming { rate, lookahead } = side {
@@ -22,17 +14,6 @@ fn timing(packet: &Packet) -> (Option<Rational>, Option<u64>) {
         }
     }
     (None, None)
-}
-
-pub(crate) fn transcode_input(
-    demuxer: Box<dyn Demuxer>,
-    request: &crate::ops::TranscodeReq,
-    limits: Option<ProbeLimits>,
-) -> Result<Box<dyn Demuxer>> {
-    if request.no_video || request.video_codec.as_deref() == Some("copy") {
-        return Ok(demuxer);
-    }
-    probe_rate(demuxer, limits.unwrap_or_default(), None)
 }
 
 pub(crate) fn probe_rate(
@@ -83,46 +64,20 @@ pub(crate) fn probe_rate(
             break;
         }
     }
-    Ok(Box::new(Probed {
+    Ok(super::video_probe::replay(
         demuxer,
         header,
         prefix,
-        report: report_packets.is_some(),
-        read_through,
-    }))
+        report_packets.map(|_| read_through),
+    ))
 }
 
-impl Demuxer for Probed {
-    fn header(&self) -> &ContainerHeader {
-        &self.header
-    }
-    fn read_packet(&mut self) -> Result<RecvStatus<Packet>> {
-        match self.prefix.pop_front() {
-            Some(packet) => Ok(RecvStatus::Ready(packet)),
-            None => {
-                let mut result = self.demuxer.read_packet()?;
-                // After stream discovery libavformat uses the inverse track time
-                // base for an elementary stream with no signaled real rate.
-                if self.report
-                    && let RecvStatus::Ready(packet) = &mut result
-                    && {
-                        let (rate, needed) = timing(packet);
-                        rate.is_none() && needed.is_none_or(|n| n > self.read_through)
-                    }
-                {
-                    packet.duration = 1;
-                }
-                Ok(result)
-            }
-        }
-    }
-    fn seek(&mut self, target: SeekTarget) -> Result<()> {
-        self.demuxer.seek(target)?;
-        self.prefix.clear();
-        Ok(())
-    }
-    fn health(&self) -> &StreamHealth {
-        self.demuxer.health()
+// libavformat uses the inverse time base after probing an elementary stream
+// with no signaled rate, once queued parser output from the last read is spent.
+pub(super) fn post_probe(packet: &mut Packet, end: u64) {
+    let (rate, needed) = timing(packet);
+    if rate.is_none() && needed.is_none_or(|at| at > end) {
+        packet.duration = 1;
     }
 }
 

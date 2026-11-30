@@ -1,6 +1,7 @@
 //! Apply FFmpeg's per-file timestamp offset once, before stream selection.
 mod edits;
 pub(crate) mod hevc;
+pub(crate) mod video_probe;
 pub(crate) use edits::movie_video_output;
 mod transport;
 pub(crate) use edits::SourceAudio;
