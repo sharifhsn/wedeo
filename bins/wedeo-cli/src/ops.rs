@@ -2937,6 +2937,17 @@ fn build_transcode_graph(
                         range: output_option("color_range")
                             .or((out_codec_id == CodecId::Mjpeg).then_some("full"))
                             .map(str::to_owned),
+                        // Bare HEVC has no packet clock. FFmpeg assigns presentation
+                        // timestamps in decoded order from its VPS/SPS rate, or 25 fps.
+                        elementary_clock: (in_track.codec_id == CodecId::Hevc
+                            && !in_track.time_base.is_valid())
+                        .then(|| {
+                            if vp.avg_frame_rate.is_valid() {
+                                vp.avg_frame_rate.invert()
+                            } else {
+                                Rational::new(1, 25)
+                            }
+                        }),
                         strict: req.strict,
                     },
                 )?;

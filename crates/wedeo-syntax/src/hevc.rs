@@ -349,16 +349,34 @@ impl HevcAnnexBFramer {
 
 fn access_unit_params(_unit: &[u8]) -> Option<crate::raw::FrameParams> {
     #[cfg(feature = "hevc-sps")]
+    let mut vps_rate = [None; 16];
+    #[cfg(feature = "hevc-sps")]
     for n in iter_annexb_nals(_unit) {
         let n = n.ok()?;
         if n.header.nal_unit_type.is_coded_slice() {
             break;
+        }
+        if n.header.nal_unit_type == HevcNalUnitType::Vps
+            && n.header.nuh_layer_id == 0
+            && let Ok(nal) = oxideav_h265::hvcc::nal_unit_from_coded(n.raw)
+            && let Ok(vps) = oxideav_h265::vps::HevcVps::parse(&nal.rbsp)
+            && let Some(t) = vps.timing_info
+        {
+            vps_rate[usize::from(vps.vps_id)] = Some((t.time_scale, t.num_units_in_tick));
         }
         if n.header.nal_unit_type == HevcNalUnitType::Sps && n.header.nuh_layer_id == 0 {
             let nal = oxideav_h265::hvcc::nal_unit_from_coded(n.raw).ok()?;
             let sps = oxideav_h265::SeqParameterSet::parse(&nal.rbsp).ok()?;
             let g = Geometry::from_parsed(&sps).ok()?;
             let mut video = VideoStreamParams::new(g.width, g.height, g.layout);
+            let timing = vps_rate[usize::from(sps.vps_id)].or_else(|| {
+                let t = sps.vui_parameters.as_ref()?.timing_info.as_ref()?;
+                Some((t.time_scale, t.num_units_in_tick))
+            });
+            if let Some((scale, tick)) = timing.filter(|&(scale, tick)| scale > 0 && tick > 0) {
+                let (num, den, _) = wedeo_core::reduce(i64::from(scale), i64::from(tick), 1 << 30);
+                video.avg_frame_rate = wedeo_core::Rational::new(num, den);
+            }
             fill_sps_color(&sps, &mut video.color);
             return Some(crate::raw::FrameParams {
                 stream_params: Some(StreamParams::Video(video)),

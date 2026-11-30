@@ -11,6 +11,7 @@ pub(crate) struct Request {
     pub flags: Option<String>,
     pub range: Option<String>,
     pub strict: bool,
+    pub elementary_clock: Option<Rational>,
 }
 
 enum Stage {
@@ -46,6 +47,7 @@ pub(super) struct CpuChain {
     input: VideoContract,
     output: VideoContract,
     reported: Vec<SwsOpList>,
+    display_index: i64,
     stages: Vec<Stage>,
     pool: Arc<BufferPool>,
 }
@@ -59,6 +61,7 @@ impl CpuChain {
             input,
             output,
             reported: program.ops,
+            display_index: 0,
             stages: program.stages,
             pool: BufferPool::new(),
         })
@@ -131,6 +134,17 @@ impl VideoFilter for CpuChain {
             != (self.input.width, self.input.height, self.input.layout)
         {
             self.rebuild(&frame)?;
+        }
+        if let Some(base) = self.request.elementary_clock {
+            if !frame.pts.is_known() && !frame.time_base.is_valid() {
+                frame.time_base = base;
+                frame.pts = Timestamp::new(self.display_index);
+                frame.duration = 1;
+            }
+            self.display_index = self
+                .display_index
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid_data("video clock", "picture timestamp overflow"))?;
         }
         for stage in &mut self.stages {
             match stage {
