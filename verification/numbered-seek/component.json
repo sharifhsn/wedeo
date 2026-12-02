@@ -1,0 +1,11 @@
+{
+  "kernel": "bins/wedeo-cli/src/input_clock/image_sequence/clock.rs",
+  "mutation": {
+    "from": "if frame < start || frame >= end",
+    "to": "if frame <= start || frame >= end"
+  },
+  "oracle_reference": "fftools/ffmpeg_demux.c, libavutil/mathematics.c, libavfilter/trim.c, libavformat/img2dec.c",
+  "c_to_spec": "manually reviewed",
+  "contract": "For a zero-origin constant-rate image sequence, nonnegative integer-microsecond input seek, representable frame tick and optional output frame cap, retain the ordered suffix starting at the nearest tick (positive ties round up).",
+  "trusted_boundary": "Presentation order, CLI routing, C-to-model correspondence, upstream Verus libraries, solver, compiler and platform."
+}

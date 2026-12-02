@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build Wedeo, check shared Rust with Verus, and replay the pinned FFmpeg oracle."""
 
+from contextlib import contextmanager
 import argparse
 import datetime
 import fcntl
@@ -22,9 +23,17 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 LAB = ROOT.parent
-SUITE = HERE / "numbered-seek"
-KERNEL = Path("bins/wedeo-cli/src/input_clock/image_sequence/clock.rs")
 LOCK = json.loads((HERE / "toolchain.json").read_text())
+
+
+@contextmanager
+def timed(receipt, name):
+    start = time.monotonic()
+    try:
+        yield
+    finally:
+        timings = receipt.setdefault("stage_seconds", {})
+        timings[name] = round(time.monotonic() - start, 4)
 
 
 def sha(path):
@@ -79,14 +88,19 @@ def prove(verifier, tool, rust, source, env, directory, negative=False):
 
 
 def verify(options, receipt, state):
+    suite = HERE / options.component
+    component = json.loads((suite / "component.json").read_text())
+    kernel = Path(component["kernel"])
+    receipt.update(
+        component=options.component,
+        contract=component["contract"],
+        c_to_spec=component["c_to_spec"],
+        trusted_boundary=component["trusted_boundary"],
+    )
     tools = options.verus.resolve()
     rust = options.rust.resolve()
     for name, h in LOCK["verus_files"].items():
         checked(tools / name, h)
-    ff = options.ffmpeg.resolve()
-    fp = ff.with_name("ffprobe")
-    checked(ff, LOCK["ffmpeg"])
-    checked(fp, LOCK["ffprobe"])
     env = os.environ.copy()
     env.update(
         PATH=f"{rust / 'bin'}:{env['PATH']}",
@@ -107,26 +121,33 @@ def verify(options, receipt, state):
         rustc=version,
         source_commit=execute(["git", "rev-parse", "HEAD"], ROOT, env, 20).strip(),
         worktree_status=execute(["git", "status", "--short"], ROOT, env, 30).strip(),
-        kernel_sha256=sha(ROOT / KERNEL),
-        proof_sha256=sha(SUITE / "proof.rs"),
+        kernel_sha256=sha(ROOT / kernel),
+        proof_sha256=sha(suite / "proof.rs"),
     )
-    for p in [ROOT / KERNEL, SUITE / "proof.rs"]:
+    for p in [ROOT / kernel, suite / "proof.rs"]:
         if re.search(
             r"\b(?:assume|admit|assume_specification|external_body|trusted)\b",
             p.read_text(),
         ):
             raise RuntimeError(f"review trusted escape in {p}")
-    spec = importlib.util.spec_from_file_location(
-        "wedeo_seek_cases", SUITE / "cases.py"
-    )
-    cases = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(cases)
     full = options.mode == "release"
     with tempfile.TemporaryDirectory(dir=state / "tmp") as td:
         tmp = Path(td)
-        receipt["verus"] = prove(
-            tools / "rust_verify", tools, rust, SUITE / "proof.rs", env, tmp
+        with timed(receipt, "verus"):
+            receipt["verus"] = prove(
+                tools / "rust_verify", tools, rust, suite / "proof.rs", env, tmp
+            )
+        if options.mode == "proof":
+            return
+        ff = options.ffmpeg.resolve()
+        fp = ff.with_name("ffprobe")
+        checked(ff, LOCK["ffmpeg"])
+        checked(fp, LOCK["ffprobe"])
+        spec = importlib.util.spec_from_file_location(
+            "wedeo_component_cases", suite / "cases.py"
         )
+        cases = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cases)
         cargo = [
             rust / "bin/cargo",
             "build",
@@ -140,8 +161,10 @@ def verify(options, receipt, state):
         ]
         pin = options.target.resolve() / "release/wedeo"
         with options.build_lock.open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            execute(cargo, ROOT, env, 1200)
+            with timed(receipt, "build_lock_wait"):
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            with timed(receipt, "cargo_build"):
+                execute(cargo, ROOT, env, 1200)
             # A private snapshot keeps a concurrent Cargo relink from changing the tested bytes.
             snapshot = tmp / "wedeo"
             shutil.copyfile(pin, snapshot)
@@ -158,6 +181,7 @@ def verify(options, receipt, state):
                 me = {
                     **env,
                     "WEDEO_MUTATION_DIR": str(tmp),
+                    "WEDEO_MUTATION_SPEC": str(suite / "component.json"),
                     "RUSTC_WRAPPER": str(wrapper),
                 }
                 # stdout/stderr and final binary for the ordinary build are isolated
@@ -170,31 +194,41 @@ def verify(options, receipt, state):
                     "--cfg",
                     f'wedeo_seek_run="{tmp.name}"',
                 ]
-                execute(cmd, ROOT, me, 1200)
+                with timed(receipt, "mutant_build"):
+                    execute(cmd, ROOT, me, 1200)
                 mutant = tmp / "mutant-wedeo"
                 receipt["mutant_cli_sha256"] = sha(mutant)
         if full:
             shadow = tmp / "proof-mutant"
-            m = shadow / KERNEL
+            m = shadow / kernel
             m.parent.mkdir(parents=True)
-            shutil.copyfile(tmp / "src/input_clock/image_sequence/clock.rs", m)
-            test = shadow / "verification/numbered-seek/proof.rs"
+            shutil.copyfile(tmp / "src" / kernel.relative_to("bins/wedeo-cli/src"), m)
+            test = shadow / suite.relative_to(ROOT) / "proof.rs"
             test.parent.mkdir(parents=True)
-            shutil.copyfile(SUITE / "proof.rs", test)
-            receipt["mutant_verus"] = prove(
-                tools / "rust_verify", tools, rust, test, env, tmp, True
-            )
+            shutil.copyfile(suite / "proof.rs", test)
+            with timed(receipt, "mutant_verus"):
+                receipt["mutant_verus"] = prove(
+                    tools / "rust_verify", tools, rust, test, env, tmp, True
+                )
         receipt["binary_sha256"] = sha(snapshot)
-        receipt.update(
-            cases.compare(
-                snapshot, ff, fp, LOCK["ffmpeg"], tmp, state / "cache", full, mutant
+        with timed(receipt, "cli_comparison"):
+            receipt.update(
+                cases.compare(
+                    snapshot, ff, fp, LOCK["ffmpeg"], tmp, state / "cache", full, mutant
+                )
             )
-        )
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("mode", choices=("fast", "release"), nargs="?", default="fast")
+    p.add_argument(
+        "mode", choices=("proof", "fast", "release"), nargs="?", default="fast"
+    )
+    p.add_argument(
+        "--component",
+        choices=sorted(x.parent.name for x in HERE.glob("*/component.json")),
+        default="numbered-seek",
+    )
     p.add_argument(
         "--verus",
         type=Path,
@@ -205,12 +239,23 @@ def main():
     )
     p.add_argument("--ffmpeg", type=Path, default=LAB / "numbered-oracle/ffmpeg")
     p.add_argument("--target", type=Path, default=LAB / "target")
-    p.add_argument("--state", type=Path, default=LAB / "evidence/verus-seek")
+    p.add_argument("--state", type=Path, default=None)
     p.add_argument(
         "--build-lock", type=Path, default=Path("/tmp/ty-stale-triage-cargo.lock")
     )
     a = p.parse_args()
-    state = a.state.resolve()
+    state = (
+        a.state
+        or (
+            LAB
+            / "evidence"
+            / (
+                "verus-seek"
+                if a.component == "numbered-seek"
+                else f"verus-{a.component}"
+            )
+        )
+    ).resolve()
     (state / "tmp").mkdir(parents=True, exist_ok=True)
     (state / "cache").mkdir(exist_ok=True)
     with (state / "run.lock").open("a") as lock:
@@ -238,9 +283,13 @@ def main():
         finally:
             record["seconds"] = round(time.monotonic() - start, 3)
             save()
-        print(
-            f"{record['verus']}\n{len(record['cases'])} CLI comparisons, {len(record['archives'])} archive clocks; {dest}"
-        )
+        print(record["verus"])
+        print(json.dumps(record["stage_seconds"], sort_keys=True))
+        if a.mode != "proof":
+            print(
+                f"{len(record['cases'])} CLI cases, {len(record['archives'])} archive clocks"
+            )
+        print(dest)
 
 
 if __name__ == "__main__":

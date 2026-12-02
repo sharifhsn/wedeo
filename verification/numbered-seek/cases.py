@@ -4,6 +4,7 @@ import hashlib
 import json
 import struct
 import subprocess
+import time
 import zlib
 from pathlib import Path
 
@@ -12,7 +13,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def run(argv, cwd):
+def invoke(argv, cwd):
     result = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=30)
     if result.returncode:
         raise RuntimeError(f"{argv}: {result.stderr.decode(errors='replace')[-1200:]}")
@@ -60,6 +61,26 @@ def cases(full):
 
 
 def compare(pin, ff, fp, oracle_hash, directory, cache, full, mutant=None):
+    subprocess_seconds = {
+        "oracle": 0.0,
+        "readback_probe": 0.0,
+        "wedeo": 0.0,
+        "mutant": 0.0,
+    }
+
+    def run(argv, cwd):
+        engine = {
+            str(ff): "oracle",
+            str(fp): "readback_probe",
+            str(pin): "wedeo",
+            str(mutant): "mutant",
+        }[argv[0]]
+        started = time.monotonic()
+        try:
+            return invoke(argv, cwd)
+        finally:
+            subprocess_seconds[engine] += time.monotonic() - started
+
     checksums, originals = fixtures(directory)
     rows, clocks = [], []
     for group, num, den, us, cap in cases(full):
@@ -100,8 +121,26 @@ def compare(pin, ff, fp, oracle_hash, directory, cache, full, mutant=None):
             pending.replace(entry)
         got = run([str(pin), "ffmpeg", "-v", "error", *raw], directory)
         if got != reference:
+            frame_bytes = len(originals[0])
+            index = next(
+                (i for i, (a, b) in enumerate(zip(got, reference)) if a != b),
+                min(len(got), len(reference)),
+            )
+            f = index // frame_bytes
+
+            def identify(data):
+                picture = data[f * frame_bytes : (f + 1) * frame_bytes]
+                if not picture:
+                    return "EOF"
+                return (
+                    originals.index(picture)
+                    if picture in originals
+                    else digest(picture)
+                )
+
             raise AssertionError(
-                f"Wedeo differs at {num}/{den} {us}us: {len(got)}/{len(reference)} bytes"
+                f"{num}/{den} seek={us}us first mismatch at output frame {f}, byte {index}: "
+                f"expected source {identify(reference)}, got {identify(got)}; input and oracle key {key}"
             )
         row = dict(
             group=group,
@@ -188,4 +227,9 @@ def compare(pin, ff, fp, oracle_hash, directory, cache, full, mutant=None):
                     pixels=digest(wanted),
                 )
             )
-    return dict(inputs=checksums, cases=rows, archives=clocks)
+    return dict(
+        inputs=checksums,
+        cases=rows,
+        archives=clocks,
+        subprocess_seconds={k: round(v, 4) for k, v in subprocess_seconds.items()},
+    )
