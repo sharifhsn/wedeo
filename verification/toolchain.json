@@ -1,0 +1,16 @@
+{
+  "verus_commit": "f823b28ad5034dfc7cd88674241558cf543682e0",
+  "verus_archive": "1cb9ec46bb68674a46697f1abb50b2471eda7bd91604cc5fca616821678acb16",
+  "verus_files": {
+    "libverus_builtin.rlib": "b771ae18909c12ad0504eed14b9480b4f9885cd533b3d448d5e637762415cdc3",
+    "libverus_builtin_macros.so": "6792a477eb640860511b1eab246c69a701b1a9218bf7fa25ae1f8f86b95aa7d2",
+    "libverus_state_machines_macros.so": "e83e6c266a806911822637d76da755f192a580f0f41a824e903727c98c281263",
+    "libvstd.rlib": "a8d2be99b8e3f215f6dafc7746e3053a47a0169816dc7d7b3e5ff8019a229b91",
+    "rust_verify": "c87a3792f8275d58f9d8d2dddfee580b956e8942672ff4d43d4603e4a1f574ec",
+    "vstd.vir": "54031a837a298bdb1e9186b8b303435f13d7af2049ceef9c2bdbb7a2764db47b",
+    "z3": "e583c4186a45e72411fa2cb2048401eed03f0f8e5f24694676a8f6271a50b765"
+  },
+  "ffmpeg_commit": "74e4393595cf2b5857f0da925c4e0dd74ea306e5",
+  "ffmpeg": "5383dd90d57343cbc2bc95399f4572cdce360f692b3359fb20b34266a26b200b",
+  "ffprobe": "d1fcfafd5242dab7802f1eb7ec4442845fb3c700333b43dcb6ae2a606a5fd1ec"
+}

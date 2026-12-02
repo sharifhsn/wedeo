@@ -119,3 +119,7 @@ output with the pinned FFmpeg reference.
 
 By contributing, you agree that your contributions will be licensed under
 LGPL-2.1-or-later, consistent with the project license.
+
+### Verifying behavior against FFmpeg
+
+For a proof-backed change, start with the [Wedeo verification workflow](verification/README.md) and its [Verus book and proof-writing context](verification/CONTEXT.md).

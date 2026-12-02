@@ -2,6 +2,66 @@
 use std::{fs::File, io::Read, path::Path};
 use wedeo::core::*;
 
+mod clock {
+    // Keep production Cargo independent of the verifier toolchain. Verus
+    // expands the same definitions with their contracts and proof hints.
+    macro_rules! contract {
+        ($vis:vis fn $name:ident($($args:tt)*) -> ($r:ident: $ret:ty)
+         [$($spec:tt)*] [$($proof:tt)*] $body:block) => {
+            $vis fn $name($($args)*) -> $ret $body
+        }
+    }
+    include!("image_sequence/clock.rs");
+}
+
+pub(crate) struct SeekTrim {
+    base: Rational,
+    start: i64,
+    end: i64,
+}
+
+impl SeekTrim {
+    pub(crate) fn new(range: wedeo::graph::ClipRange, base: Rational) -> Option<Self> {
+        if base.num <= 0 || base.den <= 0 || range.time_base != TIME_BASE_Q {
+            return None;
+        }
+        let ticks = |t: Timestamp| {
+            Some(clock::tick(
+                u64::try_from(t.get()?).ok()?,
+                base.den as u32,
+                base.num as u32,
+                true,
+            ))
+        };
+        Some(Self {
+            base,
+            start: ticks(range.start)?,
+            end: ticks(range.end)?,
+        })
+    }
+}
+
+impl wedeo::graph::VideoFilter for SeekTrim {
+    fn process(&mut self, mut frame: VideoFrame, _: &BufferPool) -> Result<Option<VideoFrame>> {
+        if frame.time_base != self.base {
+            return Err(invalid("numbered picture changed its source clock"));
+        }
+        let Some(pts) = frame
+            .pts
+            .get()
+            .and_then(|pts| clock::rebase(pts, self.start, self.end))
+        else {
+            return Ok(None);
+        };
+        frame.pts = Timestamp::new(pts);
+        frame.pkt_dts = frame
+            .pkt_dts
+            .checked_sub(self.start)
+            .unwrap_or(frame.pkt_dts);
+        Ok(Some(frame))
+    }
+}
+
 fn invalid(reason: &'static str) -> Error {
     Error::invalid_argument("image2", reason)
 }
@@ -277,17 +337,27 @@ impl Demuxer for Sequence {
             .timestamp
             .get()
             .ok_or_else(|| invalid("missing seek time"))?;
-        let tick = rescale_q_rnd(
-            t,
-            target.time_base,
-            self.header.tracks[0].time_base,
-            if target.backward {
-                Rounding::Down
-            } else {
-                Rounding::Up
-            },
-            false,
-        );
+        let base = self.header.tracks[0].time_base;
+        let tick = if target.time_base == TIME_BASE_Q
+            && target.backward
+            && t >= 0
+            && base.num > 0
+            && base.den > 0
+        {
+            clock::tick(t as u64, base.den as u32, base.num as u32, false)
+        } else {
+            rescale_q_rnd(
+                t,
+                target.time_base,
+                self.header.tracks[0].time_base,
+                if target.backward {
+                    Rounding::Down
+                } else {
+                    Rounding::Up
+                },
+                false,
+            )
+        };
         self.next = self.first + tick.clamp(0, self.last - self.first + 1);
         Ok(())
     }

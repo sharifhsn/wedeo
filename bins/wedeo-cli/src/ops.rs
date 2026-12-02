@@ -2941,7 +2941,20 @@ fn build_transcode_graph(
                     };
                     let trim = TrimFilter::new(clip, true);
                     let rate = vp.avg_frame_rate;
-                    let n_trim = if src.format == "mpeg"
+                    let n_trim = if src.format == "image2"
+                        && req.ffmpeg_input_clock.as_ref().is_some_and(|c| {
+                            c.seek_us.is_some_and(|t| t >= 0) && !c.copy_ts && c.offset_us == 0
+                        })
+                        && req.output_audio_clip.is_none()
+                        && req
+                            .input_audio_clip
+                            .is_some_and(|c| c.end.raw() == i64::MAX / 2)
+                        && let Some(window) = crate::input_clock::image_sequence::SeekTrim::new(
+                            clip,
+                            in_track.time_base,
+                        ) {
+                        builder.add_video_filter("trim_video", cur_contract.clone(), window)?
+                    } else if src.format == "mpeg"
                         && rate.num > 0
                         && rate.den > 0
                         && req
